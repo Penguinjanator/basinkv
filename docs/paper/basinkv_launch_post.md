@@ -111,8 +111,9 @@ vllm serve Qwen/Qwen3-8B --kv-transfer-config '{
 ## Quality and practical notes
 
 - **Quality parity on hybrids:** `100%` retrieval/QA on 64K to 128K RULER, `18/18` on 128K to 192K 3-turn iterative coding, `7/10` vs `7/10` on 128K/224K RepoPatch-LC, `45.0%` vs `42.5%` stock on an 80-item stratified LongBench v2 subset (paired 95% CI `-3.8` to `+8.8` pts), and flat throughput across non-Qwen Mamba2 hybrids (IBM Granite-4.0-H-Small and NVIDIA Nemotron-Nano-9B-v2).
+- **When full KV already fits in HBM:** Stock full-HBM serving is still faster when there is no memory pressure. On H100 `Qwen3.6-35B-A3B-FP8` at `B = 16 x 64K` (where all 20 GiB of BF16 KV fits comfortably in HBM), stock decodes `20.1%` faster (`1,141.2` vs `950.2 tok/s`), while BasinKV holds resident KV near `2 GiB` so concurrency and context can keep scaling past the HBM wall (details in §5.8 of the [technical paper](./oasiskv_v2_paper.md)).
 - **Tuning pure-attention models:** Deep 36-layer pure-attention models (`Qwen3-8B`) compound per-layer misses more steeply than interleaved hybrids; use `W = 4,096` instead of `2,048`.
-- **Uniform global aggregation at sub-1% budgets:** Tasks like 240K `cwe` (counting the 10 most common words scattered across ~300 blocks with no query key) drop from `50%` to `0%` under a `0.83%` resident window (`W = 2,048` of 245K).
+- **Global counting at sub-1% budgets:** Unkeyed global counting tasks like 240K RULER `cwe` (finding the 10 most common words scattered across ~300 blocks) drop from `50%` to `0%` under a `0.83%` resident window (`W = 2,048` of 245K); see §6.1 of the [technical paper](./oasiskv_v2_paper.md) for the full depth breakdown and sampling analysis.
 
 ---
 
