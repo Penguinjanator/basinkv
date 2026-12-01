@@ -4,8 +4,8 @@
 
 BasinKV keeps a fixed-size working set of KV blocks per full-attention head in GPU memory (`W = 2,048` tokens by default), offloads the full KV history to pinned host RAM or NVMe (`INT8` by default, uncompressed `BF16` when RAM is abundant, or rotated 4-bit `WHT-INT4` for maximum compression), scores evicted blocks on GPU (Shrunk-Box Quest `INT8` with `alpha = 0.25` by default, or 136-byte `SphereIndex` for minimal VRAM), and prefetches needed blocks asynchronously over PCIe UVA behind layer compute.
 
-- **Launch overview:** [`docs/paper/basinkv_launch_post.md`](docs/paper/basinkv_launch_post.md)
-- **Technical paper:** [`docs/paper/oasiskv_v2_paper.md`](docs/paper/oasiskv_v2_paper.md)
+- **Launch overview:** [zellige.ai/research/basinkv-launch](https://zellige.ai/research/basinkv-launch) ([markdown](docs/paper/basinkv_launch_post.md))
+- **Technical paper:** [zellige.ai/research/basinkv](https://zellige.ai/research/basinkv) ([markdown](docs/paper/oasiskv_v2_paper.md))
 - **Tuning & flag reference:** [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md)
 - **Benchmark log:** [`docs/summaries/benchmark-track-a-oasiskv.md`](docs/summaries/benchmark-track-a-oasiskv.md)
 
