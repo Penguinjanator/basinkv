@@ -2621,11 +2621,31 @@ void test_okvs1_state_export_import_parity() {
         }
 
         // CRC32 corruption detection
-        if (blob1.size() > 64) {
+        if (blob1.size() > 80) {
             std::vector<uint8_t> corrupt = blob1;
             corrupt[corrupt.size() - 1] ^= 0x01u;
             REQUIRE(pool2.import_state(corrupt.data(), corrupt.size()) == OasisGgmlStatus::INVALID_ARGUMENT,
                     "OKVS1 import_state must reject corrupted payload CRC32");
+        }
+
+        // OKVS1 v2 metadata mismatch detection (wht_seed & rope_dim)
+        if (tc.host_quant == OasisHostQuantMode::WHT_INT4 || tc.index_mode == OasisIndexMode::SPHERE_INT4) {
+            OasisGgmlConfig bad_seed_cfg = cfg;
+            bad_seed_cfg.wht_seed = cfg.wht_seed ^ 0x55AAULL;
+            OasisGgmlPool pool_bad_seed;
+            CHECK_OK(pool_bad_seed.init(bad_seed_cfg));
+            REQUIRE(pool_bad_seed.import_state(blob1.data(), blob1.size()) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "OKVS1 v2 import_state must reject mismatched wht_seed");
+            pool_bad_seed.destroy();
+        }
+        if (tc.index_mode == OasisIndexMode::SPHERE_INT4) {
+            OasisGgmlConfig bad_rope_cfg = cfg;
+            bad_rope_cfg.rope_dim = (cfg.rope_dim == 0) ? 64 : 0;
+            OasisGgmlPool pool_bad_rope;
+            CHECK_OK(pool_bad_rope.init(bad_rope_cfg));
+            REQUIRE(pool_bad_rope.import_state(blob1.data(), blob1.size()) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "OKVS1 v2 import_state must reject mismatched rope_dim");
+            pool_bad_rope.destroy();
         }
 
         // Quantization mode mismatch detection

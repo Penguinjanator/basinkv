@@ -678,6 +678,7 @@ edit("model_executor/model_runner.py",
             and getattr(self.token_to_kv_pool.full_kv_pool, "is_oasiskv", False)
             else self.token_to_kv_pool
         )
+        _par = get_parallel()
         self.oasiskv_coordinator = OasisKVCoordinator(
             pool=oasis_pool,
             allocator=self.token_to_kv_pool_allocator,
@@ -686,6 +687,10 @@ edit("model_executor/model_runner.py",
             max_draft_tokens=max_draft,
             config_json=get_memory().oasiskv_config,
             prefix_cache_model_id=str(getattr(self.model_config, "model_path", "") or ""),
+            tp_rank=int(getattr(_par, "tp_rank", 0) or 0),
+            tp_size=int(getattr(_par, "tp_size", 1) or 1),
+            pp_rank=int(getattr(_par, "pp_rank", 0) or 0),
+            pp_size=int(getattr(_par, "pp_size", 1) or 1),
         )
 
     def maybe_init_hisparse_coordinator(self):
@@ -1462,6 +1467,9 @@ edit("managers/schedule_batch.py",
                     )
                     and _r.input_embeds is None
                     and _r.positional_embed_overrides is None
+                    and not getattr(_r, "lora_path", None)
+                    and not getattr(_r, "lora_id", None)
+                    and not getattr(_r, "cache_salt", None)
                 ):
                     _full_fill = (
                         _r.full_untruncated_fill_ids

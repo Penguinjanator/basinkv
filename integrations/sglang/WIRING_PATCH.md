@@ -6,11 +6,12 @@
 
 ```bash
 cd sglang && git checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+pip install -e ./python
 python3 /path/to/basinkv/integrations/sglang/apply_wiring.py . /path/to/basinkv/integrations/sglang
 pip install -e /path/to/basinkv          # provides the `oasiskv` package the new files import
 python -m sglang.launch_server --model <gqa-model> \
   --enable-oasiskv --attention-backend oasiskv --disable-radix-cache \
-  --page-size 16 --oasiskv-config '{"resident_tokens": 2048, "sink_blocks": 4, "local_blocks": 8, "transfer_cap_c": 16, "pcie_quant": "wht_int4", "index_quant": "sphere_int4", "sphere_beta": 0.10, "successor_cofetch": true}'
+  --page-size 16 --oasiskv-config '{"resident_tokens": 2048, "sink_blocks": 4, "local_blocks": 8, "transfer_cap_c": 16, "pcie_quant": "int8", "index_quant": "int8", "quest_alpha": 0.25, "successor_cofetch": true}'
 ```
 
 ## Upstream drift since the analysis doc

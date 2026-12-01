@@ -689,8 +689,14 @@ class _WhtKvLibWrapper:
         self._load_prefill_blocks_chunked.restype = ctypes.c_int
 
     def quantize(self, x: torch.Tensor, signs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x.ndim < 1 or not x.is_floating_point():
+            raise ValueError(f"WHT-INT4 quantize requires a floating-point tensor with ndim>=1, got {tuple(x.shape)}/{x.dtype}")
         lead = x.shape[:-1]
         d = x.shape[-1]
+        if d not in SUPPORTED_HEAD_DIMS:
+            raise ValueError(f"WHT-INT4 KV requires head_dim in {SUPPORTED_HEAD_DIMS}, got {d}")
+        if signs.numel() != d:
+            raise ValueError(f"WHT-INT4 signs must have {d} elements, got shape {tuple(signs.shape)}")
         if signs.dtype != torch.float32 or signs.device != x.device or signs.shape != (d,):
             signs = signs.to(device=x.device, dtype=torch.float32).reshape(d)
         xc = x.contiguous()
@@ -711,12 +717,12 @@ class _WhtKvLibWrapper:
     def dequantize(
         self, packed: torch.Tensor, scale: torch.Tensor, signs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
+        d = _validate_wht_dequant_inputs(packed, scale, signs)
         lead = packed.shape[:-1]
-        d = packed.shape[-1] * 2
         if signs.dtype != torch.float32 or signs.device != packed.device or signs.shape != (d,):
             signs = signs.to(device=packed.device, dtype=torch.float32).reshape(d)
         pc = packed.contiguous()
-        sl = scale.float().contiguous()
+        sl = scale.to(dtype=torch.float32).contiguous()
         sg = signs.contiguous()
         n = pc.numel() // (d // 2)
         out = torch.empty((*lead, d), dtype=out_dtype, device=pc.device)
@@ -846,54 +852,64 @@ class _WhtKvLibWrapper:
             raise RuntimeError(f"uva_load_prefill_blocks_wht_int4_chunked_launch failed with rc={rc}")
 
 
+def _validate_wht_dequant_inputs(
+    packed: torch.Tensor, scale: torch.Tensor, signs: torch.Tensor
+) -> int:
+    if packed.ndim < 1:
+        raise ValueError(f"WHT-INT4 packed must have ndim>=1, got shape {tuple(packed.shape)}")
+    if packed.dtype != torch.uint8:
+        raise TypeError(f"WHT-INT4 packed must be uint8, got {packed.dtype}")
+    d = packed.shape[-1] * 2
+    if d not in SUPPORTED_HEAD_DIMS:
+        raise ValueError(f"WHT-INT4 KV requires head_dim in {SUPPORTED_HEAD_DIMS}, got {d}")
+    lead = packed.shape[:-1]
+    if scale.device != packed.device:
+        raise ValueError(f"WHT-INT4 scale device {scale.device} must match packed device {packed.device}")
+    if not scale.is_floating_point():
+        raise TypeError(f"WHT-INT4 scale must be floating-point, got {scale.dtype}")
+    if scale.shape != (*lead, 1) and scale.shape != lead:
+        raise ValueError(
+            f"WHT-INT4 scale shape {tuple(scale.shape)} does not match packed leading shape {tuple(lead)}"
+        )
+    if signs.numel() != d:
+        raise ValueError(f"WHT-INT4 signs must have {d} elements, got shape {tuple(signs.shape)}")
+    return d
+
+
 def get_wht_kv_cuda_lib(device: torch.device) -> _WhtKvLibWrapper | None:
     if device.type != "cuda" or not torch.cuda.is_available():
         return None
     if os.environ.get("OASISKV_DISABLE_WHT_KV_CUDA", "0").strip().lower() in ("1", "true", "yes"):
         return None
+    from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll
+
     cap = torch.cuda.get_device_capability(device)
     with _WHT_KV_BUILD_LOCK:
         if cap in _WHT_KV_LIBS:
             return _WHT_KV_LIBS[cap]
         arch = f"sm_{cap[0]}{cap[1]}"
         digest = hashlib.sha256(f"{arch}\n{_CUDA_SRC}".encode("utf-8")).hexdigest()[:12]
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        cache_dir = Path(tempfile.gettempdir()) / f"oasiskv_wht_kv_cuda_{uid}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+        if not Path(nvcc).is_file():
+            _logger.warning("nvcc not found; falling back to PyTorch WHT-INT4 KV reference")
+            _WHT_KV_LIBS[cap] = None
+            return None
         try:
-            os.chmod(cache_dir, 0o700)
-        except OSError:
-            pass
-        so_path = cache_dir / f"liboasiskv_wht_kv_{arch}_{digest}.so"
-        if not so_path.exists():
-            nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
-            if not Path(nvcc).is_file():
-                _logger.warning("nvcc not found; falling back to PyTorch WHT-INT4 KV reference")
-                _WHT_KV_LIBS[cap] = None
-                return None
-            cu_path = cache_dir / f"oasiskv_wht_kv_{arch}_{digest}.cu"
-            tmp_cu = cache_dir / f".{cu_path.name}.{os.getpid()}.tmp"
-            tmp_so = cache_dir / f".{so_path.name}.{os.getpid()}.tmp"
-            tmp_cu.write_text(_CUDA_SRC)
-            os.replace(tmp_cu, cu_path)
-            cmd = [
-                nvcc, "--shared", "-Xcompiler", "-fPIC", "-O3",
-                f"-arch={arch}", str(cu_path), "-o", str(tmp_so),
-            ]
-            res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if res.returncode != 0:
-                try:
-                    tmp_so.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                _logger.warning(
-                    "WHT-INT4 CUDA build failed (rc=%d, arch=%s); falling back to PyTorch reference: %s",
-                    res.returncode, arch, (res.stderr or res.stdout).strip()[:400],
-                )
-                _WHT_KV_LIBS[cap] = None
-                return None
-            os.replace(tmp_so, so_path)
-        wrapper = _WhtKvLibWrapper(ctypes.CDLL(str(so_path)))
+            so_path = build_or_load_cuda_so(
+                subdir="wht_kv",
+                stem=f"liboasiskv_wht_kv_{arch}_{digest}",
+                cuda_src=_CUDA_SRC,
+                arch=arch,
+                nvcc=nvcc,
+            )
+        except RuntimeError as exc:
+            _logger.warning(
+                "WHT-INT4 CUDA build failed (arch=%s); falling back to PyTorch reference: %s",
+                arch, str(exc).strip()[:400],
+            )
+            _WHT_KV_LIBS[cap] = None
+            return None
+        wrapper = _WhtKvLibWrapper(load_verified_cuda_cdll(so_path))
         _WHT_KV_LIBS[cap] = wrapper
         return wrapper
 
@@ -922,15 +938,14 @@ def wht_int4_dequantize_reference(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """PyTorch golden INT4 unpack + inverse RWHT `((..., D//2) uint8, (..., 1) f32) -> (..., D) out_dtype`."""
-    d = packed.shape[-1] * 2
-    if d not in SUPPORTED_HEAD_DIMS:
-        raise ValueError(f"WHT-INT4 KV requires head_dim in {SUPPORTED_HEAD_DIMS}, got {d}")
-    sf = signs.to(device=packed.device, dtype=torch.float32)
+    d = _validate_wht_dequant_inputs(packed, scale, signs)
+    sf = signs.to(device=packed.device, dtype=torch.float32).reshape(d)
     p16 = packed.to(torch.int16)
     q0 = (p16 & 0x0F) - 8
     q1 = ((p16 >> 4) & 0x0F) - 8
     q = torch.stack((q0, q1), dim=-1).reshape(*packed.shape[:-1], d).float()
-    y_hat = q * scale.float()
+    sc = scale.float().reshape(*packed.shape[:-1], 1)
+    y_hat = q * sc
     x_hat = _wht_last_dim(y_hat) * sf
     return x_hat.to(out_dtype)
 
@@ -955,6 +970,7 @@ def dequantize_wht_int4_per_token(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Dequantize `(..., D//2)` WHT-INT4 token vectors using fused CUDA warp kernel when on CUDA."""
+    _validate_wht_dequant_inputs(packed, scale, signs)
     if packed.device.type == "cuda":
         lib = get_wht_kv_cuda_lib(packed.device)
         if lib is not None:

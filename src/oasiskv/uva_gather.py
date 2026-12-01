@@ -6083,24 +6083,16 @@ def get_uva_extension() -> _UvaLibWrapper:
     if _UVA_LIB is not None:
         return _UVA_LIB
 
+    from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll
+
     cc_major, cc_minor = torch.cuda.get_device_capability()
     arch = f"sm_{cc_major}{cc_minor}"
     sig = hashlib.sha256((_CUDA_SRC + arch).encode()).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / "oasiskv_uva_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cu_path = cache_dir / f"uva_gather_{sig}.cu"
-    so_path = cache_dir / f"uva_gather_{sig}.so"
-
-    if not so_path.exists():
-        cu_path.write_text(_CUDA_SRC)
-        cmd = [
-            "nvcc", "-O3", "-std=c++17", f"-arch={arch}", "--shared",
-            "-Xcompiler", "-fPIC",
-            str(cu_path), "-o", str(so_path),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"nvcc build failed:\n{res.stderr}\n{res.stdout}")
-
-    _UVA_LIB = _UvaLibWrapper(ctypes.CDLL(str(so_path)))
+    so_path = build_or_load_cuda_so(
+        subdir="uva",
+        stem=f"uva_gather_{arch}_{sig}",
+        cuda_src=_CUDA_SRC,
+        arch=arch,
+    )
+    _UVA_LIB = _UvaLibWrapper(load_verified_cuda_cdll(so_path))
     return _UVA_LIB

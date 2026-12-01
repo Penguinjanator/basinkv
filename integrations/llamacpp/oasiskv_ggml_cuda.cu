@@ -5529,7 +5529,7 @@ void OasisGgmlPool::destroy() {
     free_gpu_ptr(stage_tile_v_scale_);
     prefill_tile_blocks_ = 0;
     use_uva_ = true;
-    bg_forked_in_capture_ = false;
+    bg_capture_stream_.store(kNoCaptureStream, std::memory_order_release);
 
     if (capture_join_event_) {
         cudaEventDestroy(capture_join_event_);
@@ -5635,7 +5635,11 @@ OasisGgmlStatus OasisGgmlPool::join_all_pending_to_stream(cudaStream_t main_stre
 
 OasisGgmlStatus OasisGgmlPool::join_bg_in_capture(cudaStream_t main_stream) {
     if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
-    if (!bg_forked_in_capture_) return OasisGgmlStatus::OK;
+    uintptr_t expected = reinterpret_cast<uintptr_t>(main_stream);
+    if (!bg_capture_stream_.compare_exchange_strong(
+            expected, kNoCaptureStream, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return OasisGgmlStatus::OK;
+    }
 
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(join_bg_in_capture)");
@@ -5644,7 +5648,6 @@ OasisGgmlStatus OasisGgmlPool::join_bg_in_capture(cudaStream_t main_stream) {
     if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(capture_join_event)");
     err = cudaStreamWaitEvent(main_stream, capture_join_event_, 0);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamWaitEvent(capture_join_event)");
-    bg_forked_in_capture_ = false;
     return OasisGgmlStatus::OK;
 }
 
@@ -6044,7 +6047,7 @@ namespace {
 
 struct Okvs1Header {
     char     magic[8];       // "OKVS1\0\0\0"
-    uint32_t version;        // 1
+    uint32_t version;        // 2 (includes wht_seed + rope_dim validation)
     int32_t  n_full_layers;
     int32_t  n_head_kv;
     int32_t  head_dim;
@@ -6056,8 +6059,11 @@ struct Okvs1Header {
     uint32_t payload_crc32;
     int64_t  step;
     uint64_t payload_bytes;
+    uint64_t wht_seed;
+    int32_t  rope_dim;
+    int32_t  reserved;
 };
-static_assert(sizeof(Okvs1Header) == 64, "Okvs1Header must be exactly 64 bytes");
+static_assert(sizeof(Okvs1Header) == 80, "Okvs1Header must be exactly 80 bytes");
 
 // Fast slice-by-8 IEEE 802.3 CRC32 (bit-identical to standard reflected CRC32, ~6-8x faster).
 inline uint32_t okvs1_crc32(const uint8_t* data, size_t len) noexcept {
@@ -6403,7 +6409,7 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
 
     Okvs1Header hdr{};
     std::memcpy(hdr.magic, "OKVS1\0\0\0", 8);
-    hdr.version = 1u;
+    hdr.version = 2u;
     hdr.n_full_layers = cfg_.n_full_layers;
     hdr.n_head_kv = cfg_.n_head_kv;
     hdr.head_dim = cfg_.head_dim;
@@ -6414,6 +6420,9 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
     hdr.seq_len = seq_len;
     hdr.step = step;
     hdr.payload_bytes = payload_bytes;
+    hdr.wht_seed = cfg_.wht_seed;
+    hdr.rope_dim = cfg_.rope_dim;
+    hdr.reserved = 0;
     hdr.payload_crc32 = okvs1_crc32(out_buf + sizeof(Okvs1Header), static_cast<size_t>(payload_bytes));
     std::memcpy(out_buf, &hdr, sizeof(Okvs1Header));
     if (out_written != nullptr) {
@@ -6439,7 +6448,7 @@ OasisGgmlStatus OasisGgmlPool::import_state(
         last_error_ = "import_state: invalid OKVS1 magic";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
-    if (hdr.version != 1u) {
+    if (hdr.version != 2u) {
         last_error_ = "import_state: unsupported OKVS1 version";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -6449,8 +6458,10 @@ OasisGgmlStatus OasisGgmlPool::import_state(
         hdr.block_size != cfg_.block_size ||
         hdr.index_mode != static_cast<int32_t>(cfg_.index_mode) ||
         hdr.host_quant != static_cast<int32_t>(cfg_.host_quant) ||
-        hdr.kv_dtype != static_cast<int32_t>(cfg_.kv_dtype)) {
-        last_error_ = "import_state: geometry or quantization signature mismatch";
+        hdr.kv_dtype != static_cast<int32_t>(cfg_.kv_dtype) ||
+        hdr.wht_seed != cfg_.wht_seed ||
+        hdr.rope_dim != cfg_.rope_dim) {
+        last_error_ = "import_state: geometry, WHT seed, rope_dim, or quantization signature mismatch";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
     if (hdr.seq_len < 0 || hdr.seq_len > cfg_.max_seq_len || hdr.step < 0) {
@@ -8034,7 +8045,7 @@ OasisGgmlStatus OasisGgmlPool::submit_lookahead_graph_impl(
     if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(q_ready_event, graph)");
     err = cudaStreamWaitEvent(bg_stream_, st.q_ready_event, 0);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamWaitEvent(bg_stream, graph)");
-    bg_forked_in_capture_ = true;
+    bg_capture_stream_.store(reinterpret_cast<uintptr_t>(main_stream), std::memory_order_release);
 
     // 3) Dynamic Score (reads *d_seq_len on device)
     vs = score_layer_index_impl(layer, st.q_staging, q_dtype, shared_scores_scratch_, st.d_seq_len, bg_stream_);

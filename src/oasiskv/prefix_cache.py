@@ -307,11 +307,17 @@ class OasisKVSnapshot:
         header_total = _align_up(_OKVP_PREFIX_SIZE + len(header_json), SECTOR_BYTES)
         return header_total + payload_total
 
-    def save_okvp1(self, path: str | Path, *, verify_crc: bool = True, fsync: bool = True) -> int:
-        """Atomically stream snapshot to 4 KB-aligned `OKVP1` file (1x memory, zero full-payload copy)."""
+    def save_okvp1_staged(
+        self,
+        path: str | Path,
+        *,
+        verify_crc: bool = True,
+        fsync: bool = True,
+    ) -> tuple[Path, int]:
+        """Write and optionally fsync a 4 KB-aligned `OKVP1` file to a unique sibling temp path without renaming."""
         dst = Path(path)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}")
 
         views: list[tuple[Any, memoryview]] = []
         tensor_manifest: list[dict[str, Any]] = []
@@ -389,6 +395,19 @@ class OasisKVSnapshot:
                 f.flush()
                 if fsync:
                     os.fsync(f.fileno())
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return tmp, header_total + payload_total
+
+    def save_okvp1(self, path: str | Path, *, verify_crc: bool = True, fsync: bool = True) -> int:
+        """Atomically stream snapshot to 4 KB-aligned `OKVP1` file (1x memory, zero full-payload copy)."""
+        dst = Path(path)
+        tmp, total_bytes = self.save_okvp1_staged(dst, verify_crc=verify_crc, fsync=fsync)
+        try:
             os.replace(tmp, dst)
         except Exception:
             try:
@@ -396,28 +415,32 @@ class OasisKVSnapshot:
             except OSError:
                 pass
             raise
-        return header_total + payload_total
+        return total_bytes
 
     @classmethod
-    def read_header_okvp1(cls, path: str | Path) -> tuple[dict[str, Any], int, int, int, int]:
-        """Read and validate only the header of an `OKVP1` file (fast startup indexing)."""
-        p = Path(path)
-        file_size = p.stat().st_size
+    def read_header_okvp1_file(
+        cls, f: Any, *, source_name: str | Path = "<fd>"
+    ) -> tuple[dict[str, Any], int, int, int, int]:
+        """Read and validate an `OKVP1` header from an already-open binary file object."""
+        p = Path(source_name)
+        file_size = os.fstat(f.fileno()).st_size
         if file_size < _OKVP_PREFIX_SIZE:
             raise ValueError(f"OKVP1 file too small ({file_size} B): {p}")
-        with open(p, "rb") as f:
-            prefix = f.read(_OKVP_PREFIX_SIZE)
-            magic, ver, hdr_len, expected_crc, flags, payload_bytes = struct.unpack(_OKVP_PREFIX_FMT, prefix)
-            if magic != _OKVP_MAGIC:
-                raise ValueError(f"Invalid OKVP1 magic {magic!r} in {p}")
-            if ver != _OKVP_VERSION:
-                raise ValueError(f"Unsupported OKVP1 version {ver} in {p}")
-            header_total = _align_up(_OKVP_PREFIX_SIZE + hdr_len, SECTOR_BYTES)
-            if file_size < header_total + payload_bytes:
-                raise ValueError(
-                    f"Truncated OKVP1 file {p}: size={file_size}, expected >= {header_total + payload_bytes}"
-                )
-            hdr_raw = f.read(hdr_len)
+        f.seek(0)
+        prefix = f.read(_OKVP_PREFIX_SIZE)
+        if len(prefix) < _OKVP_PREFIX_SIZE:
+            raise ValueError(f"OKVP1 file too small ({len(prefix)} B): {p}")
+        magic, ver, hdr_len, expected_crc, flags, payload_bytes = struct.unpack(_OKVP_PREFIX_FMT, prefix)
+        if magic != _OKVP_MAGIC:
+            raise ValueError(f"Invalid OKVP1 magic {magic!r} in {p}")
+        if ver != _OKVP_VERSION:
+            raise ValueError(f"Unsupported OKVP1 version {ver} in {p}")
+        header_total = _align_up(_OKVP_PREFIX_SIZE + hdr_len, SECTOR_BYTES)
+        if file_size < header_total + payload_bytes:
+            raise ValueError(
+                f"Truncated OKVP1 file {p}: size={file_size}, expected >= {header_total + payload_bytes}"
+            )
+        hdr_raw = f.read(hdr_len)
         manifest = json.loads(hdr_raw.decode("utf-8"))
         file_bo = manifest.get("byteorder")
         if file_bo is not None and file_bo != sys.byteorder:
@@ -425,10 +448,23 @@ class OasisKVSnapshot:
         return manifest, header_total, payload_bytes, expected_crc, flags
 
     @classmethod
-    def load_okvp1(cls, path: str | Path, *, verify_crc: bool = True) -> "OasisKVSnapshot":
-        """Stream-load and validate an `OKVP1` file directly into target tensors (`readinto`, 1x memory)."""
+    def read_header_okvp1(cls, path: str | Path) -> tuple[dict[str, Any], int, int, int, int]:
+        """Read and validate only the header of an `OKVP1` file (fast startup indexing)."""
         p = Path(path)
-        manifest, header_total, payload_bytes, expected_crc, flags = cls.read_header_okvp1(p)
+        with open(p, "rb") as f:
+            return cls.read_header_okvp1_file(f, source_name=p)
+
+    @classmethod
+    def load_okvp1_file(
+        cls,
+        f: Any,
+        *,
+        source_name: str | Path = "<fd>",
+        verify_crc: bool = True,
+    ) -> "OasisKVSnapshot":
+        """Stream-load and validate an `OKVP1` snapshot from an already-open binary file object."""
+        p = Path(source_name)
+        manifest, header_total, payload_bytes, expected_crc, flags = cls.read_header_okvp1_file(f, source_name=p)
         check_crc = bool(verify_crc and (flags & _FLAG_HAS_CRC))
 
         host_k: torch.Tensor | None = None
@@ -441,81 +477,80 @@ class OasisKVSnapshot:
 
         crc = 0
         expected_off = 0
-        with open(p, "rb") as f:
-            f.seek(header_total)
-            for entry in manifest["tensors"]:
-                name = str(entry["name"])
-                off = int(entry["offset"])
-                length = int(entry["length"])
-                dtype_name = str(entry["dtype"])
-                shape_t = tuple(int(s) for s in entry["shape"])
-                if dtype_name not in _NAME_TO_DTYPE:
-                    raise ValueError(f"Unsupported tensor dtype in OKVP1 checkpoint: {dtype_name!r}")
-                dtype = _NAME_TO_DTYPE[dtype_name]
-                numel = 1
-                for s in shape_t:
-                    if s < 0:
-                        raise ValueError(f"Invalid negative dimension in OKVP1 shape: {shape_t}")
-                    numel *= s
-                expected_len = numel * torch.empty((), dtype=dtype).element_size()
-                if length != expected_len:
-                    raise ValueError(
-                        f"OKVP1 tensor byte length mismatch for {name} ({dtype_name}{shape_t}): "
-                        f"got {length}, expected {expected_len}"
-                    )
-                if off < 0 or length < 0 or off + length > payload_bytes:
-                    raise ValueError(f"Out-of-bounds tensor {name!r} slice [{off}:{off + length}] in {p}")
-                if off != expected_off:
-                    if check_crc:
-                        raise ValueError(f"Non-contiguous OKVP1 tensor layout at {name!r} in {p}")
-                    f.seek(header_total + off)
+        f.seek(header_total)
+        for entry in manifest["tensors"]:
+            name = str(entry["name"])
+            off = int(entry["offset"])
+            length = int(entry["length"])
+            dtype_name = str(entry["dtype"])
+            shape_t = tuple(int(s) for s in entry["shape"])
+            if dtype_name not in _NAME_TO_DTYPE:
+                raise ValueError(f"Unsupported tensor dtype in OKVP1 checkpoint: {dtype_name!r}")
+            dtype = _NAME_TO_DTYPE[dtype_name]
+            numel = 1
+            for s in shape_t:
+                if s < 0:
+                    raise ValueError(f"Invalid negative dimension in OKVP1 shape: {shape_t}")
+                numel *= s
+            expected_len = numel * torch.empty((), dtype=dtype).element_size()
+            if length != expected_len:
+                raise ValueError(
+                    f"OKVP1 tensor byte length mismatch for {name} ({dtype_name}{shape_t}): "
+                    f"got {length}, expected {expected_len}"
+                )
+            if off < 0 or length < 0 or off + length > payload_bytes:
+                raise ValueError(f"Out-of-bounds tensor {name!r} slice [{off}:{off + length}] in {p}")
+            if off != expected_off:
+                if check_crc:
+                    raise ValueError(f"Non-contiguous OKVP1 tensor layout at {name!r} in {p}")
+                f.seek(header_total + off)
 
-                if length == 0:
-                    t = torch.empty(shape_t, dtype=dtype)
-                else:
-                    u8 = torch.empty((length,), dtype=torch.uint8)
-                    mv = memoryview(u8.numpy())
-                    _read_exact_into(f, mv, p)
-                    if check_crc:
-                        crc = _crc32_mv(mv, crc)
-                    t = u8.view(dtype).reshape(shape_t)
-                expected_off = off + length
+            if length == 0:
+                t = torch.empty(shape_t, dtype=dtype)
+            else:
+                u8 = torch.empty((length,), dtype=torch.uint8)
+                mv = memoryview(u8.numpy())
+                _read_exact_into(f, mv, p)
+                if check_crc:
+                    crc = _crc32_mv(mv, crc)
+                t = u8.view(dtype).reshape(shape_t)
+            expected_off = off + length
 
-                if name == "host_k":
-                    host_k = t
-                elif name == "host_v":
-                    host_v = t
-                elif name == "host_k_scale":
-                    host_k_scale = t
-                elif name == "host_v_scale":
-                    host_v_scale = t
-                elif name.startswith("index."):
-                    index_tensors[name[len("index.") :]] = t
-                elif name.startswith("resident."):
-                    resident_exact[name[len("resident.") :]] = t
-                else:
-                    raise ValueError(f"Unknown OKVP1 tensor name {name!r} in {p}")
+            if name == "host_k":
+                host_k = t
+            elif name == "host_v":
+                host_v = t
+            elif name == "host_k_scale":
+                host_k_scale = t
+            elif name == "host_v_scale":
+                host_v_scale = t
+            elif name.startswith("index."):
+                index_tensors[name[len("index.") :]] = t
+            elif name.startswith("resident."):
+                resident_exact[name[len("resident.") :]] = t
+            else:
+                raise ValueError(f"Unknown OKVP1 tensor name {name!r} in {p}")
 
-            rec_meta = manifest.get("recurrent_state")
-            if rec_meta is not None:
-                r_off = int(rec_meta["offset"])
-                r_len = int(rec_meta["length"])
-                if r_off < 0 or r_len < 0 or r_off + r_len > payload_bytes:
-                    raise ValueError(f"Out-of-bounds recurrent_state slice in {p}")
-                if r_off != expected_off:
-                    if check_crc:
-                        raise ValueError(f"Non-contiguous OKVP1 recurrent_state layout in {p}")
-                    f.seek(header_total + r_off)
-                if r_len == 0:
-                    rec_state = b""
-                else:
-                    buf = bytearray(r_len)
-                    mv = memoryview(buf)
-                    _read_exact_into(f, mv, p)
-                    if check_crc:
-                        crc = _crc32_mv(mv, crc)
-                    rec_state = bytes(buf)
-                expected_off = r_off + r_len
+        rec_meta = manifest.get("recurrent_state")
+        if rec_meta is not None:
+            r_off = int(rec_meta["offset"])
+            r_len = int(rec_meta["length"])
+            if r_off < 0 or r_len < 0 or r_off + r_len > payload_bytes:
+                raise ValueError(f"Out-of-bounds recurrent_state slice in {p}")
+            if r_off != expected_off:
+                if check_crc:
+                    raise ValueError(f"Non-contiguous OKVP1 recurrent_state layout in {p}")
+                f.seek(header_total + r_off)
+            if r_len == 0:
+                rec_state = b""
+            else:
+                buf = bytearray(r_len)
+                mv = memoryview(buf)
+                _read_exact_into(f, mv, p)
+                if check_crc:
+                    crc = _crc32_mv(mv, crc)
+                rec_state = bytes(buf)
+            expected_off = r_off + r_len
 
         if check_crc:
             if expected_off != payload_bytes:
@@ -547,6 +582,13 @@ class OasisKVSnapshot:
             kind=manifest.get("kind", "prefix"),
             prefix_hashes=manifest.get("prefix_hashes"),
         )
+
+    @classmethod
+    def load_okvp1(cls, path: str | Path, *, verify_crc: bool = True) -> "OasisKVSnapshot":
+        """Stream-load and validate an `OKVP1` file directly into target tensors (`readinto`, 1x memory)."""
+        p = Path(path)
+        with open(p, "rb") as f:
+            return cls.load_okvp1_file(f, source_name=p, verify_crc=verify_crc)
 
 
 @dataclass
@@ -638,6 +680,18 @@ class _DiskEntry:
     n_blocks: int
     kind: Literal["prefix", "session"]
     config_sig: dict[str, Any]
+    generation: int = 0
+
+
+@dataclass(frozen=True)
+class SessionRestoreClaim:
+    """In-flight restore claim for a spilled session (commit on success, abort on failure)."""
+
+    key: str
+    snap: OasisKVSnapshot
+    generation: int
+    consume: bool
+    token: int
 
 
 def _safe_filename(key: str) -> str:
@@ -659,9 +713,13 @@ class OasisPrefixCache:
         self.cfg = cfg
         self._lock = threading.RLock()
         self._ram: OrderedDict[str, tuple[OasisKVSnapshot, int]] = OrderedDict()
+        self._ram_gen: dict[str, int] = {}
         self._nvme: OrderedDict[str, _DiskEntry] = OrderedDict()
         self._subprefix: dict[str, set[str]] = {}
         self._key_hashes: dict[str, list[str]] = {}
+        self._gen_counter = 0
+        self._claim_counter = 0
+        self._active_session_claims: dict[str, tuple[int, int]] = {}
         self._ram_bytes = 0
         self._nvme_bytes = 0
         self._stats = PrefixCacheStats()
@@ -669,6 +727,14 @@ class OasisPrefixCache:
             assert self.cfg.nvme_dir is not None
             Path(self.cfg.nvme_dir).mkdir(parents=True, exist_ok=True)
             self.load_existing_nvme_index()
+
+    def _current_generation_locked(self, key: str) -> int:
+        if key in self._ram:
+            return self._ram_gen.get(key, 0)
+        disk_entry = self._nvme.get(key)
+        if disk_entry is not None:
+            return disk_entry.generation
+        return 0
 
     def _index_prefix_hashes_locked(self, key: str, hashes: list[str] | None) -> None:
         if not hashes:
@@ -738,6 +804,7 @@ class OasisPrefixCache:
                     manifest, _, _, _, _ = OasisKVSnapshot.read_header_okvp1(p)
                     key = str(manifest["key"])
                     fsize = p.stat().st_size
+                    self._gen_counter += 1
                     entry = _DiskEntry(
                         key=key,
                         path=p,
@@ -746,6 +813,7 @@ class OasisPrefixCache:
                         n_blocks=int(manifest["n_blocks"]),
                         kind=manifest.get("kind", "prefix"),
                         config_sig=dict(manifest["config_sig"]),
+                        generation=self._gen_counter,
                     )
                     if key in self._nvme:
                         self._nvme_bytes -= self._nvme[key].file_bytes
@@ -800,6 +868,7 @@ class OasisPrefixCache:
         with self._lock:
             for p, manifest, fsize in parsed:
                 key = str(manifest["key"])
+                self._gen_counter += 1
                 entry = _DiskEntry(
                     key=key,
                     path=p,
@@ -808,12 +877,14 @@ class OasisPrefixCache:
                     n_blocks=int(manifest["n_blocks"]),
                     kind=manifest.get("kind", "prefix"),
                     config_sig=dict(manifest["config_sig"]),
+                    generation=self._gen_counter,
                 )
                 if key in self._nvme:
                     self._nvme_bytes -= self._nvme[key].file_bytes
                 self._nvme[key] = entry
                 self._nvme.move_to_end(key)
                 self._nvme_bytes += fsize
+                self._active_session_claims.pop(key, None)
                 self._index_prefix_hashes_locked(key, manifest.get("prefix_hashes"))
                 added += 1
             self._evict_nvme_to_budget()
@@ -824,14 +895,19 @@ class OasisPrefixCache:
             old_key, old = self._nvme.popitem(last=False)
             self._nvme_bytes = max(0, self._nvme_bytes - old.file_bytes)
             self._stats.nvme_evictions += 1
+            self._active_session_claims.pop(old_key, None)
             self._unindex_if_gone_locked(old_key)
             try:
                 old.path.unlink(missing_ok=True)
             except OSError:
                 pass
 
-    def _write_nvme_unlocked(self, snap: OasisKVSnapshot) -> tuple[Path, int, float]:
-        """Pre-check NVMe budget and atomically write `snap` outside `self._lock`."""
+    def _write_nvme_unlocked(self, snap: OasisKVSnapshot) -> tuple[Path, Path, int, float]:
+        """Pre-check NVMe budget and stage `snap` to a unique temp file outside `self._lock`.
+
+        The caller publishes `(staged_tmp -> dst)` inside `self._lock` via `_commit_nvme_entry_locked`
+        so file replacement and generation updates are atomic with concurrent restore/delete calls.
+        """
         if not self._nvme_enabled():
             raise MemoryError("OasisPrefixCache NVMe tier is disabled (set nvme_dir and nvme_budget_bytes > 0)")
         est_size = snap.estimate_okvp1_size()
@@ -841,25 +917,33 @@ class OasisPrefixCache:
             )
         dst = self._entry_path(snap.key)
         t0 = time.perf_counter()
-        fsize = snap.save_okvp1(dst, verify_crc=self.cfg.verify_crc, fsync=self.cfg.fsync_nvme)
+        staged_tmp, fsize = snap.save_okvp1_staged(dst, verify_crc=self.cfg.verify_crc, fsync=self.cfg.fsync_nvme)
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        return dst, fsize, dt_ms
+        return staged_tmp, dst, fsize, dt_ms
 
     def _commit_nvme_entry_locked(
         self,
         snap: OasisKVSnapshot,
+        staged_tmp: Path,
         dst: Path,
         fsize: int,
         dt_ms: float,
         *,
         count_as_spill: bool = False,
-    ) -> None:
+        generation: int | None = None,
+    ) -> int:
+        os.replace(staged_tmp, dst)
         self._stats.nvme_save_count += 1
         self._stats.nvme_save_ms_total += dt_ms
         if count_as_spill:
             self._stats.spills_to_nvme += 1
         if snap.key in self._nvme:
             self._nvme_bytes = max(0, self._nvme_bytes - self._nvme[snap.key].file_bytes)
+        if generation is None:
+            self._gen_counter += 1
+            gen = self._gen_counter
+        else:
+            gen = generation
         self._nvme[snap.key] = _DiskEntry(
             key=snap.key,
             path=dst,
@@ -868,38 +952,49 @@ class OasisPrefixCache:
             n_blocks=snap.n_blocks,
             kind=snap.kind,
             config_sig=dict(snap.config_sig),
+            generation=gen,
         )
         self._nvme.move_to_end(snap.key)
         self._nvme_bytes += fsize
+        active_claim = self._active_session_claims.get(snap.key)
+        if active_claim is not None and active_claim[1] != gen:
+            self._active_session_claims.pop(snap.key, None)
         self._index_prefix_hashes_locked(snap.key, snap.prefix_hashes)
         self._evict_nvme_to_budget()
+        return gen
 
-    def _pop_ram_victims_locked(self) -> list[OasisKVSnapshot]:
-        victims: list[OasisKVSnapshot] = []
+    def _pop_ram_victims_locked(self) -> list[tuple[OasisKVSnapshot, int]]:
+        victims: list[tuple[OasisKVSnapshot, int]] = []
         while self._ram and self._ram_bytes > self.cfg.ram_budget_bytes:
             old_key, (old_snap, old_sz) = self._ram.popitem(last=False)
+            old_gen = self._ram_gen.pop(old_key, 0)
             self._ram_bytes = max(0, self._ram_bytes - old_sz)
             self._stats.ram_evictions += 1
             if self._nvme_enabled() and old_key not in self._nvme:
-                victims.append(old_snap)
+                victims.append((old_snap, old_gen))
             else:
                 self._unindex_if_gone_locked(old_key)
         return victims
 
-    def _spill_victims_unlocked(self, victims: list[OasisKVSnapshot]) -> None:
-        for v_snap in victims:
+    def _spill_victims_unlocked(self, victims: list[tuple[OasisKVSnapshot, int]]) -> None:
+        for v_snap, v_gen in victims:
             try:
-                dst, fsize, dt_ms = self._write_nvme_unlocked(v_snap)
+                staged_tmp, dst, fsize, dt_ms = self._write_nvme_unlocked(v_snap)
             except MemoryError:
                 continue
-            with self._lock:
-                # Only commit if not superseded by a newer RAM/NVMe entry in the meantime.
-                if v_snap.key not in self._ram and v_snap.key not in self._nvme:
-                    self._commit_nvme_entry_locked(v_snap, dst, fsize, dt_ms, count_as_spill=True)
-                else:
+            committed = False
+            try:
+                with self._lock:
+                    # Only commit if not superseded by a newer RAM/NVMe entry in the meantime.
+                    if v_snap.key not in self._ram and v_snap.key not in self._nvme:
+                        self._commit_nvme_entry_locked(
+                            v_snap, staged_tmp, dst, fsize, dt_ms, count_as_spill=True, generation=v_gen
+                        )
+                        committed = True
+            finally:
+                if not committed:
                     try:
-                        if v_snap.key not in self._nvme:
-                            dst.unlink(missing_ok=True)
+                        staged_tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
 
@@ -914,42 +1009,68 @@ class OasisPrefixCache:
             return snap.key
         sz = snap.nbytes()
         if self._ram_enabled() and sz <= self.cfg.ram_budget_bytes:
+            staged_tmp: Path | None = None
+            dst: Path | None = None
+            fsize = 0
+            dt_ms = 0.0
             if persist_nvme and self._nvme_enabled():
-                dst, fsize, dt_ms = self._write_nvme_unlocked(snap)
-            else:
-                dst = None
-                fsize = 0
-                dt_ms = 0.0
-            with self._lock:
-                if snap.key in self._ram:
-                    _, prev_sz = self._ram.pop(snap.key)
-                    self._ram_bytes = max(0, self._ram_bytes - prev_sz)
-                # Invalidate any stale NVMe entry for this key if we are not writing through now.
-                if dst is None and snap.key in self._nvme:
-                    old_disk = self._nvme.pop(snap.key)
-                    self._nvme_bytes = max(0, self._nvme_bytes - old_disk.file_bytes)
+                staged_tmp, dst, fsize, dt_ms = self._write_nvme_unlocked(snap)
+            committed = False
+            try:
+                with self._lock:
+                    if snap.key in self._ram:
+                        _, prev_sz = self._ram.pop(snap.key)
+                        self._ram_gen.pop(snap.key, None)
+                        self._ram_bytes = max(0, self._ram_bytes - prev_sz)
+                    # Invalidate any stale NVMe entry for this key if we are not writing through now.
+                    if dst is None and snap.key in self._nvme:
+                        old_disk = self._nvme.pop(snap.key)
+                        self._nvme_bytes = max(0, self._nvme_bytes - old_disk.file_bytes)
+                        try:
+                            old_disk.path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    self._gen_counter += 1
+                    gen = self._gen_counter
+                    self._ram[snap.key] = (snap, sz)
+                    self._ram_gen[snap.key] = gen
+                    self._ram.move_to_end(snap.key)
+                    self._ram_bytes += sz
+                    self._active_session_claims.pop(snap.key, None)
+                    self._index_prefix_hashes_locked(snap.key, snap.prefix_hashes)
+                    if staged_tmp is not None and dst is not None:
+                        self._commit_nvme_entry_locked(
+                            snap, staged_tmp, dst, fsize, dt_ms, count_as_spill=False, generation=gen
+                        )
+                        committed = True
+                    victims = self._pop_ram_victims_locked()
+            finally:
+                if staged_tmp is not None and not committed:
                     try:
-                        old_disk.path.unlink(missing_ok=True)
+                        staged_tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
-                self._ram[snap.key] = (snap, sz)
-                self._ram.move_to_end(snap.key)
-                self._ram_bytes += sz
-                self._index_prefix_hashes_locked(snap.key, snap.prefix_hashes)
-                if dst is not None:
-                    self._commit_nvme_entry_locked(snap, dst, fsize, dt_ms, count_as_spill=False)
-                victims = self._pop_ram_victims_locked()
             if victims:
                 self._spill_victims_unlocked(victims)
             return snap.key
 
         if self._nvme_enabled():
-            dst, fsize, dt_ms = self._write_nvme_unlocked(snap)
-            with self._lock:
-                if snap.key in self._ram:
-                    _, prev_sz = self._ram.pop(snap.key)
-                    self._ram_bytes = max(0, self._ram_bytes - prev_sz)
-                self._commit_nvme_entry_locked(snap, dst, fsize, dt_ms, count_as_spill=True)
+            staged_tmp, dst, fsize, dt_ms = self._write_nvme_unlocked(snap)
+            committed = False
+            try:
+                with self._lock:
+                    if snap.key in self._ram:
+                        _, prev_sz = self._ram.pop(snap.key)
+                        self._ram_gen.pop(snap.key, None)
+                        self._ram_bytes = max(0, self._ram_bytes - prev_sz)
+                    self._commit_nvme_entry_locked(snap, staged_tmp, dst, fsize, dt_ms, count_as_spill=True)
+                    committed = True
+            finally:
+                if not committed:
+                    try:
+                        staged_tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             return snap.key
 
         raise MemoryError(
@@ -1033,7 +1154,7 @@ class OasisPrefixCache:
                 self._stats.misses += 1
                 return None
             disk_path = entry.path
-            disk_bytes = entry.file_bytes
+            entry_gen = entry.generation
 
         t0 = time.perf_counter()
         try:
@@ -1041,31 +1162,39 @@ class OasisPrefixCache:
         except (ValueError, OSError):
             with self._lock:
                 cur = self._nvme.get(key)
-                if cur is not None and cur.path == disk_path:
+                if cur is not None and cur.path == disk_path and cur.generation == entry_gen:
                     self._nvme.pop(key, None)
                     self._nvme_bytes = max(0, self._nvme_bytes - cur.file_bytes)
                     self._unindex_if_gone_locked(key)
+                    try:
+                        disk_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 self._stats.corrupt_evictions += 1
-            try:
-                disk_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
-        victims: list[OasisKVSnapshot] = []
+        victims: list[tuple[OasisKVSnapshot, int]] = []
         with self._lock:
             self._stats.nvme_load_count += 1
             self._stats.nvme_load_ms_total += dt_ms
             self._stats.nvme_hits += 1
-            if key in self._nvme:
+            cur_disk = self._nvme.get(key)
+            if cur_disk is not None:
                 self._nvme.move_to_end(key)
-            if promote_to_ram and self._ram_enabled() and snap.nbytes() <= self.cfg.ram_budget_bytes:
+            if (
+                promote_to_ram
+                and self._ram_enabled()
+                and snap.nbytes() <= self.cfg.ram_budget_bytes
+                and (cur_disk is None or cur_disk.generation == entry_gen)
+            ):
                 sz = snap.nbytes()
                 if key in self._ram:
                     _, prev_sz = self._ram.pop(key)
+                    self._ram_gen.pop(key, None)
                     self._ram_bytes = max(0, self._ram_bytes - prev_sz)
                 self._ram[key] = (snap, sz)
+                self._ram_gen[key] = entry_gen
                 self._ram.move_to_end(key)
                 self._ram_bytes += sz
                 victims = self._pop_ram_victims_locked()
@@ -1081,13 +1210,145 @@ class OasisPrefixCache:
         if self.cfg.cache_mode == "ram":
             self.put(keyed_snap, persist_nvme=False)
             return None
-        dst, fsize, dt_ms = self._write_nvme_unlocked(keyed_snap)
-        with self._lock:
-            if keyed_snap.key in self._ram:
-                _, prev_sz = self._ram.pop(keyed_snap.key)
-                self._ram_bytes = max(0, self._ram_bytes - prev_sz)
-            self._commit_nvme_entry_locked(keyed_snap, dst, fsize, dt_ms, count_as_spill=True)
+        staged_tmp, dst, fsize, dt_ms = self._write_nvme_unlocked(keyed_snap)
+        committed = False
+        try:
+            with self._lock:
+                if keyed_snap.key in self._ram:
+                    _, prev_sz = self._ram.pop(keyed_snap.key)
+                    self._ram_gen.pop(keyed_snap.key, None)
+                    self._ram_bytes = max(0, self._ram_bytes - prev_sz)
+                self._commit_nvme_entry_locked(keyed_snap, staged_tmp, dst, fsize, dt_ms, count_as_spill=True)
+                committed = True
+        finally:
+            if not committed:
+                try:
+                    staged_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return dst
+
+    def begin_session_restore(
+        self,
+        session_id: str,
+        *,
+        consume: bool = True,
+    ) -> SessionRestoreClaim | None:
+        """Load a spilled session with an optional exclusive claim; commit on success or abort on failure.
+
+        When `consume=True`, at most one concurrent caller can hold the claim for `session_id`'s
+        current generation while keeping the saved entry intact until `commit_session_restore()`.
+        """
+        key = str(session_id)
+        with self._lock:
+            if key in self._ram:
+                if consume and key in self._active_session_claims:
+                    return None
+                snap, _ = self._ram[key]
+                gen = self._ram_gen.get(key, 0)
+                self._ram.move_to_end(key)
+                self._stats.ram_hits += 1
+                token = 0
+                if consume:
+                    self._claim_counter += 1
+                    token = self._claim_counter
+                    self._active_session_claims[key] = (token, gen)
+                return SessionRestoreClaim(key=key, snap=snap, generation=gen, consume=consume, token=token)
+            entry = self._nvme.get(key)
+            if entry is None:
+                self._stats.misses += 1
+                return None
+            if consume and key in self._active_session_claims:
+                return None
+            disk_path = entry.path
+            gen = entry.generation
+            try:
+                pinned_file = open(disk_path, "rb")
+            except OSError:
+                self._stats.corrupt_evictions += 1
+                self._nvme.pop(key, None)
+                self._nvme_bytes = max(0, self._nvme_bytes - entry.file_bytes)
+                self._unindex_if_gone_locked(key)
+                raise
+            token = 0
+            if consume:
+                self._claim_counter += 1
+                token = self._claim_counter
+                self._active_session_claims[key] = (token, gen)
+
+        t0 = time.perf_counter()
+        try:
+            with pinned_file:
+                snap = OasisKVSnapshot.load_okvp1_file(
+                    pinned_file, source_name=disk_path, verify_crc=self.cfg.verify_crc
+                )
+        except (ValueError, OSError):
+            with self._lock:
+                if consume and self._active_session_claims.get(key) == (token, gen):
+                    self._active_session_claims.pop(key, None)
+                self._stats.corrupt_evictions += 1
+                cur = self._nvme.get(key)
+                if cur is not None and cur.generation == gen:
+                    self._nvme.pop(key, None)
+                    self._nvme_bytes = max(0, self._nvme_bytes - cur.file_bytes)
+                    self._unindex_if_gone_locked(key)
+                    try:
+                        disk_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
+        except BaseException:
+            if consume:
+                with self._lock:
+                    if self._active_session_claims.get(key) == (token, gen):
+                        self._active_session_claims.pop(key, None)
+            raise
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._stats.nvme_load_count += 1
+            self._stats.nvme_load_ms_total += dt_ms
+            self._stats.nvme_hits += 1
+            if consume and (
+                self._active_session_claims.get(key) != (token, gen)
+                or self._current_generation_locked(key) != gen
+            ):
+                return None
+        return SessionRestoreClaim(key=key, snap=snap, generation=gen, consume=consume, token=token)
+
+    def commit_session_restore(self, claim: SessionRestoreClaim) -> bool:
+        """Finalize a session restore claim, deleting the session only if `consume=True` and generation still matches."""
+        with self._lock:
+            if not claim.consume:
+                return True
+            if self._active_session_claims.get(claim.key) != (claim.token, claim.generation):
+                return False
+            self._active_session_claims.pop(claim.key, None)
+            if self._current_generation_locked(claim.key) != claim.generation:
+                return False
+            return self.delete(claim.key)
+
+    def abort_session_restore(self, claim: SessionRestoreClaim) -> None:
+        """Release an exclusive session restore claim on failure, leaving the saved session intact."""
+        if not claim.consume:
+            return
+        with self._lock:
+            if self._active_session_claims.get(claim.key) == (claim.token, claim.generation):
+                self._active_session_claims.pop(claim.key, None)
+
+    def peek_session(self, session_id: str) -> tuple[OasisKVSnapshot, int] | None:
+        """Read a spilled session without deleting it, returning `(snap, generation)` for safe post-restore deletion."""
+        claim = self.begin_session_restore(session_id, consume=False)
+        if claim is None:
+            return None
+        return claim.snap, claim.generation
+
+    def delete_session_if_generation(self, session_id: str, expected_gen: int) -> bool:
+        """Delete a spilled session only if its generation still matches `expected_gen` (never unlinks newer spills)."""
+        key = str(session_id)
+        with self._lock:
+            if self._current_generation_locked(key) != expected_gen:
+                return False
+            return self.delete(key)
 
     def restore_session(
         self,
@@ -1103,56 +1364,20 @@ class OasisPrefixCache:
         key = str(session_id)
         if not delete_after_restore:
             return self.get(key, promote_to_ram=False)
-
-        with self._lock:
-            if key in self._ram:
-                snap, prev_sz = self._ram.pop(key)
-                self._ram_bytes = max(0, self._ram_bytes - prev_sz)
-                self._stats.ram_hits += 1
-                old_disk = self._nvme.pop(key, None)
-                if old_disk is not None:
-                    self._nvme_bytes = max(0, self._nvme_bytes - old_disk.file_bytes)
-                    try:
-                        old_disk.path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                return snap
-            entry = self._nvme.pop(key, None)
-            if entry is None:
-                self._stats.misses += 1
-                return None
-            self._nvme_bytes = max(0, self._nvme_bytes - entry.file_bytes)
-            disk_path = entry.path
-
-        t0 = time.perf_counter()
-        try:
-            snap = OasisKVSnapshot.load_okvp1(disk_path, verify_crc=self.cfg.verify_crc)
-        except (ValueError, OSError):
-            with self._lock:
-                self._stats.corrupt_evictions += 1
-            try:
-                disk_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        finally:
-            try:
-                disk_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        with self._lock:
-            self._stats.nvme_load_count += 1
-            self._stats.nvme_load_ms_total += dt_ms
-            self._stats.nvme_hits += 1
-        return snap
+        claim = self.begin_session_restore(key, consume=True)
+        if claim is None:
+            return None
+        self.commit_session_restore(claim)
+        return claim.snap
 
     def delete(self, key: str) -> bool:
         """Remove an entry from both RAM and NVMe tiers."""
         removed = False
         with self._lock:
+            self._active_session_claims.pop(key, None)
             if key in self._ram:
                 _, prev_sz = self._ram.pop(key)
+                self._ram_gen.pop(key, None)
                 self._ram_bytes = max(0, self._ram_bytes - prev_sz)
                 removed = True
             entry = self._nvme.pop(key, None)

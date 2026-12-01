@@ -55,6 +55,7 @@
 //      - `d_wht_signs_`  : float   [D]             (deterministic +/-1.0f WHT sign vector)
 // ============================================================================
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -582,7 +583,12 @@ public:
     bool is_initialized() const noexcept { return initialized_; }
     bool is_using_uva() const noexcept { return use_uva_; }
     bool has_pending_lookahead() const noexcept;
-    bool has_bg_forked_in_capture() const noexcept { return bg_forked_in_capture_; }
+    bool has_bg_forked_in_capture() const noexcept {
+        return bg_capture_stream_.load(std::memory_order_acquire) != kNoCaptureStream;
+    }
+    bool has_bg_forked_in_capture(cudaStream_t main_stream) const noexcept {
+        return bg_capture_stream_.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(main_stream);
+    }
     const float* wht_signs_dev() const noexcept { return d_wht_signs_; }
     const OasisGgmlConfig& config() const noexcept { return cfg_; }
     const OasisGgmlLayerState& layer_state(int32_t layer) const { return layers_[static_cast<size_t>(layer)]; }
@@ -697,7 +703,8 @@ private:
     OasisGgmlConfig cfg_{};
     bool initialized_          = false;
     bool use_uva_              = true;
-    bool bg_forked_in_capture_ = false;
+    static constexpr uintptr_t kNoCaptureStream = ~static_cast<uintptr_t>(0);
+    std::atomic<uintptr_t> bg_capture_stream_{kNoCaptureStream};
     int32_t prefill_tile_blocks_ = 0;
     cudaStream_t bg_stream_           = nullptr;
     cudaEvent_t  capture_join_event_  = nullptr;  // bg_stream -> main_stream join before cudaStreamEndCapture

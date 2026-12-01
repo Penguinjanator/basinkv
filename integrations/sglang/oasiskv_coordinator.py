@@ -51,6 +51,10 @@ def parse_prefix_cache_config(
     config_json: str | None,
     *,
     model_id: str = "",
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    pp_rank: int = 0,
+    pp_size: int = 1,
 ) -> tuple[PrefixCacheConfig | None, int, str]:
     """Parse prefix/NVMe cache flags from `--oasiskv-config` JSON.
 
@@ -69,6 +73,13 @@ def parse_prefix_cache_config(
     verify_crc = bool(extra.get("prefix_cache_verify_crc", True))
     fsync_nvme = bool(extra.get("prefix_cache_fsync", True))
     eff_model_id = str(extra.get("prefix_cache_model_id") or model_id or "")
+    # Isolate TP/PP KV shards in both namespace signature and NVMe subdirectory so two ranks
+    # sharing one filesystem never overwrite or restore each other's head/layer shards.
+    if tp_size > 1 or pp_size > 1:
+        rank_tag = f"tp{tp_rank}_of_{tp_size}_pp{pp_rank}_of_{pp_size}"
+        eff_model_id = f"{eff_model_id}|{rank_tag}" if eff_model_id else rank_tag
+        if nvme_dir is not None:
+            nvme_dir = str(Path(str(nvme_dir)) / rank_tag)
 
     if raw_mode is None:
         if nvme_dir is None and ram_gb is None:
@@ -192,6 +203,10 @@ class OasisKVCoordinator:
         prefix_cache_min_blocks: int = 4,
         prefix_cache_model_id: str = "",
         config_json: str | None = None,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        pp_rank: int = 0,
+        pp_size: int = 1,
     ) -> None:
         self.pool = pool
         self.allocator = allocator
@@ -202,7 +217,12 @@ class OasisKVCoordinator:
         self.max_bs = max_bs
         if prefix_cache is None and config_json is not None:
             pc_cfg, pc_min_blks, pc_model_id = parse_prefix_cache_config(
-                config_json, model_id=prefix_cache_model_id
+                config_json,
+                model_id=prefix_cache_model_id,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                pp_rank=pp_rank,
+                pp_size=pp_size,
             )
             self.prefix_cache: OasisPrefixCache | None = (
                 OasisPrefixCache(pc_cfg) if pc_cfg is not None else None
@@ -634,18 +654,19 @@ class OasisKVCoordinator:
         """Restore a spilled multi-turn session into `row`, returning `(seq_len, logical_locs, recurrent_state)`."""
         if self.prefix_cache is None or self.cache_mode == "off":
             return None
-        snap = self.prefix_cache.restore_session(str(session_id), delete_after_restore=delete_after_restore)
-        if snap is None:
+        claim = self.prefix_cache.begin_session_restore(str(session_id), consume=delete_after_restore)
+        if claim is None:
             return None
-        alloc_res = self.allocator.alloc_restored_prefix(snap.seq_len)
-        if alloc_res is None:
-            # Re-insert so the spilled session is never silently lost on OOM.
-            if delete_after_restore:
-                self.prefix_cache.spill_session(str(session_id), snap)
-            return None
-        locs, kept_pages = alloc_res
+        snap = claim.snap
         row_i = int(row)
+        locs: torch.Tensor | None = None
+        kept_pages: list[int] | None = None
+        committed = False
         try:
+            alloc_res = self.allocator.alloc_restored_prefix(snap.seq_len)
+            if alloc_res is None:
+                return None
+            locs, kept_pages = alloc_res
             self.req_to_token[row_i, : snap.seq_len].copy_(locs.to(self.req_to_token.device))
             restored_len = self.pool.restore_snapshot(
                 row_i,
@@ -655,12 +676,25 @@ class OasisKVCoordinator:
                 restore_resident_exact=True,
                 seed_resident=True,
             )
+            if delete_after_restore:
+                if not self.prefix_cache.commit_session_restore(claim):
+                    bound = self.pool.unbind_request(row_i)
+                    self.allocator.free_phys_pages_list(bound if bound else kept_pages)
+                    self.pool.release_host_chunks(row_i)
+                    self.allocator.free(locs)
+                    return None
+            committed = True
         except Exception:
-            bound = self.pool.unbind_request(row_i)
-            self.allocator.free_phys_pages_list(bound if bound else kept_pages)
-            self.pool.release_host_chunks(row_i)
-            self.allocator.free(locs)
+            if kept_pages is not None:
+                bound = self.pool.unbind_request(row_i)
+                self.allocator.free_phys_pages_list(bound if bound else kept_pages)
+                self.pool.release_host_chunks(row_i)
+            if locs is not None:
+                self.allocator.free(locs)
             raise
+        finally:
+            if not committed:
+                self.prefix_cache.abort_session_restore(claim)
         self._restored_prefix_len[row_i] = restored_len
         self._restored_locs_by_row[row_i] = locs
         # Keep the host coordinator clock monotonic above restored exact LRS timestamps so the
@@ -720,9 +754,29 @@ class OasisKVCoordinator:
         self._prime_row_after_prefill(row, S)
         return surplus
 
+    @staticmethod
+    def _is_cacheable_req(req: Any) -> bool:
+        """Fail closed for requests whose KV depends on non-token inputs (multimodal, embeds, LoRA, salt)."""
+        mm = getattr(req, "multimodal_inputs", None)
+        if mm is not None:
+            checker = getattr(mm, "contains_mm_input", None)
+            if not callable(checker) or checker():
+                return False
+        if getattr(req, "input_embeds", None) is not None:
+            return False
+        if getattr(req, "positional_embed_overrides", None) is not None:
+            return False
+        if getattr(req, "lora_path", None) or getattr(req, "lora_id", None):
+            return False
+        if getattr(req, "cache_salt", None):
+            return False
+        return True
+
     @torch.no_grad()
     def _maybe_auto_cache_prefix(self, req: Any, row: int, S: int) -> None:
         if self.prefix_cache is None or self.cache_mode == "off" or req is None:
+            return
+        if not self._is_cacheable_req(req):
             return
         toks = (
             getattr(req, "full_untruncated_fill_ids", None)

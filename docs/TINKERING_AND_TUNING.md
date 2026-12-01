@@ -23,18 +23,24 @@ OasisKV trades a bounded GPU-resident KV working set (`W = 2,048` tokens/request
 
 ### A. `llama.cpp` (Single-User 64K-256K+ Local & Cloud Serving)
 
-Recommended defaults for hybrid models (Qwen3.5/3.6/3.8, IBM Granite-4.0-H, NVIDIA Nemotron-Nano):
+Recommended quality defaults for hybrid models (Qwen3.5/3.6/3.8, IBM Granite-4.0-H, NVIDIA Nemotron-Nano):
 
 ```bash
 ./build-cuda/bin/llama-server \
   -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
   -ngl 99 -c 262144 -fa 1 -np 1 \
   --oasiskv \
-  --oasiskv-index sphere \
-  --oasiskv-beta 0.10 \
-  --oasiskv-kv-quant wht_int4 \
+  --oasiskv-index quest \
+  --oasiskv-alpha 0.25 \
+  --oasiskv-kv-quant int8 \
   --oasiskv-resident 2048 \
   --oasiskv-cap 8
+```
+
+When host RAM or GPU index VRAM is tight (e.g., 256K on a 24 GB L4 or smaller RAM hosts), switch to the high-compression tier (`1.97x` smaller host KV, `3.82x` smaller GPU index):
+
+```bash
+--oasiskv-index sphere --oasiskv-beta 0.10 --oasiskv-kv-quant wht_int4
 ```
 
 For **pure full-attention models** (e.g., `Qwen3-8B`, `Llama-3`, `Qwen2.5`, 32+ attention layers), double the working set to protect multi-layer accuracy (`0/28` discordant RULER items at 16K/32K):
@@ -43,7 +49,7 @@ For **pure full-attention models** (e.g., `Qwen3-8B`, `Llama-3`, `Qwen2.5`, 32+ 
 --oasiskv-resident 4096 --oasiskv-cap 8
 ```
 
-Add **tiered RAM/NVMe prompt caching** (bit-identical restore across restarts):
+Add **tiered RAM/NVMe prompt caching** (bit-identical restore across restarts; note that `OKVS1` v2 adds `wht_seed` and `rope_dim` header validation and rejects older v1 checkpoints, so clear any legacy v1 `.okvs1` files on upgrade):
 
 ```bash
 --oasiskv-cache-mode mixed \
@@ -63,7 +69,17 @@ Quick throughput sweep with `llama-bench`:
 
 ### B. SGLang (Multi-User High-Concurrency Long-Context Serving)
 
-**1. Recommended production profile (`WHT-INT4` + `SphereIndex` + lazy host slabs + streaming prefill):**
+Install editable SGLang before running `apply_wiring.py`:
+
+```bash
+pip install -e .
+git clone https://github.com/sgl-project/sglang.git /tmp/sglang
+git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+pip install -e /tmp/sglang/python
+python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
+```
+
+**1. Recommended quality profile (`INT8` host KV + Quest `INT8` `alpha=0.25` + successor co-fetch + lazy host slabs + streaming prefill):**
 
 ```bash
 python3 -m sglang.launch_server \
@@ -76,14 +92,17 @@ python3 -m sglang.launch_server \
     "resident_tokens": 2048,
     "sink_blocks": 4,
     "local_blocks": 8,
-    "transfer_cap_c": 8,
-    "index_quant": "sphere_int4",
-    "sphere_beta": 0.10,
-    "pcie_quant": "wht_int4",
+    "transfer_cap_c": 16,
+    "index_quant": "int8",
+    "quest_alpha": 0.25,
+    "pcie_quant": "int8",
+    "successor_cofetch": true,
     "lazy_host_slabs": true,
     "streaming_prefill": true
   }'
 ```
+
+*(With abundant host RAM, `"pcie_quant": "none"` keeps uncompressed BF16. For maximum host concurrency or tight RAM/NVMe budgets, switch to the high-compression tier: `"pcie_quant": "wht_int4", "index_quant": "sphere_int4", "sphere_beta": 0.10`.)*
 
 **2. Add Hybrid `NEXTN` MTP speculative decoding (single-user `54.6 t/s` at 64K and `65.1 t/s` at 128K on 27B-FP8):**
 
@@ -120,7 +139,7 @@ PYTHONPATH=.:src VLLM_ENABLE_V1_MULTIPROCESSING=0 vllm serve Qwen/Qwen3-8B \
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "cache_mode": "mixed",
-      "pcie_quant": "wht_int4",
+      "pcie_quant": "int8",
       "prefix_cache_dir": "/nvme/oasiskv_vllm",
       "prefix_cache_ram_gb": 8,
       "prefix_cache_nvme_gb": 256,
@@ -128,6 +147,8 @@ PYTHONPATH=.:src VLLM_ENABLE_V1_MULTIPROCESSING=0 vllm serve Qwen/Qwen3-8B \
     }
   }'
 ```
+
+*(Set `"pcie_quant": "wht_int4"` for `1.94x` smaller on-disk NVMe caches and `1.36x` faster NVMe loads, or `"none"` for uncompressed BF16.)*
 
 For multi-GPU TP/PP, omit `VLLM_ENABLE_V1_MULTIPROCESSING=0` and use `"cache_mode": "nvme"` or `"mixed"` (each rank shards cleanly into `tp<r>_pp<p>/`).
 
@@ -137,10 +158,10 @@ For multi-GPU TP/PP, omit `VLLM_ENABLE_V1_MULTIPROCESSING=0` and use `"cache_mod
 
 | Knob | Options | Recommended | Tradeoff |
 |---|---|---|---|
-| **Host/PCIe KV format** (`pcie_quant` / `--oasiskv-kv-quant`) | `none`, `int8`, `wht_int4` | **`wht_int4`** | `wht_int4` halves host RAM, PCIe traffic, and NVMe snapshot size (`1.97x` / `1.94x` smaller than `int8` at `D=256/128`, `3.88x` / `3.76x` smaller than BF16). Matched `INT8` within `0.3-0.6 pp` on 7-task RULER and scored `45.0%` vs `42.5%` stock on LongBench v2 (`n=80`, paired 95% CI `[-3.8, +8.8]`, which crosses `-2 pp`). |
-| **Block index** (`index_quant` / `--oasiskv-index`) | `quest` (`int8`), `sphere` (`sphere_int4`) | **`sphere_int4`** (`beta=0.10`) | `3.82x` smaller GPU index memory (`7.53x` vs BF16 min/max at `D=256`) and faster scoring than Quest INT8; evaluated on partial-RoPE Qwen hybrids and pure-NoPE Granite-4.0-H-Small. |
+| **Host/PCIe KV format** (`pcie_quant` / `--oasiskv-kv-quant`) | `none`, `int8`, `wht_int4` | **`int8`** (default), **`wht_int4`** (tight RAM/NVMe) | 3-tier ladder: **`none` (BF16)** is lossless when host RAM is abundant (SGLang/vLLM). **`int8`** halves host RAM and PCIe traffic vs BF16 while matching BF16 rare-identifier logit margins within ~0.1 to 0.5 nats (`+12.75` to `+13.00` vs `+12.50` to `+13.12` in our 6-arm H100 ablation) and works across all three engines. **`wht_int4`** halves host RAM, PCIe traffic, and NVMe snapshots again (`1.97x` / `1.94x` smaller than `int8` at `D=256/128`, `3.88x` / `3.76x` vs BF16) with `<0.5%` decode delta and matched RULER/LongBench v2 parity (`45.0%` vs `42.5%`), at the cost of ~5 nat tighter runner-up margins on rare exact identifiers (`+7.75` to `+7.88`). |
+| **Block index** (`index_quant` / `--oasiskv-index`) | `quest` (`int8`), `sphere` (`sphere_int4`) | **`quest` (`int8`, `alpha=0.25`)** (default), **`sphere_int4`** (`beta=0.10`, tight VRAM) | Quest `INT8` (`alpha=0.25`, `520 B/blk` at `D=256`) preserves per-dimension min/max bounds and avoids `SphereIndex` centroid-dilution spikes under 4-token `NEXTN` MTP at 199K (`-0.06` mean / `+1.50` worst nat delta vs `+2.44` / `+4.87`, or `+6.12` even with BF16+`sphere_int4`). `SphereIndex` (`136 B/blk`) cuts GPU index memory `3.82x` vs Quest `INT8` (`7.53x` vs BF16 min/max) and is faster to score on long contexts without MTP or when VRAM is tight. |
 | **GPU working set** (`resident_tokens` / `--oasiskv-resident`) | `1024`, `2048`, `4096` (or `0` auto in llama.cpp) | **`2048`** (hybrids), **`4096`** (pure-attn) | Bounds per-request resident GPU KV payload (index still grows with context). At `2048` tokens, Qwen hybrids stayed at `100%` on 5 retrieval/QA RULER tasks at 64K/128K while `cwe` dropped to `45-57%` at 128K; pure-attention models (`Qwen3-8B`) need `4096` to avoid multi-layer recall drops. |
-| **Per-step admission cap** (`transfer_cap_c` / `--oasiskv-cap`) | `2`, `4`, `8`, `16` | **`8`** | Max evicted blocks admitted per KV head per decode step. `C=8` catches rapid topic shifts and multi-needle queries with negligible PCIe cost under `wht_int4`. |
+| **Per-step admission cap** (`transfer_cap_c` / `--oasiskv-cap`) | `2`, `4`, `8`, `16` | **`8`** (`llama.cpp`), **`16`** (SGLang w/ `successor_cofetch`) | Max evicted blocks admitted per KV head per decode step. `C=8` catches rapid topic shifts; `C=16` gives 1-hop `b+1` co-fetch headroom during agent tool calling. |
 | **Cold block-sparse prefill** (`sparse_prefill`) | `false`, `true` | **`true` above ~123K cold prompts** | Uses fused Triton block-sparse attention + 1-launch UVA `wht_int4` gather. **Timing config** (`1` dense layer, sink `256`, local `2,048`, top-k `4,096`, `union_topk_tokens=8,192`, total prior cap `10,496`) was slower at `61,541` tok, first beat dense at `123,091` tok (`1.05x`), and reached `1.31x` mean / `1.32x` steady TTFT at `240,391` tok (`40/40` 5-field probe checks). **Quality config** (`2` dense layers, sink `64`, local `8,192`, top-k `8,192`, `union_topk_tokens=16,384`, cap `24,640`) passed `24/24` retrieval/multi-hop RULER items (`93.9%` vs `95.5%` 7-task mean; `cwe` `57.5%` vs `68.7%`). |
 | **Host RAM cap** (`host_ram_gb`, `lazy_host_slabs`) | `auto` or explicit GiB | **`lazy_host_slabs: true` + `auto`** | Auto-caps pinned host RAM at `<=65%` of post-load `MemAvailable` (leaving `>=16 GiB` unpinned for OS). Set `host_ram_gb` explicitly if sharing a box with other services. |
 | **Non-UVA / containerized hosts** (`OASISKV_DISABLE_UVA=1`) | Auto-detected | Auto | On containers that restrict UVA (`cuMemHostRegister`), `llama.cpp` automatically falls back to double-buffered async staging (`97.2 t/s` @ 256K vs `141 t/s` UVA). |

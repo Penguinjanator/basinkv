@@ -8,7 +8,7 @@
 
 Long-context serving hits the same memory wall on both local workstations and datacenter GPUs: KV cache grows linearly with sequence length, forcing stock engines to OOM or serialize batches while reading gigabytes of cold history on every decoded token.
 
-**BasinKV** keeps a fixed-size working set of KV blocks per full-attention head in GPU memory (2,048 tokens by default), offloads the full rotated 4-bit history (`WHT-INT4`) to pinned host RAM or NVMe, scores evicted blocks on GPU with a 136-byte compressed index (`SphereIndex`), and prefetches newly needed blocks asynchronously over PCIe UVA behind layer compute. Because the resident GPU buffer has a static shape, **FlashAttention, FlashInfer, and full-model CUDA graphs run unmodified**.
+**BasinKV** keeps a fixed-size working set of KV blocks per full-attention head in GPU memory (2,048 tokens by default), offloads the full KV history to pinned host RAM or NVMe (`INT8` by default, uncompressed `BF16` when RAM is abundant, or rotated 4-bit `WHT-INT4` for maximum compression), scores evicted blocks on GPU (Shrunk-Box Quest `INT8` with `alpha = 0.25` by default, or 136-byte `SphereIndex` for tightest VRAM), and prefetches newly needed blocks asynchronously over PCIe UVA behind layer compute. Because the resident GPU buffer has a static shape, **FlashAttention, FlashInfer, and full-model CUDA graphs run unmodified**.
 
 ---
 
@@ -62,18 +62,22 @@ cmake --build build --target llama-server llama-bench -j
 ./build/bin/llama-server -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
   -ngl 99 -c 262144 -b 1024 -ub 1024 -fa on -np 1 \
   --oasiskv --oasiskv-resident 2048 --oasiskv-cap 8 \
-  --oasiskv-index sphere --oasiskv-beta 0.10 --oasiskv-kv-quant wht_int4
+  --oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8
 ```
 
 ### 2. SGLang
 
 ```bash
-python3 integrations/sglang/apply_wiring.py /path/to/sglang integrations/sglang
+pip install -e .
+git clone https://github.com/sgl-project/sglang.git /tmp/sglang
+git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+pip install -e /tmp/sglang/python
+python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
 
 python3 -m sglang.launch_server \
   --model-path Qwen/Qwen3.8-27B-FP8 --context-length 262144 \
   --enable-oasiskv --attention-backend oasiskv --disable-radix-cache --page-size 16 \
-  --oasiskv-config '{"resident_tokens":2048,"sink_blocks":4,"local_blocks":8,"transfer_cap_c":16,"pcie_quant":"wht_int4","index_quant":"sphere_int4","sphere_beta":0.10,"successor_cofetch":true,"lazy_host_slabs":true,"streaming_prefill":true,"draft_ring_window":4096,"draft_ring_sink":64}' \
+  --oasiskv-config '{"resident_tokens":2048,"sink_blocks":4,"local_blocks":8,"transfer_cap_c":16,"pcie_quant":"int8","index_quant":"int8","quest_alpha":0.25,"successor_cofetch":true,"lazy_host_slabs":true,"streaming_prefill":true,"draft_ring_window":4096,"draft_ring_sink":64}' \
   --speculative-algorithm NEXTN --speculative-num-steps 3 \
   --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
   --enable-linear-replayssm-spec
@@ -88,13 +92,15 @@ vllm serve Qwen/Qwen3-8B --kv-transfer-config '{
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
     "cache_mode": "mixed",
-    "pcie_quant": "wht_int4",
-    "cache_dir": "/tmp/basinkv_cache",
-    "cache_ram_gb": 4.0,
-    "cache_nvme_gb": 32.0
+    "pcie_quant": "int8",
+    "prefix_cache_dir": "/tmp/basinkv_cache",
+    "prefix_cache_ram_gb": 4.0,
+    "prefix_cache_nvme_gb": 32.0
   }
 }'
 ```
+
+*(The zero-fork vLLM V1 plugin persists host KV formats only (`none`, `int8`, or `wht_int4`), with no Quest or SphereIndex block index. For tight host RAM, NVMe budgets, or maximum multi-user concurrency, switch to the high-compression tier: `--oasiskv-index sphere --oasiskv-beta 0.10 --oasiskv-kv-quant wht_int4` in `llama.cpp`, `"pcie_quant": "wht_int4", "index_quant": "sphere_int4", "sphere_beta": 0.10` in SGLang, or `"pcie_quant": "wht_int4"` in vLLM. In SGLang and vLLM with abundant host RAM, `"pcie_quant": "none"` keeps uncompressed BF16.)*
 
 ---
 
@@ -104,13 +110,14 @@ vllm serve Qwen/Qwen3-8B --kv-transfer-config '{
 2. **`SphereIndex` (136 bytes/block, `7.53x` smaller than BF16 min/max).** Instead of storing per-block BF16 min/max bounds (`1,024 B/blk` at `D = 256`), SphereIndex rotates the block centroid with a fixed randomized Walsh-Hadamard transform, quantizes it to symmetric INT4, and appends two FP16 subspace radii (`r_rope`, `r_nope`). At `D = 256`, Top-8 salient-event recall improves from `61.8%` to `70.2%` while cutting index memory `7.53x`.
 3. **`WHT-INT4` rotated host KV (`1.97x` smaller than INT8).** Each offloaded K and V vector is Hadamard-rotated and quantized to symmetric 4-bit (`D/2 + 4` bytes/vector), cutting synthetic outlier L2 error `3.9x` vs naive INT4 and doubling host concurrency and NVMe cache density at equal decode speed.
 4. **Engine plumbing that respects CUDA graphs.** Static fixed-shape GPU slabs, lazy host slab allocation guarded by `/proc/meminfo`, a ring-mapped FP8 draft KV pool for hybrid `NEXTN` MTP, direct-to-host streaming prefill, an optional fused Triton block-sparse prefill kernel (`-10.50 s` at 240K), and atomic CRC32-checked `OKVP1`/`OKVS1` prefix snapshots (including recurrent states for hybrids).
-5. **1-hop successor (`b + 1`) co-fetch for induction heads.** Running BasinKV live in coding agents exposed a block-sparse failure mode: when a multi-token cue (`<tool_call>\n<function=`) straddles a 16-token block boundary, fetching block `b` without `b + 1` flips induction-head logits by +30 to +40 nats (`30%` to `60%` failure rate at offsets 14 or 15 vs `0/43` aligned). Propagating each eligible block's score one hop forward (`nextafter(score[b], -inf)`) before top-k selection eliminates the split at zero VRAM cost (`0/30` live boundary failures on H100).
+5. **Best-effort 1-hop successor (`b + 1`) co-fetch for induction heads.** Running BasinKV live in coding agents exposed a block-sparse failure mode: when a multi-token cue (`<tool_call>\n<function=`) straddles a 16-token block boundary, fetching block `b` without `b + 1` flips induction-head logits by +30 to +40 nats (`30%` to `60%` failure rate at offsets 14 or 15 vs `0/43` aligned). Propagating each eligible block's score one hop forward (`nextafter(score[b], -inf)`) before top-k selection promotes boundary-straddling pairs at zero VRAM cost (`0/30` observed live boundary failures on H100).
 
 ---
 
 ## Quality and practical notes
 
 - **Quality parity on hybrids:** `100%` retrieval/QA on 64K to 128K RULER, `18/18` on 128K to 192K 3-turn iterative coding, `7/10` vs `7/10` on 128K/224K RepoPatch-LC, `45.0%` vs `42.5%` stock on an 80-item stratified LongBench v2 subset (paired 95% CI `-3.8` to `+8.8` pts), and flat throughput across non-Qwen Mamba2 hybrids (IBM Granite-4.0-H-Small and NVIDIA Nemotron-Nano-9B-v2).
+- **Choosing host KV and index precision:** A controlled 6-arm H100 logit ablation on 66K to 199K live coding transcripts (`Qwen3.8-27B-FP8`) showed why `int8` + Quest `INT8` (`alpha = 0.25`) is the cleanest default: `int8` matches uncompressed BF16 runner-up logit margins on rare exact identifiers (`+12.75` to `+13.00` vs `+12.50` to `+13.12` nats), whereas `wht_int4` compresses tail margins by ~5 nats (`+7.75` to `+7.88` nats). Under 4-token `NEXTN` MTP at 199K, Quest `INT8` (`alpha = 0.25`) also avoids occasional `SphereIndex` centroid-dilution spikes (`-0.06` mean / `+1.50` worst nat delta vs `+2.44` / `+4.87` under `wht_int4` + `sphere_int4`, and `+6.12` worst even under BF16 + `sphere_int4`). Reach for `wht_int4` + `sphere_int4` when host RAM, NVMe footprint, or peak concurrency is the binding constraint (as in our `24 GB` L4 and `1.02M`-token SGLang throughput runs above).
 - **When full KV already fits in HBM:** Stock full-HBM serving is still faster when there is no memory pressure. On H100 `Qwen3.6-35B-A3B-FP8` at `B = 16 x 64K` (where all 20 GiB of BF16 KV fits comfortably in HBM), stock decodes `20.1%` faster (`1,141.2` vs `950.2 tok/s`), while BasinKV holds resident KV near `2 GiB` so concurrency and context can keep scaling past the HBM wall (details in §5.8 of the [technical paper](./oasiskv_v2_paper.md)).
 - **Tuning pure-attention models:** Deep 36-layer pure-attention models (`Qwen3-8B`) compound per-layer misses more steeply than interleaved hybrids; use `W = 4,096` instead of `2,048`.
 - **Global counting at sub-1% budgets:** Unkeyed global counting tasks like 240K RULER `cwe` (finding the 10 most common words scattered across ~300 blocks) drop from `50%` to `0%` under a `0.83%` resident window (`W = 2,048` of 245K); see §6.1 of the [technical paper](./oasiskv_v2_paper.md) for the full depth breakdown and sampling analysis.

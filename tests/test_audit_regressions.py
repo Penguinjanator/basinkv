@@ -359,3 +359,555 @@ def test_sglang_overlap_inline_admit_prefill_priming_and_kvcache_surface():
     with pytest.raises(RuntimeError, match="not enough physical pages"):
         alloc9.alloc_device_buffer(l_raw)
     assert int(alloc9.logical_to_phys_page[lp].item()) == orig_phys
+
+
+# ---------------------------------------------------------------------------
+# Codex Astra pre-release audit regressions (P1-1..P1-8, P2-1..P2-2)
+# ---------------------------------------------------------------------------
+
+
+def test_cuda_ext_cache_private_dir_and_symlink_rejection(tmp_path, monkeypatch):
+    """P1-1: CUDA JIT extension cache enforces 0700 private dirs and refuses symlinks."""
+    import stat
+    from oasiskv._cuda_ext_cache import resolve_private_cuda_cache_dir
+
+    base = tmp_path / "ext_cache"
+    monkeypatch.setenv("OASISKV_CACHE_DIR", str(base))
+    d = resolve_private_cuda_cache_dir("uva")
+    assert d.is_dir()
+    assert (d.stat().st_mode & 0o077) == 0
+
+    # Symlink target must be rejected
+    evil = tmp_path / "evil_real"
+    evil.mkdir()
+    link = base / "sphere"
+    link.symlink_to(evil)
+    with pytest.raises(PermissionError, match="symlink"):
+        resolve_private_cuda_cache_dir("sphere")
+
+
+def test_sparse_prefill_intra_block_token_causality():
+    """P1-2: Perturbing query token 1 INSIDE query block 0 must leave query token 0's output bit-identical."""
+    from oasiskv.sparse_prefill import (
+        SparsePrefillConfig,
+        block_sparse_prefill_attention,
+        gather_union_kv,
+        select_sparse_prefill_blocks,
+    )
+    from oasiskv.sphere_index_cuda import make_randomized_wht_signs, sphere_seal_blocks
+
+    gen = torch.Generator().manual_seed(99)
+    prior_len, chunk_len, h_q, h_kv, d, block = 512, 32, 4, 2, 64, 16
+    q = torch.randn((chunk_len, h_q, d), generator=gen)
+    k = torch.randn((prior_len + chunk_len, h_kv, d), generator=gen)
+    v = torch.randn((prior_len + chunk_len, h_kv, d), generator=gen)
+    signs = make_randomized_wht_signs(d)
+    k_blks = k[:prior_len].transpose(0, 1).reshape(h_kv, prior_len // block, block, d)
+    packed, scale, radii = sphere_seal_blocks(k_blks, signs, d // 4)
+
+    cfg = SparsePrefillConfig(
+        enabled=True, q_block_size=16, sink_tokens=16, local_window=32,
+        topk_tokens=32, union_topk_tokens=48, dense_first_n_layers=0, min_context_for_sparse=1,
+    )
+    sel_a = select_sparse_prefill_blocks(q, packed, scale, radii, prior_len, block, cfg, signs=signs, rope_dim=d // 4)
+    k_ua, v_ua = gather_union_kv(k, v, sel_a)
+    out_a = block_sparse_prefill_attention(q, k_ua, v_ua, sel_a, k_chunk=k[prior_len:], v_chunk=v[prior_len:])
+
+    # Perturb token 1 (strictly INSIDE query block 0 of size 16!)
+    q_pert = q.clone()
+    q_pert[1:] = -50.0 * q_pert[1:] + 7.0
+    sel_b = select_sparse_prefill_blocks(q_pert, packed, scale, radii, prior_len, block, cfg, signs=signs, rope_dim=d // 4)
+    k_ub, v_ub = gather_union_kv(k, v, sel_b)
+    out_b = block_sparse_prefill_attention(q_pert, k_ub, v_ub, sel_b, k_chunk=k[prior_len:], v_chunk=v[prior_len:])
+
+    torch.testing.assert_close(out_a[:1], out_b[:1], rtol=0.0, atol=0.0)
+
+
+def test_vllm_and_sglang_prefix_cache_bypass_non_token_inputs(tmp_path):
+    """P1-3: LoRA, multimodal, cache_salt, and input_embeds bypass BOTH prefix lookup and auto-save."""
+    from types import SimpleNamespace
+    from integrations.vllm.oasiskv_connector import OasisKVConnector
+
+    # vLLM connector bypass checks
+    assert OasisKVConnector._is_cacheable_request(SimpleNamespace(prompt_token_ids=[1, 2, 3]))
+    assert not OasisKVConnector._is_cacheable_request(SimpleNamespace(lora_request=object()))
+    assert not OasisKVConnector._is_cacheable_request(SimpleNamespace(cache_salt="tenant-a"))
+    assert not OasisKVConnector._is_cacheable_request(SimpleNamespace(mm_features=[object()]))
+    assert not OasisKVConnector._is_cacheable_request(SimpleNamespace(prompt_embeds=torch.zeros(2, 4)))
+
+    # SGLang coordinator auto-cache bypass checks
+    assert OasisKVCoordinator._is_cacheable_req(SimpleNamespace(input_embeds=None, positional_embed_overrides=None))
+    assert not OasisKVCoordinator._is_cacheable_req(SimpleNamespace(input_embeds=torch.zeros(2, 4)))
+    assert not OasisKVCoordinator._is_cacheable_req(SimpleNamespace(lora_path="/tmp/adapter"))
+    assert not OasisKVCoordinator._is_cacheable_req(SimpleNamespace(cache_salt="salt-1"))
+    assert not OasisKVCoordinator._is_cacheable_req(
+        SimpleNamespace(multimodal_inputs=SimpleNamespace(contains_mm_input=lambda: True))
+    )
+    assert OasisKVCoordinator._is_cacheable_req(
+        SimpleNamespace(multimodal_inputs=SimpleNamespace(contains_mm_input=lambda: False))
+    )
+
+
+def test_sglang_tp_pp_prefix_cache_isolation(tmp_path):
+    """P1-4: SGLang TP/PP ranks get distinct NVMe subdirs and distinct model_id namespaces."""
+    import json
+    from integrations.sglang.oasiskv_coordinator import parse_prefix_cache_config
+
+    cfg_json = json.dumps({"cache_mode": "mixed", "prefix_cache_dir": str(tmp_path)})
+    c0, _, mid0 = parse_prefix_cache_config(cfg_json, model_id="Qwen3.8-27B", tp_rank=0, tp_size=2)
+    c1, _, mid1 = parse_prefix_cache_config(cfg_json, model_id="Qwen3.8-27B", tp_rank=1, tp_size=2)
+    assert c0 is not None and c1 is not None
+    assert c0.nvme_dir != c1.nvme_dir
+    assert "tp0_of_2" in str(c0.nvme_dir) and "tp1_of_2" in str(c1.nvme_dir)
+    assert mid0 != mid1
+
+
+def test_sglang_export_snapshot_flushes_decode_tail_and_scrubs_invalid_pages():
+    """P1-5: Aligned decode export flushes live tail KV/scales, and exact export scrubs invalid slots & tail padding."""
+    cfg = OasisConfig(
+        num_layers=1, num_q_heads=4, num_kv_heads=2, head_dim=16, block_size=4,
+        max_seq_len=64, resident_tokens=16, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="int8", index_quant="int8", kv_dtype=torch.float32,
+        batch_size=2,
+    )
+    pool = OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu")
+    # Fill every physical page with sentinel 99.0 first to detect any unscrubbed stale page leakage!
+    pool.k_buffer[0].fill_(99.0)
+    pool.v_buffer[0].fill_(99.0)
+    pool.bind_request(0, [1, 2, 3, 4])
+    # Prefill 7 tokens (1 full block + 3 tail tokens), then decode token #8 to hit aligned boundary 8 (block 1 full).
+    k7 = torch.full((7, 2, 16), 2.0)
+    v7 = torch.full((7, 2, 16), 3.0)
+    pool.commit_prefill_layer(0, 0, k7, v7)
+    pool.seq_lens[0] = 7
+    k8 = torch.full((1, 2, 16), 5.0)
+    v8 = torch.full((1, 2, 16), 6.0)
+    pool.append_decode_tokens(0, torch.tensor([0]), torch.tensor([7]), k8, v8)
+    pool.seq_lens[0] = 8
+
+    # Aligned export at seq_len=8 MUST have flushed token 7 (value 5.0 -> non-zero scale ~5/127) to host!
+    snap_aligned = pool.export_snapshot(0, key="k8", model_id="m", align_to_block=True)
+    assert snap_aligned.n_blocks == 2
+    assert snap_aligned.host_k_scale is not None
+    tok7_scale = float(snap_aligned.host_k_scale[0, 0, 1, 3, 0].item())
+    assert tok7_scale > 0.03, f"unflushed decode tail scale was {tok7_scale}"
+
+    # Exact export at seq_len=8 with sparse slots [1, 2] invalid (gpu_to_cpu < 0) MUST zero invalid pages (no 99.0!)
+    snap_exact = pool.export_snapshot(0, key="s8", model_id="m", align_to_block=False, include_resident_exact=True)
+    assert snap_exact.resident_exact is not None
+    hot_k = snap_exact.resident_exact["hot_k"]
+    g2c = snap_exact.resident_exact["gpu_to_cpu"]
+    for s in range(cfg.resident_blocks):
+        if bool((g2c[0, :, s] < 0).all().item()):
+            assert float(hot_k[0, s].abs().max().item()) == 0.0, f"stale sentinel 99.0 leaked in invalid slot {s}"
+
+
+def test_sglang_failed_restore_session_preserves_saved_session(tmp_path):
+    """P1-6: Failed restore_session (e.g. model_id mismatch) must NOT delete the saved session."""
+    from oasiskv.prefix_cache import OasisPrefixCache, PrefixCacheConfig
+
+    cfg = OasisConfig(
+        num_layers=1, num_q_heads=4, num_kv_heads=2, head_dim=16, block_size=4,
+        max_seq_len=64, resident_tokens=16, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="none", kv_dtype=torch.float32, batch_size=2,
+    )
+    pool = OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu")
+    alloc = OasisTokenToKVPoolAllocator(logical_size=128, kvcache=pool)
+    r2t = torch.zeros((2, 64), dtype=torch.int64)
+    pc = OasisPrefixCache(PrefixCacheConfig(cache_mode="ram", ram_budget_bytes=16 << 20, nvme_dir=str(tmp_path)))
+    coord_a = OasisKVCoordinator(pool, alloc, r2t, max_bs=2, prefix_cache=pc, prefix_cache_model_id="model-A")
+    pool.bind_request(0, alloc._take(alloc.free_phys_pages, 4))
+    pool.commit_prefill_layer(0, 0, torch.randn(12, 2, 16), torch.randn(12, 2, 16))
+    pool.seq_lens[0] = 12
+    coord_a.spill_session("sess-keep", 0)
+
+    # Mismatched model_id fails validation -> saved session MUST still exist in cache!
+    coord_b = OasisKVCoordinator(pool, alloc, r2t, max_bs=2, prefix_cache=pc, prefix_cache_model_id="model-B")
+    with pytest.raises(ValueError):
+        coord_b.restore_session("sess-keep", row=1, delete_after_restore=True)
+    assert pc.peek_session("sess-keep") is not None
+
+    # Now matching model_id succeeds and consumes the session cleanly.
+    res = coord_a.restore_session("sess-keep", row=1, delete_after_restore=True)
+    assert res is not None and res[0] == 12
+    assert pc.peek_session("sess-keep") is None
+
+
+def test_wht_dequant_validates_scale_shape_dtype_and_width():
+    """P1-8: WHT-INT4 dequantization rejects wrong packed dtype, unsupported width, or mismatched scale shape."""
+    from oasiskv.wht_int4_kv import dequantize_wht_int4_per_token, make_wht_kv_signs
+
+    signs = make_wht_kv_signs(64)
+    packed = torch.zeros((4, 32), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="scale shape"):
+        dequantize_wht_int4_per_token(packed, torch.ones((2, 1)), signs, torch.float32)
+    with pytest.raises(TypeError, match="uint8"):
+        dequantize_wht_int4_per_token(packed.to(torch.int8), torch.ones((4, 1)), signs, torch.float32)
+    with pytest.raises(ValueError, match="head_dim"):
+        dequantize_wht_int4_per_token(torch.zeros((4, 10), dtype=torch.uint8), torch.ones((4, 1)), torch.ones(20), torch.float32)
+
+
+def test_standalone_tiered_pool_rejects_wht_int4_and_preserves_local1_dense():
+    """P2-1 & P2-2: Standalone TieredKVPool rejects unsupported wht_int4 and keeps history when local_blocks=1."""
+    cfg_wht = OasisConfig(
+        num_layers=1, num_q_heads=2, num_kv_heads=1, head_dim=64, block_size=4,
+        max_seq_len=64, resident_tokens=16, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="wht_int4",
+    )
+    with pytest.raises(NotImplementedError, match="wht_int4"):
+        TieredKVPool(cfg_wht, device="cpu")
+
+    # local_blocks=1 inside dense budget (W=8 -> 32 tokens): appending 9 tokens must expose ALL 9 valid tokens!
+    cfg_l1 = OasisConfig(
+        num_layers=1, num_q_heads=2, num_kv_heads=1, head_dim=8, block_size=4,
+        max_seq_len=64, resident_tokens=32, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="none", kv_dtype=torch.float32,
+    )
+    pool = TieredKVPool(cfg_l1, device="cpu")
+    for t in range(9):
+        pool.append_token_layer(0, torch.full((1, 8), float(t + 1)), torch.full((1, 8), float(t + 1)))
+    valid_blocks = set(pool.gpu_to_cpu[0, 0][pool.gpu_to_cpu[0, 0] >= 0].tolist())
+    assert valid_blocks == {0, 1, 2}, f"local_blocks=1 dropped dense block: {valid_blocks}"
+
+
+# ---------------------------------------------------------------------------
+# Codex Sol follow-up hardening regressions (ancestors, partial hot slots,
+# wired get_parallel(), kv_producer salt, concurrent NVMe restore/spill)
+# ---------------------------------------------------------------------------
+
+
+def test_cuda_ext_cache_rejects_writable_ancestor_and_uses_unpredictable_fallback(tmp_path, monkeypatch):
+    """Sol P1-A: Rejects group/world-writable ancestors and avoids predictable `/tmp/oasiskv_cuda_ext_<uid>`."""
+    import os
+    import shutil
+    import oasiskv._cuda_ext_cache as cec
+
+    writable_parent = tmp_path / "world_writable"
+    writable_parent.mkdir(mode=0o777)
+    os.chmod(writable_parent, 0o777)
+    monkeypatch.setenv("OASISKV_CACHE_DIR", str(writable_parent / "sub"))
+    with pytest.raises(PermissionError, match="writable by group/others"):
+        cec.resolve_private_cuda_cache_dir("uva")
+
+    # Fallback when OASISKV_CACHE_DIR / XDG_CACHE_HOME unset and HOME unavailable uses random mkdtemp (0700)
+    monkeypatch.delenv("OASISKV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.setattr(cec.Path, "home", staticmethod(lambda: tmp_path / "missing_home"))
+    monkeypatch.setattr(cec, "_FALLBACK_CACHE_ROOT", None)
+    d = cec.resolve_private_cuda_cache_dir("uva")
+    try:
+        assert d.is_dir() and (d.stat().st_mode & 0o077) == 0
+        assert (d.parent.stat().st_mode & 0o077) == 0
+        assert d.parent.name != f"oasiskv_cuda_ext_{os.getuid()}"
+    finally:
+        shutil.rmtree(d.parent, ignore_errors=True)
+        monkeypatch.setattr(cec, "_FALLBACK_CACHE_ROOT", None)
+
+
+def test_sglang_export_snapshot_preserves_admitted_slot_and_scrubs_partial_head_slot():
+    """Sol P1-B: Valid sparse slots with `_slot_valid_host[s]=False` survive, and invalid head in a mixed slot is zeroed."""
+    cfg = OasisConfig(
+        num_layers=1, num_q_heads=4, num_kv_heads=2, head_dim=16, block_size=4,
+        max_seq_len=64, resident_tokens=16, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="none", index_quant="none", kv_dtype=torch.float32,
+        batch_size=2,
+    )
+    pool = OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu")
+    pool.k_buffer[0].fill_(77.0)
+    pool.v_buffer[0].fill_(88.0)
+    pool.bind_request(0, [1, 2, 3, 4])
+    pool.commit_prefill_layer(0, 0, torch.full((12, 2, 16), 2.0), torch.full((12, 2, 16), 3.0))
+    pool.seq_lens[0] = 12
+
+    # Simulate GPU sparse admission writing head 0 ONLY into sparse slot 1 while `_slot_valid_host[0][1]` stays False!
+    # Head 1 of slot 1 remains invalid (-1) with stale sentinel 77.0 / 88.0.
+    hs = pool._hs(0)
+    p1 = int(pool.block_table[0, 1].item())
+    pool.k_buffer[0][p1, 0].fill_(11.0)
+    pool.v_buffer[0][p1, 0].fill_(12.0)
+    pool.k_buffer[0][p1, 1].fill_(77.0)
+    pool.v_buffer[0][p1, 1].fill_(88.0)
+    pool.gpu_to_cpu[0, hs.start + 0, 1] = 1
+    pool.gpu_to_cpu[0, hs.start + 1, 1] = -1
+    pool._slot_valid_host[0][1] = False
+
+    snap = pool.export_snapshot(0, key="mixed_slot", model_id="m", align_to_block=False, include_resident_exact=True)
+    assert snap.resident_exact is not None and snap.resident_meta is not None
+    hot_k = snap.resident_exact["hot_k"]
+    hot_v = snap.resident_exact["hot_v"]
+    # Head 0 (valid!) MUST keep 11.0 / 12.0 even though `_slot_valid_host[0][1]` was False!
+    assert float(hot_k[0, 1, 0].min().item()) == 11.0
+    assert float(hot_v[0, 1, 0].min().item()) == 12.0
+    # Head 1 (invalid!) MUST be zeroed in-place (NOT retain 77.0 / 88.0 from advanced-indexing copy bug!)
+    assert float(hot_k[0, 1, 1].abs().max().item()) == 0.0
+    assert float(hot_v[0, 1, 1].abs().max().item()) == 0.0
+    assert snap.resident_meta["slot_valid"][1] is True
+
+
+def test_sglang_wired_model_runner_passes_get_parallel_ranks(tmp_path):
+    """Sol P1-C: Wired `maybe_init_oasiskv_coordinator` reads tp/pp rank & size from `get_parallel()`, not `self`."""
+    import pathlib, sys
+    from types import SimpleNamespace
+
+    src_text = pathlib.Path("integrations/sglang/apply_wiring.py").read_text()
+    start = src_text.index("    def maybe_init_oasiskv_coordinator(self):")
+    end = src_text.index("    def maybe_init_hisparse_coordinator(self):", start)
+    method_src = src_text[start:end].replace("    def ", "def ", 1)
+    # Dedent 4 spaces
+    method_src = "\n".join(line[4:] if line.startswith("    ") else line for line in method_src.splitlines())
+
+    captured = {}
+
+    class _FakeCoord:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    fake_mod = SimpleNamespace(OasisKVCoordinator=_FakeCoord)
+    old_mod = sys.modules.get("sglang.srt.managers.oasiskv_coordinator")
+    sys.modules["sglang.srt.managers.oasiskv_coordinator"] = fake_mod  # type: ignore[assignment]
+    try:
+        ns = {
+            "get_memory": lambda: SimpleNamespace(enable_oasiskv=True, oasiskv_config="{}"),
+            "get_spec": lambda: SimpleNamespace(speculative_num_draft_tokens=0),
+            "get_parallel": lambda: SimpleNamespace(tp_rank=2, tp_size=4, pp_rank=1, pp_size=2),
+        }
+        exec(method_src, ns)
+        runner = SimpleNamespace(
+            is_draft_worker=False,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            token_to_kv_pool=object(),
+            token_to_kv_pool_allocator=object(),
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((2, 16), dtype=torch.int32)),
+            model_config=SimpleNamespace(model_path="Qwen/Qwen3.8-27B"),
+            # Deliberately omit self.tp_rank / self.tp_size / self.pp_rank / self.pp_size!
+        )
+        ns["maybe_init_oasiskv_coordinator"](runner)
+    finally:
+        if old_mod is None:
+            sys.modules.pop("sglang.srt.managers.oasiskv_coordinator", None)
+        else:
+            sys.modules["sglang.srt.managers.oasiskv_coordinator"] = old_mod
+
+    assert captured["tp_rank"] == 2 and captured["tp_size"] == 4
+    assert captured["pp_rank"] == 1 and captured["pp_size"] == 2
+
+
+def test_vllm_kv_producer_skips_save_for_salted_request(tmp_path):
+    """Sol P1-E: `kv_producer` classifies full request BEFORE `_can_read` check and never saves salted KV."""
+    from types import SimpleNamespace
+    from integrations.vllm.oasiskv_connector import OasisKVConnector
+
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="Qwen/Qwen3-8B",
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2, head_dim=16),
+        ),
+        cache_config=SimpleNamespace(block_size=4, cache_dtype="auto"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1, rank=0),
+        kv_transfer_config=SimpleNamespace(
+            kv_role="kv_producer",
+            kv_connector_extra_config={
+                "cache_mode": "mixed",
+                "pcie_quant": "int8",
+                "prefix_cache_dir": str(tmp_path),
+                "prefix_cache_ram_gb": 0.05,
+                "prefix_cache_nvme_gb": 0.1,
+                "prefix_cache_min_blocks": 2,
+            },
+        ),
+    )
+    conn = OasisKVConnector(vllm_cfg, role="scheduler")
+    assert conn._config_sig["vllm_connector"] == "okvp1_kv_v2"
+    assert conn._can_read is False and conn._can_write is True
+
+    # Full scheduler request carries `cache_salt`, whereas `NewRequestData` drops it!
+    full_req = SimpleNamespace(
+        request_id="req-salted",
+        prompt_token_ids=list(range(16)),
+        cache_salt="tenant-secret",
+    )
+    n_matched, is_async = conn.get_num_new_matched_tokens(full_req, num_computed_tokens=0)
+    assert n_matched == 0 and is_async is False
+
+    new_req_data = SimpleNamespace(
+        req_id="req-salted",
+        prompt_token_ids=list(range(16)),
+        block_ids=[0, 1, 2, 3],
+        num_computed_tokens=0,
+    )
+    sched_out = SimpleNamespace(
+        scheduled_new_reqs=[new_req_data],
+        scheduled_cached_reqs=None,
+        num_scheduled_tokens={"req-salted": 16},
+    )
+    meta = conn.build_connector_meta(sched_out)
+    assert meta.saves == [], f"kv_producer must not save salted request, got {meta.saves}"
+
+
+def test_nvme_session_exclusive_claim_and_concurrent_spill_safety(tmp_path):
+    """Sol P1-D & P2-A: Concurrent consuming restores are exclusive, newer NVMe spills survive stale commits, no `_entry_gen` leak."""
+    from oasiskv.prefix_cache import OasisKVSnapshot, OasisPrefixCache, PrefixCacheConfig, build_config_sig
+
+    cfg = OasisConfig(
+        num_layers=1, num_q_heads=2, num_kv_heads=1, head_dim=8, block_size=4,
+        max_seq_len=32, resident_tokens=16, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="none", index_quant="none", kv_dtype=torch.float32,
+    )
+    pc = OasisPrefixCache(
+        PrefixCacheConfig(cache_mode="nvme", nvme_dir=str(tmp_path), nvme_budget_bytes=16 << 20, fsync_nvme=False)
+    )
+    assert not hasattr(pc, "_entry_gen")
+
+    def _make_snap(val: float) -> OasisKVSnapshot:
+        return OasisKVSnapshot(
+            key="sess-race",
+            seq_len=8,
+            n_blocks=2,
+            config_sig=build_config_sig(cfg, model_id="m"),
+            host_k=torch.full((1, 1, 2, 4, 8), val),
+            host_v=torch.full((1, 1, 2, 4, 8), val),
+            index_tensors={"k_min": torch.zeros((1, 1, 2, 8)), "k_max": torch.zeros((1, 1, 2, 8))},
+            kind="session",
+        )
+
+    dst = pc.spill_session("sess-race", _make_snap(1.0))
+    assert dst is not None and dst.exists()
+
+    # 1. Exclusive claim: second concurrent consuming restore returns None while first is in flight.
+    claim1 = pc.begin_session_restore("sess-race", consume=True)
+    assert claim1 is not None and float(claim1.snap.host_k[0, 0, 0, 0, 0].item()) == 1.0
+    assert pc.begin_session_restore("sess-race", consume=True) is None
+
+    # 2. Abort releases claim and preserves session intact.
+    pc.abort_session_restore(claim1)
+    claim2 = pc.begin_session_restore("sess-race", consume=True)
+    assert claim2 is not None
+
+    # 3. A newer spill arrives while `claim2` is in flight: committing `claim2` must return False and preserve the new file!
+    pc.spill_session("sess-race", _make_snap(2.0))
+    assert pc.commit_session_restore(claim2) is False
+    assert dst.exists()
+
+    # 4. Restoring now returns the newer spill (2.0), and committing deletes it cleanly.
+    claim3 = pc.begin_session_restore("sess-race", consume=True)
+    assert claim3 is not None and float(claim3.snap.host_k[0, 0, 0, 0, 0].item()) == 2.0
+    assert pc.commit_session_restore(claim3) is True
+    assert not dst.exists()
+    assert pc.begin_session_restore("sess-race", consume=True) is None
+    assert len(pc._ram_gen) == len(pc._ram) == 0
+
+
+def test_load_verified_cuda_cdll_distinct_libraries_in_same_process(tmp_path):
+    """Sol P1-1: Loading two distinct `.so` libraries in one process returns two distinct handles & symbols."""
+    import os
+    import shutil
+    import subprocess
+    from oasiskv._cuda_ext_cache import load_verified_cuda_cdll
+
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler unavailable")
+
+    d = tmp_path / "priv_libs"
+    d.mkdir(mode=0o700)
+    os.chmod(d, 0o700)
+    so1, so2 = d / "lib_one.so", d / "lib_two.so"
+    c1, c2 = d / "one.c", d / "two.c"
+    c1.write_text("int get_val(void) { return 101; }\n")
+    c2.write_text("int get_val(void) { return 202; }\n")
+    subprocess.run([cc, "-shared", "-fPIC", str(c1), "-o", str(so1)], check=True)
+    subprocess.run([cc, "-shared", "-fPIC", str(c2), "-o", str(so2)], check=True)
+    os.chmod(so1, 0o700)
+    os.chmod(so2, 0o700)
+
+    lib1 = load_verified_cuda_cdll(so1)
+    lib2 = load_verified_cuda_cdll(so2)
+    assert lib1._handle != lib2._handle
+    assert lib1.get_val() == 101
+    assert lib2.get_val() == 202
+
+
+def test_nvme_restore_pins_inode_across_concurrent_spill_and_releases_claim_on_alloc_error(tmp_path, monkeypatch):
+    """Sol P1-2 & P2: In-flight restore pins gen-1 fd across concurrent gen-2 spill; alloc error never strands claim."""
+    from oasiskv.prefix_cache import OasisKVSnapshot, OasisPrefixCache, PrefixCacheConfig, build_config_sig
+
+    cfg = OasisConfig(
+        num_layers=1, num_q_heads=2, num_kv_heads=1, head_dim=8, block_size=4,
+        max_seq_len=32, resident_tokens=16, sink_blocks=1, local_blocks=1,
+        transfer_cap_c=1, pcie_quant="none", index_quant="none", kv_dtype=torch.float32,
+        batch_size=2,
+    )
+    pc = OasisPrefixCache(
+        PrefixCacheConfig(cache_mode="nvme", nvme_dir=str(tmp_path), nvme_budget_bytes=16 << 20, fsync_nvme=False)
+    )
+
+    def _make_snap(val: float) -> OasisKVSnapshot:
+        return OasisKVSnapshot(
+            key="sess-pin",
+            seq_len=8,
+            n_blocks=2,
+            config_sig=build_config_sig(cfg, model_id="m"),
+            host_k=torch.full((1, 1, 2, 4, 8), val),
+            host_v=torch.full((1, 1, 2, 4, 8), val),
+            index_tensors={"k_min": torch.zeros((1, 1, 2, 8)), "k_max": torch.zeros((1, 1, 2, 8))},
+            kind="session",
+        )
+
+    pc.spill_session("sess-pin", _make_snap(1.0))
+
+    # Interleave gen-2 spill AFTER gen-1 fd was opened under lock, BEFORE reading payload!
+    orig_load_file = OasisKVSnapshot.load_okvp1_file
+    observed_vals: list[float] = []
+    injected = {"done": False}
+
+    def _interleaved_load(cls, f, *, source_name="<fd>", verify_crc=True):
+        if not injected["done"]:
+            injected["done"] = True
+            pc.spill_session("sess-pin", _make_snap(2.0))
+        snap = orig_load_file.__func__(cls, f, source_name=source_name, verify_crc=verify_crc)
+        observed_vals.append(float(snap.host_k[0, 0, 0, 0, 0].item()))
+        return snap
+
+    monkeypatch.setattr(OasisKVSnapshot, "load_okvp1_file", classmethod(_interleaved_load))
+    # Gen-1 restore MUST have read gen-1's pinned inode (1.0, NOT 2.0!) and return None because gen-2 superseded it.
+    res1 = pc.begin_session_restore("sess-pin", consume=True)
+    assert observed_vals == [1.0], f"pinned fd read wrong generation: {observed_vals}"
+    assert res1 is None
+
+    # Now gen-2 MUST still be intact and exclusively claimable.
+    monkeypatch.undo()
+    pool = OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu")
+    alloc = OasisTokenToKVPoolAllocator(logical_size=128, kvcache=pool)
+    r2t = torch.zeros((2, 32), dtype=torch.int64)
+    coord = OasisKVCoordinator(pool, alloc, r2t, max_bs=2, prefix_cache=pc, prefix_cache_model_id="m")
+
+    # Simulate alloc_restored_prefix raising -> claim MUST be aborted in finally!
+    orig_alloc = alloc.alloc_restored_prefix
+    monkeypatch.setattr(alloc, "alloc_restored_prefix", lambda _n: (_ for _ in ()).throw(RuntimeError("oom")))
+    with pytest.raises(RuntimeError, match="oom"):
+        coord.restore_session("sess-pin", row=0, delete_after_restore=True)
+
+    # Next consuming restore MUST succeed cleanly (claim was NOT stranded!) and restore gen-2 (2.0).
+    monkeypatch.setattr(alloc, "alloc_restored_prefix", orig_alloc)
+
+    # Also check P2-1: transient RuntimeError inside NVMe load releases claim and preserves file.
+    def _boom_load(cls, f, *, source_name="<fd>", verify_crc=True):
+        raise RuntimeError("transient-oom")
+
+    monkeypatch.setattr(OasisKVSnapshot, "load_okvp1_file", classmethod(_boom_load))
+    with pytest.raises(RuntimeError, match="transient-oom"):
+        pc.begin_session_restore("sess-pin", consume=True)
+    monkeypatch.undo()
+
+    # Also check P2-2: tensor construction failure inside alloc_restored_prefix rolls back both free lists.
+    before_l, before_p = len(alloc.free_logical_pages), len(alloc.free_phys_pages)
+    monkeypatch.setattr(torch, "tensor", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("tensor-oom")))
+    with pytest.raises(RuntimeError, match="tensor-oom"):
+        alloc.alloc_restored_prefix(8)
+    monkeypatch.undo()
+    assert (len(alloc.free_logical_pages), len(alloc.free_phys_pages)) == (before_l, before_p)
+
+    out = coord.restore_session("sess-pin", row=0, delete_after_restore=True)
+    assert out is not None and out[0] == 8
+    assert float(pool.host_k[0, 0, 0, 0, 0, 0].item()) == 2.0

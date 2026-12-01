@@ -438,7 +438,7 @@ index f2b3740..6ebe966 100644
  
 +    if (use_cuda_graph) {
 +        // Ensure any prior eager/prefill OasisKV bg_stream work joins main_stream before capture or replay
-+        ggml_cuda_oasiskv_pre_graph_launch(*cuda_ctx);
++        ggml_cuda_oasiskv_pre_graph_launch(*cuda_ctx, cgraph);
 +    }
 +
      if (use_cuda_graph && cuda_graph_update_required) {
@@ -494,7 +494,7 @@ new file mode 100644
 index 0000000..e701701
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/oasiskv.cu
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,609 @@
 +#include "oasiskv.cuh"
 +#include "oasiskv_ggml.h"
 +#include "ggml-impl.h"
@@ -849,18 +849,51 @@ index 0000000..e701701
 +    return pool->is_using_uva();
 +}
 +
-+void ggml_cuda_oasiskv_pre_graph_launch(ggml_backend_cuda_context & ctx) {
-+    if (g_active_pool_count.load(std::memory_order_acquire) == 0) {
++void ggml_cuda_oasiskv_pre_graph_launch(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
++    if (g_active_pool_count.load(std::memory_order_acquire) == 0 || cgraph == nullptr) {
++        return;
++    }
++    // Scope pre-launch actions strictly to pools referenced by THIS cgraph so launching decode
++    // on context B can never free context A's attached prefill scratch buffers.
++    std::vector<oasiskv::OasisGgmlPool *> graph_pools;
++    std::vector<oasiskv::OasisGgmlPool *> prefill_pools;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        if (!ggml_cuda_oasiskv_is_op(node)) {
++            continue;
++        }
++        const auto * desc = get_op_desc(node);
++        if (!desc || !desc->pool) {
++            continue;
++        }
++        auto * pool = static_cast<oasiskv::OasisGgmlPool *>(desc->pool);
++        if (std::find(graph_pools.begin(), graph_pools.end(), pool) == graph_pools.end()) {
++            graph_pools.push_back(pool);
++        }
++        if (desc->op_kind == GGML_OASISKV_OP_PREFILL_MATERIALIZE &&
++            std::find(prefill_pools.begin(), prefill_pools.end(), pool) == prefill_pools.end()) {
++            prefill_pools.push_back(pool);
++        }
++    }
++    if (graph_pools.empty()) {
 +        return;
 +    }
 +    const int phys_dev = ggml_cuda_oasiskv_get_physical_device(ctx.device);
 +    cudaStream_t stream = ctx.stream();
 +    std::lock_guard<std::mutex> lock(g_active_pools_mutex);
-+    for (auto * pool : g_active_pools) {
-+        if (!pool || pool->config().device_id != phys_dev) {
++    for (auto * pool : graph_pools) {
++        if (!pool) {
 +            continue;
 +        }
-+        if (pool->has_prefill_scratch()) {
++        if (std::find(g_active_pools.begin(), g_active_pools.end(), pool) == g_active_pools.end()) {
++            continue;
++        }
++        if (pool->config().device_id != phys_dev) {
++            continue;
++        }
++        const bool uses_prefill =
++            std::find(prefill_pools.begin(), prefill_pools.end(), pool) != prefill_pools.end();
++        if (!uses_prefill && pool->has_prefill_scratch()) {
 +            pool->release_prefill_scratch(stream);
 +        }
 +        if (pool->has_pending_lookahead()) {
@@ -886,7 +919,7 @@ index 0000000..e701701
 +        if (!pool || pool->config().device_id != phys_dev) {
 +            continue;
 +        }
-+        if (pool->has_bg_forked_in_capture()) {
++        if (pool->has_bg_forked_in_capture(stream)) {
 +            const auto st = pool->join_bg_in_capture(stream);
 +            if (st != oasiskv::OasisGgmlStatus::OK) {
 +                GGML_ABORT("OasisKV join_bg_in_capture failed: %s", pool->last_error().c_str());
@@ -1095,7 +1128,7 @@ index 0000000..4ad93c8
 +bool ggml_cuda_oasiskv_is_op(const ggml_tensor * op);
 +bool ggml_cuda_oasiskv_supports_op(int device, const ggml_tensor * op);
 +bool ggml_cuda_oasiskv_graph_compatible(const ggml_tensor * op);
-+void ggml_cuda_oasiskv_pre_graph_launch(ggml_backend_cuda_context & ctx);
++void ggml_cuda_oasiskv_pre_graph_launch(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 +void ggml_cuda_oasiskv_pre_end_capture(ggml_backend_cuda_context & ctx);
 +void ggml_cuda_oasiskv_compute(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +

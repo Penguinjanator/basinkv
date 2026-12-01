@@ -2363,6 +2363,54 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             host_dtype = cfg.kv_dtype
             host_dim = D
 
+        # Ensure any unflushed live decode tail block (and its index entry) is flushed to host
+        # before snapshotting host slabs, without mutating live decode positions/tables.
+        hs = self._hs(row)
+        if self.is_row_bound(row):
+            tail_blk = (live_seq_len - 1) // B
+            if tail_blk < nb:
+                tail_slot = tail_blk if tail_blk < cfg.sink_blocks else self.tail_slot
+                sphere_row_t = (
+                    torch.tensor([row], dtype=torch.int64, device=self.device)
+                    if cfg.index_quant == "sphere_int4"
+                    else None
+                )
+                sphere_blk_t = (
+                    torch.tensor([tail_blk], dtype=torch.int64, device=self.device)
+                    if cfg.index_quant == "sphere_int4"
+                    else None
+                )
+                for l in range(L):
+                    self._flush_slot_to_host(l, row, tail_slot, tail_blk)
+                    if cfg.index_quant == "sphere_int4":
+                        assert (
+                            self.sphere_packed is not None
+                            and self.sphere_scale is not None
+                            and self.sphere_radii is not None
+                            and self.sphere_signs is not None
+                            and sphere_row_t is not None
+                            and sphere_blk_t is not None
+                        )
+                        tail_page = self._page(row, tail_slot)
+                        sphere_seal_single_blocks(
+                            self.k_buffer[l][tail_page].unsqueeze(0),
+                            self.sphere_packed[l],
+                            self.sphere_scale[l],
+                            self.sphere_radii[l],
+                            sphere_row_t,
+                            sphere_blk_t,
+                            self.sphere_signs,
+                            cfg.resolved_sphere_rope_dim,
+                        )
+                    elif self.k_min_scale is not None and self.k_max_scale is not None:
+                        assert self._tail_k_min is not None and self._tail_k_max is not None
+                        assert self.k_min is not None and self.k_max is not None
+                        qmn, smn, qmx, smx = _quantize_index_int8(self._tail_k_min[l, hs], self._tail_k_max[l, hs])
+                        self.k_min[l, hs, tail_blk] = qmn
+                        self.k_min_scale[l, hs, tail_blk] = smn
+                        self.k_max[l, hs, tail_blk] = qmx
+                        self.k_max_scale[l, hs, tail_blk] = smx
+
         # Ensure any in-flight GPU->host writes on current stream are visible on CPU.
         if self.device.type == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
@@ -2406,7 +2454,15 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                         host_vs[l, :, cur : cur + take].copy_(slab.vs[:, c_loc : c_loc + take])
                 cur += take
 
-        hs = self._hs(row)
+        # Zero any trailing padding tokens in an unaligned final exported block so stale data never leaks.
+        tail_rem = export_seq_len % B
+        if tail_rem > 0:
+            host_k[:, :, nb - 1, tail_rem:, :].zero_()
+            host_v[:, :, nb - 1, tail_rem:, :].zero_()
+            if host_ks is not None and host_vs is not None:
+                host_ks[:, :, nb - 1, tail_rem:, :].zero_()
+                host_vs[:, :, nb - 1, tail_rem:, :].zero_()
+
         index_tensors: dict[str, torch.Tensor] = {}
         if cfg.index_quant == "sphere_int4":
             assert (
@@ -2458,15 +2514,31 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             pages_t = self.block_table[row, :W]
             hot_k = torch.stack([self.k_buffer[l][pages_t].contiguous().cpu() for l in range(L)], dim=0)
             hot_v = torch.stack([self.v_buffer[l][pages_t].contiguous().cpu() for l in range(L)], dim=0)
+            g2c_cpu = self.gpu_to_cpu[:, hs, :W].contiguous().cpu().clone()
+            # Derive per-(layer, slot, head) validity directly from `gpu_to_cpu >= 0` (sparse admission
+            # updates `gpu_to_cpu` on GPU without touching `_slot_valid_host`), and mask in-place so
+            # valid sparse slots are never erased and unassigned per-head slots never leak stale KV.
+            valid_lsh = (g2c_cpu >= 0).permute(0, 2, 1).unsqueeze(-1).unsqueeze(-1)  # [L, W, H, 1, 1]
+            hot_k.masked_fill_(~valid_lsh, 0)
+            hot_v.masked_fill_(~valid_lsh, 0)
+            slot_valid_list = [
+                bool(self._slot_valid_host[row][s] or bool((g2c_cpu[:, :, s] >= 0).any().item()))
+                for s in range(W)
+            ]
+            if tail_rem > 0:
+                tail_blk = (live_seq_len - 1) // B
+                t_slot = tail_blk if tail_blk < cfg.sink_blocks else self.tail_slot
+                hot_k[:, t_slot, :, tail_rem:, :].zero_()
+                hot_v[:, t_slot, :, tail_rem:, :].zero_()
             resident_exact = {
                 "hot_k": hot_k,
                 "hot_v": hot_v,
-                "gpu_to_cpu": self.gpu_to_cpu[:, hs, :W].contiguous().cpu().clone(),
+                "gpu_to_cpu": g2c_cpu,
                 "cpu_to_gpu": self.cpu_to_gpu[:, hs, :nb].contiguous().cpu().clone(),
                 "last_selected_step": self.last_selected_step[:, hs, :W].contiguous().cpu().clone(),
             }
             resident_meta = {
-                "slot_valid": list(self._slot_valid_host[row]),
+                "slot_valid": slot_valid_list,
             }
 
         return OasisKVSnapshot(
@@ -3923,11 +3995,18 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
             if avail_slabs is not None and need_slabs > avail_slabs:
                 return None
         lpages = self._take(self.free_logical_pages, n_pages)
-        kept_phys = self._take(self.free_phys_pages, W)
-        out: list[int] = []
-        for pos in range(prefix_len):
-            out.append(lpages[pos // B] * B + (pos % B))
-        return torch.tensor(out, dtype=torch.int64, device=self.device), kept_phys
+        kept_phys: list[int] = []
+        try:
+            kept_phys = self._take(self.free_phys_pages, W)
+            out: list[int] = []
+            for pos in range(prefix_len):
+                out.append(lpages[pos // B] * B + (pos % B))
+            return torch.tensor(out, dtype=torch.int64, device=self.device), kept_phys
+        except BaseException:
+            self.free_logical_pages.extend(lpages)
+            if kept_phys:
+                self.free_phys_pages.extend(kept_phys)
+            raise
 
     def release_staging_pages_for_locs(self, logical_locs: torch.Tensor) -> list[int]:
         """Detach staging physical pages mapped to `logical_locs` and return them for deferred free."""

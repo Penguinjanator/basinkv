@@ -526,7 +526,7 @@ class OasisKVConnector(_KVConnectorBase):
             index_quant_override="none",
         )
         self._config_sig = build_config_sig(self._core_cfg, model_id=self._model_id)
-        self._config_sig["vllm_connector"] = "okvp1_kv_v1"
+        self._config_sig["vllm_connector"] = "okvp1_kv_v2"
         self._config_sig["tp_rank"] = self._tp_rank
         self._config_sig["tp_size"] = self._tp_size
         self._config_sig["pp_rank"] = self._pp_rank
@@ -579,6 +579,7 @@ class OasisKVConnector(_KVConnectorBase):
         self._inflight_async_recvs: dict[str, tuple[Any, torch.device] | None] = {}
         self._ready_async_recvs: set[str] = set()
         self._failed_load_blocks: set[int] = set()
+        self._uncacheable_reqs: set[str] = set()
 
         # Rate-limited cross-process NVMe discovery & negative lookup cache (M5).
         self._nvme_rescan_cooldown_s = max(0.0, float(nvme_rescan_cooldown_s))
@@ -692,6 +693,21 @@ class OasisKVConnector(_KVConnectorBase):
         return False
 
     # ------------------------------------------------------------------ Scheduler-side API
+    @staticmethod
+    def _is_cacheable_request(request: Any) -> bool:
+        """Fail closed for requests whose KV depends on LoRA adapters, multimodal inputs, embeds, or cache salts."""
+        if getattr(request, "lora_request", None) is not None:
+            return False
+        if getattr(request, "cache_salt", None):
+            return False
+        if getattr(request, "prompt_embeds", None) is not None:
+            return False
+        for attr in ("mm_features", "mm_inputs", "mm_hashes", "mm_positions", "multi_modal_data", "mm_kwargs"):
+            val = getattr(request, attr, None)
+            if val is not None and (not isinstance(val, (list, tuple, dict, set)) or len(val) > 0):
+                return False
+        return True
+
     def get_num_new_matched_tokens(
         self,
         request: Any,
@@ -702,6 +718,12 @@ class OasisKVConnector(_KVConnectorBase):
         Side-effect free with respect to cache eviction; leaves the final token uncached so
         vLLM always runs at least one token forward to emit logits.
         """
+        req_id = str(getattr(request, "request_id", getattr(request, "req_id", "")))
+        if not self._is_cacheable_request(request):
+            if req_id:
+                self._uncacheable_reqs.add(req_id)
+            return 0, False
+
         if self.prefix_cache is None or self.cache_mode == "off" or not self._can_read:
             return 0, False
 
@@ -760,6 +782,11 @@ class OasisKVConnector(_KVConnectorBase):
     ) -> None:
         """Record allocated block IDs for a request scheduled to load from `OasisPrefixCache`."""
         req_id = str(getattr(request, "request_id", getattr(request, "req_id", "")))
+        if not self._is_cacheable_request(request):
+            if req_id:
+                self._uncacheable_reqs.add(req_id)
+            self._matched_hints.pop(req_id, None)
+            return
         hint = self._matched_hints.pop(req_id, None)
         if int(num_external_tokens) <= 0 or hint is None:
             return
@@ -843,6 +870,10 @@ class OasisKVConnector(_KVConnectorBase):
         # 1. Process newly scheduled requests (may carry load, save, or both).
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
             req_id = str(getattr(new_req, "req_id", getattr(new_req, "request_id", "")))
+            if req_id in self._uncacheable_reqs or not self._is_cacheable_request(new_req):
+                self._uncacheable_reqs.add(req_id)
+                self._pending_loads.pop(req_id, None)
+                continue
             token_ids = list(getattr(new_req, "prompt_token_ids", None) or ())
             block_ids = _normalize_block_ids(getattr(new_req, "block_ids", None))
             num_computed = int(getattr(new_req, "num_computed_tokens", 0) or 0)
@@ -879,6 +910,7 @@ class OasisKVConnector(_KVConnectorBase):
             self._matched_hints.pop(str(fin_id), None)
             self._pending_loads.pop(str(fin_id), None)
             self._last_hit_sources.pop(str(fin_id), None)
+            self._uncacheable_reqs.discard(str(fin_id))
 
         # 4. Drain any pending async loads not in scheduled_new_reqs (no-forward async load steps).
         # Never silently drop (H3): emit failed=True if block allocation was incomplete.
@@ -999,6 +1031,7 @@ class OasisKVConnector(_KVConnectorBase):
         self._matched_hints.pop(req_id, None)
         self._pending_loads.pop(req_id, None)
         self._last_hit_sources.pop(req_id, None)
+        self._uncacheable_reqs.discard(req_id)
         return False, None
 
     # ------------------------------------------------------------------ Worker-side API

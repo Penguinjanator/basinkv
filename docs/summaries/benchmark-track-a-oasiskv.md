@@ -904,3 +904,21 @@ Paired live SGLang runs (`context_length = 262,144`, `chunked_prefill_size = 8,1
   - `P_API + 1` (`off=15`): **0/10** inversions, **0/10** spikes (`+22.08` to `+27.08` nat margins).
   - `P_API + 5` (`off=3`, 9 completed `<tool_call>` + 1 512-tok reasoning): **0/9** inversions, **0/9** spikes (`+20.83` to `+27.29` nat margins).
   - Live OpenCode multi-tool smoke test (`3` parallel file/dir reads): exit `0`, all 3 tool calls executed cleanly with zero errors.
+
+#### D. 6-Arm H100 Host-KV & Index Logit Ablation (`WHT-INT4` vs `INT8` vs `BF16`, `SphereIndex` vs `Quest INT8`, `MTP` vs `NO-MTP`) & Prefill-Priming Clock Fix (`2026-12-01`, H100 80GB SGLang)
+- **Prefill-priming LRS clock fix:** Prefill-primed sparse slots previously received timestamp `0` (`self.step` started at `0`) while newly unprimed sparse slots also started at `0`, causing the first decode eviction to break ties by highest slot index and evict the most important primed slots first. Initializing `self.step = 1` / `step_buf = ones`, reading `prime_step = max(self.step, 1)` during prefill priming (leaving `step_buf` untouched on host), and keeping `restore_session` host-clock-only (deferred publish after `wait_all()`) resolved the inversion and improved the 199K Turn 78 canary by `-1.25` nats.
+- **Controlled 6-arm H100 logit ablation (`Qwen/Qwen3.8-27B-FP8`, `W = 2,048`, `C = 16`, `successor_cofetch = True`):** Tested three live coding transcripts: (1) `seq=1746` 66K OpenCode transcript containing a prior compaction typo (`/home/shenc/`, `1B0` exact sparse after `cd /home`, plus clean `1F0` with `/home/shenc/` scrubbed); (2) 199K Turn 78 tool-call `<tool_call>\n<` `function` logprob delta vs dense prefill (`-14.75` to `-15.00`); (3) 64K 8-identifier exact recall stress (`105` target tokens across 8 synthetic paths/tokens/symbols):
+
+| Arm (`Qwen3.8-27B-FP8`, H100) | 66K Exact `/sp` Runner-Up Margin (`1B0`) | 66K Exact `/sp - /sh` (`1B0`) | 66K Clean `/sp` Margin (`1F0`) | 199K Turn 78 Mean / Worst `function` Delta | 199K Pos-0 Wall | 64K 8-ID Exact (`3B`, `105` tok) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Arm 1:** `wht_int4` + `sphere_int4` + MTP | `+7.88` (`/t`) | `+13.75` | `+9.75` | `+2.44` / `+4.87` | `33.9 s` | `8/8` (`105/105`, min `-0.0009`) |
+| **Arm 2:** `int8` + `sphere_int4` + MTP | `+13.00` (`/t`) | `+16.75` | `+11.00` | `+0.66` / `+2.75` | `37.9 s` | `8/8` (`105/105`, min `-0.0014`) |
+| **Arm 3:** `none` (BF16) + `sphere_int4` + MTP | `+12.50` (`/t`) | `+16.88` | `+10.88` | `+0.34` / `+6.12` | `36.6 s` | `8/8` (`105/105`, min `-0.0014`) |
+| **Arm 4:** **`int8` + `quest_int8` (`alpha=0.25`) + MTP** | **`+12.75`** (`/`) | `+14.25` | **`+12.88`** | **`-0.06` / `+1.50`** | `37.7 s` | **`8/8`** (`105/105`, min `-0.0008`) |
+| **Arm 5:** `wht_int4` + `sphere_int4` + NO-MTP | `+7.75` (`/t`) | `+13.38` | `+9.25` | `+0.28` / `+0.88` | `35.3 s` | `8/8` (`105/105`, min `-0.0005`) |
+| **Arm 6:** `none` (BF16) + `sphere_int4` + NO-MTP | `+13.12` (`/t`) | `+15.62` | `+10.88` | `+0.13` / `+2.38` | `37.7 s` | `8/8` (`105/105`, min `-0.0017`) |
+
+- **Takeaways:**
+  1. `wht_int4` uniquely compresses runner-up tail margins on rare exact identifiers by ~5 nats (`+7.75` to `+7.88` vs `+12.50` to `+13.12` for `int8` and BF16), independent of MTP.
+  2. 199K `NEXTN` MTP structural spikes were driven by `sphere_int4` + MTP (even lossless BF16 + `sphere_int4` + MTP spiked `+6.12` nats at `tc3_m10`).
+  3. **Arm 4 (`int8` + `quest_int8` `alpha=0.25` + `NEXTN` MTP)** matched BF16 identifier margins (`+12.75` exact / `+12.88` clean), achieved the tightest 199K MTP stability (`-0.06` mean / `+1.50` worst), passed `8/8` (`105/105`) 64K exact IDs, and became the recommended quality default across `llama.cpp`, SGLang, and vLLM, with `wht_int4` + `sphere_int4` positioned as the high-compression tier for tight RAM/NVMe or peak concurrency.

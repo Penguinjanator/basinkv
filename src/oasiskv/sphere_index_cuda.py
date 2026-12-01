@@ -2045,31 +2045,17 @@ def get_sphere_extension(device: torch.device | int | None = None) -> _SphereLib
         if cached is not None:
             return cached
 
+        from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll
+
         arch = f"sm_{cc_major}{cc_minor}"
         sig = hashlib.sha256((_CUDA_SRC + arch).encode()).hexdigest()[:12]
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        cache_dir = Path(tempfile.gettempdir()) / f"oasiskv_sphere_cache_{uid}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cu_path = cache_dir / f"sphere_index_{sig}.cu"
-        so_path = cache_dir / f"sphere_index_{sig}.so"
-
-        if not so_path.exists():
-            tmp_cu = cache_dir / f".sphere_index_{sig}.{os.getpid()}.{threading.get_ident()}.cu"
-            tmp_so = cache_dir / f".sphere_index_{sig}.{os.getpid()}.{threading.get_ident()}.so"
-            tmp_cu.write_text(_CUDA_SRC)
-            os.replace(tmp_cu, cu_path)
-            cmd = [
-                "nvcc", "-O3", "-std=c++17", f"-arch={arch}", "--shared",
-                "-Xcompiler", "-fPIC",
-                str(cu_path), "-o", str(tmp_so),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                tmp_so.unlink(missing_ok=True)
-                raise RuntimeError(f"nvcc build failed:\n{res.stderr}\n{res.stdout}")
-            os.replace(tmp_so, so_path)
-
-        wrapper = _SphereLibWrapper(ctypes.CDLL(str(so_path)))
+        so_path = build_or_load_cuda_so(
+            subdir="sphere",
+            stem=f"sphere_index_{arch}_{sig}",
+            cuda_src=_CUDA_SRC,
+            arch=arch,
+        )
+        wrapper = _SphereLibWrapper(load_verified_cuda_cdll(so_path))
         _SPHERE_LIBS[arch_key] = wrapper
         return wrapper
 
@@ -2534,6 +2520,17 @@ def qblock_mean_queries(q_chunk: torch.Tensor, q_block_size: int) -> torch.Tenso
     return sums / counts.view(n_blk, 1, 1)
 
 
+def qblock_causal_queries(q_chunk: torch.Tensor, q_block_size: int) -> torch.Tensor:
+    """Strictly causal representative query per `q_block_size`-token block: first token `q[qb * B_q]`."""
+    if q_chunk.ndim != 3:
+        raise ValueError(f"q_chunk must be 3D (chunk_len, H_q, D), got {tuple(q_chunk.shape)}")
+    if q_block_size <= 0:
+        raise ValueError(f"q_block_size must be >= 1, got {q_block_size}")
+    if q_chunk.shape[0] == 0:
+        return torch.empty((0, q_chunk.shape[1], q_chunk.shape[2]), dtype=torch.float32, device=q_chunk.device)
+    return q_chunk[0::q_block_size].float().contiguous()
+
+
 def _score_qblocks_reference(
     q_mean: torch.Tensor,
     packed: torch.Tensor,
@@ -2584,6 +2581,7 @@ def score_qblocks_against_sphere(
     beta: float = 0.10,
     gqa_reduce: str = "max",
     use_dp4a: bool = True,
+    causal_rep: bool = False,
 ) -> torch.Tensor:
     """Score `N_qblk = ceil(chunk_len / B_q)` mean query blocks against prior SphereIndex blocks in one launch.
 
@@ -2614,7 +2612,7 @@ def score_qblocks_against_sphere(
     if nv < 0 or nv > m_max:
         raise ValueError(f"num_valid must be in [0, {m_max}], got {nv}")
 
-    q_mean = qblock_mean_queries(q_chunk, q_block_size)  # (N, H_q, D) FP32
+    q_mean = qblock_causal_queries(q_chunk, q_block_size) if causal_rep else qblock_mean_queries(q_chunk, q_block_size)  # (N, H_q, D) FP32
     n_blk = q_mean.shape[0]
     if gqa_reduce == "mean":
         g = q_chunk.shape[1] // h_kv

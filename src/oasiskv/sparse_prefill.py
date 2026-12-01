@@ -356,7 +356,9 @@ def select_sparse_prefill_blocks(
     if reason is not None:
         return _dense_selection(reason, prior_len, B, Bq, n_qblk, chunk_len, dev)
 
-    # 1. Score every query block against sealed candidate blocks only (strictly causal: < m_sealed).
+    # 1. Score every query block against sealed candidate blocks only (strictly causal:
+    #    blocks < m_sealed and intra-block representative q[qb * Bq], so no future token
+    #    inside or after a query block can influence an earlier token's block mask).
     scores = score_qblocks_against_sphere(
         q_chunk,
         sphere_k_int4,
@@ -369,6 +371,7 @@ def select_sparse_prefill_blocks(
         beta=beta,
         gqa_reduce=cfg.gqa_reduce,
         use_dp4a=cfg.use_dp4a,
+        causal_rep=True,
     )[:, :, sink_end:cand_end]
     scores = torch.nan_to_num(scores, nan=-torch.inf)
 

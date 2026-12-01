@@ -76,6 +76,11 @@ class TieredKVPool:
         # (H_kv, cpu_chunk_blocks, B, D) allocated on the first write to that chunk.
         self._cpu_chunks: list[list[dict[int, tuple[torch.Tensor, ...]]]] | None = None
 
+        if cfg.pcie_quant == "wht_int4":
+            raise NotImplementedError(
+                "Standalone TieredKVPool does not implement pcie_quant='wht_int4'; "
+                "use pcie_quant='int8' or 'none', or use the SGLang/llama.cpp/vLLM pools."
+            )
         # Full KV cache in pinned host RAM (Batch*Head - Block - Token - Dim layout)
         if cfg.lazy_cpu_alloc:
             self.cpu_k = None
@@ -713,6 +718,19 @@ class TieredKVPool:
                 self.gpu_k[layer, hs, ring_slot].copy_(self.gpu_k[layer, hs, self.tail_slot])
                 self.gpu_v[layer, hs, ring_slot].copy_(self.gpu_v[layer, hs, self.tail_slot])
                 self._bind_slot_all_heads(layer, ring_slot, prev_tail_cpu, req_idx=req_idx)
+            elif (
+                prev_tail_cpu >= cfg.sink_blocks
+                and cfg.local_blocks == 1
+                and not self.is_sparse_active_for_layer(layer, req_idx=req_idx)
+            ):
+                # Preserve the closed tail block in an empty sparse slot while still inside the dense budget.
+                sparse_row = self.gpu_to_cpu[layer, h0, cfg.sparse_slot_start : cfg.sparse_slot_end]
+                empties = (sparse_row < 0).nonzero(as_tuple=False)
+                if empties.numel() > 0:
+                    empty_sparse = cfg.sparse_slot_start + int(empties[0].item())
+                    self.gpu_k[layer, hs, empty_sparse].copy_(self.gpu_k[layer, hs, self.tail_slot])
+                    self.gpu_v[layer, hs, empty_sparse].copy_(self.gpu_v[layer, hs, self.tail_slot])
+                    self._bind_slot_all_heads(layer, empty_sparse, prev_tail_cpu, req_idx=req_idx)
 
         self.gpu_k[layer, hs, slot].zero_()
         self.gpu_v[layer, hs, slot].zero_()

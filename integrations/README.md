@@ -79,6 +79,7 @@ Detailed file-by-file hook notes: [`integrations/sglang/WIRING_PATCH.md`](sglang
 # Pinned upstream commit: a3f0bff5babfe18d3862e134449cd8fd11fcb84a
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
 git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+pip install -e /tmp/sglang/python
 
 # Recommended: wire the latest BasinKV SGLang modules via exact-anchor script (fails loudly on drift)
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
