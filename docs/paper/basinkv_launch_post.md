@@ -1,6 +1,6 @@
-# BasinKV: Bounded-VRAM Long-Context Serving for llama.cpp, SGLang, and vLLM
+# BasinKV: Long Context Without the KV Cache Tax
 
-*Compressed block indexes, rotated 4-bit host KV, and persistent prefix caches, using unmodified FlashAttention and FlashInfer decode kernels inside CUDA graphs.*
+*Drop-in sparse KV offloading to RAM and NVMe for `llama.cpp`, SGLang, and vLLM. No retraining, no new weights, and huge concurrency headroom with unmodified attention kernels inside CUDA graphs.*
 
 **Published by Zellige (2026-11-30).** BasinKV is our open-source implementation and extension of the OasisKV lookahead-prefetch architecture [Xiao et al., arXiv:2608.08097]. For all 19 benchmark tables, McNemar significance tests, and roofline derivations, read the [full technical paper](./oasiskv_v2_paper.md).
 

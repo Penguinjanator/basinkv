@@ -1,6 +1,6 @@
 # BasinKV
 
-**Bounded-VRAM sparse KV-cache serving for `llama.cpp`, `SGLang`, and `vLLM V1`, using unmodified FlashAttention and FlashInfer decode kernels inside CUDA graphs.**
+**Drop-in sparse KV offloading to RAM and NVMe for `llama.cpp`, `SGLang`, and `vLLM V1`: no retraining, no new weights, and unmodified FlashAttention/FlashInfer decode kernels inside CUDA graphs.**
 
 BasinKV keeps a fixed-size working set of KV blocks per full-attention head in GPU memory (`W = 2,048` tokens by default), stores the full rotated 4-bit history (`WHT-INT4`) in pinned host RAM or NVMe, scores evicted blocks with a 136-byte GPU index (`SphereIndex`), and prefetches needed blocks asynchronously over PCIe UVA behind layer compute.
 
