@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Apply OasisKV CUDA wiring to an upstream llama.cpp checkout.
+
+Pinned upstream commit: ca123ba76311290ec6ab041dd2058fed8d9f03d2
+
+Usage:
+    python3 apply_llamacpp_wiring.py /path/to/llama.cpp [--force] [--check-only]
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PINNED_COMMIT = "ca123ba76311290ec6ab041dd2058fed8d9f03d2"
+
+
+def run(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, check=check)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Apply OasisKV wiring patch and copy CUDA core into a llama.cpp checkout."
+    )
+    parser.add_argument("llama_cpp_dir", type=Path, help="Path to the upstream llama.cpp git checkout")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Apply even if HEAD does not match the pinned upstream commit SHA",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Only check whether the patch applies cleanly without modifying files",
+    )
+    args = parser.parse_args()
+
+    here = Path(__file__).resolve().parent
+    patch_file = here / "llamacpp_wiring.patch"
+    core_files = [
+        here / "oasiskv_ggml.h",
+        here / "oasiskv_ggml_cuda.cu",
+    ]
+
+    for p in [patch_file, *core_files]:
+        if not p.is_file():
+            print(f"error: missing required file: {p}", file=sys.stderr)
+            return 1
+
+    repo = args.llama_cpp_dir.resolve()
+    if not (repo / ".git").exists():
+        print(f"error: {repo} does not look like a git checkout of llama.cpp", file=sys.stderr)
+        return 1
+
+    head = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+    if head != PINNED_COMMIT:
+        msg = (
+            f"llama.cpp HEAD is {head}, expected pinned commit {PINNED_COMMIT}. "
+            "Pass --force to attempt applying anyway."
+        )
+        if not args.force:
+            print(f"error: {msg}", file=sys.stderr)
+            return 1
+        print(f"warning: {msg}", file=sys.stderr)
+
+    # Check whether the patch is already applied
+    rev_check = run(["git", "apply", "--reverse", "--check", str(patch_file)], cwd=repo, check=False)
+    if rev_check.returncode == 0:
+        print("Patch is already applied to this checkout.")
+        if not args.check_only:
+            dst_dir = repo / "ggml" / "src" / "ggml-cuda"
+            for src in core_files:
+                shutil.copy2(src, dst_dir / src.name)
+            print(f"Synced {', '.join(f.name for f in core_files)} -> {dst_dir}")
+        return 0
+
+    fwd_check = run(["git", "apply", "--check", str(patch_file)], cwd=repo, check=False)
+    if fwd_check.returncode != 0:
+        print("error: llamacpp_wiring.patch does not apply cleanly:", file=sys.stderr)
+        print(fwd_check.stderr, file=sys.stderr)
+        return 1
+
+    if args.check_only:
+        print("OK: llamacpp_wiring.patch applies cleanly.")
+        return 0
+
+    run(["git", "apply", str(patch_file)], cwd=repo)
+    dst_dir = repo / "ggml" / "src" / "ggml-cuda"
+    for src in core_files:
+        shutil.copy2(src, dst_dir / src.name)
+
+    print(f"Applied {patch_file.name} and copied OasisKV CUDA core into {repo}.")
+    print()
+    print("Next steps (CUDA build):")
+    print(f"  cmake -S {repo} -B {repo}/build-cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89")
+    print(f"  cmake --build {repo}/build-cuda --target llama-cli llama-bench -j")
+    print()
+    print("Run example:")
+    print(
+        f"  {repo}/build-cuda/bin/llama-cli -m model.gguf -ngl 99 -c 131072 "
+        "--oasiskv --oasiskv-resident 2048 --oasiskv-cap 4 -p 'Hello'"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

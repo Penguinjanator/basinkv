@@ -1,0 +1,3198 @@
+diff --git a/python/sglang/srt/arg_groups/choices.py b/python/sglang/srt/arg_groups/choices.py
+index 6262132..aa517bb 100644
+--- a/python/sglang/srt/arg_groups/choices.py
++++ b/python/sglang/srt/arg_groups/choices.py
+@@ -88,6 +88,7 @@ ATTENTION_BACKEND_CHOICES = [
+     "triton",
+     "torch_native",
+     "flex_attention",
++    "oasiskv",
+     "dsa",
+     "qsa",
+     "unlimited_ocr_v2",
+diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
+index 5a63434..7815361 100644
+--- a/python/sglang/srt/arg_groups/fields/memory.py
++++ b/python/sglang/srt/arg_groups/fields/memory.py
+@@ -312,6 +312,20 @@ class Memory(msgspec.Struct):
+         ),
+     ] = None
+ 
++    # -------------------------------------------------------------------------
++    # OasisKV lookahead sparse KV prefetch (GQA/MHA)
++    # -------------------------------------------------------------------------
++    enable_oasiskv: A[
++        bool,
++        "Enable OasisKV lookahead sparse KV prefetch (requires --attention-backend oasiskv and --disable-radix-cache)",
++    ] = False
++    oasiskv_config: A[
++        Optional[str],
++        Arg(
++            help='A dictionary in JSON string format for OasisKV. Example: \'{"resident_tokens": 2048, "sink_blocks": 4, "local_blocks": 8, "transfer_cap_c": 4, "pcie_quant": "int8", "max_draft_tokens": 0}\'',
++        ),
++    ] = None
++
+     # -------------------------------------------------------------------------
+     # LMCache
+     # -------------------------------------------------------------------------
+diff --git a/python/sglang/srt/arg_groups/hisparse_hook.py b/python/sglang/srt/arg_groups/hisparse_hook.py
+index 36e04ab..b32cb8c 100644
+--- a/python/sglang/srt/arg_groups/hisparse_hook.py
++++ b/python/sglang/srt/arg_groups/hisparse_hook.py
+@@ -198,3 +198,43 @@ def validate_hisparse(server_args: ServerArgs) -> None:
+         ("dsa_decode_backend", "decode"),
+     ]:
+         validate_hisparse_dsa_backend(server_args, attr, label)
++
++
++def validate_oasiskv(server_args: ServerArgs) -> None:
++    """Validate --enable-oasiskv constraints (radix cache, backend, speculation shape)."""
++
++    cfg = resolving_view(server_args)
++    if not cfg.enable_oasiskv:
++        return
++    assert cfg.disable_radix_cache, (
++        "OasisKV rewrites per-head page contents in place; it requires --disable-radix-cache."
++    )
++    if cfg.enable_hisparse:
++        raise ValueError("--enable-oasiskv and --enable-hisparse are mutually exclusive.")
++    if getattr(cfg, "enable_unified_memory", False):
++        raise ValueError("--enable-oasiskv is incompatible with --enable-unified-memory.")
++    if cfg.enable_mixed_chunk:
++        raise ValueError("--enable-oasiskv does not support --enable-mixed-chunk yet.")
++    backends = {
++        b
++        for b in (cfg.attention_backend, cfg.prefill_attention_backend, cfg.decode_attention_backend)
++        if b is not None
++    }
++    if backends != {"oasiskv"}:
++        raise ValueError(
++            f"--enable-oasiskv requires --attention-backend oasiskv, got {sorted(backends)}."
++        )
++    algorithm = cfg.speculative_algorithm
++    if algorithm is not None and algorithm.upper() != "NONE":
++        if (cfg.speculative_eagle_topk or 1) != 1:
++            raise ValueError("OasisKV speculative commit supports linear speculation only (--speculative-eagle-topk 1).")
++        if getattr(cfg, "speculative_draft_attention_backend", None) == "oasiskv":
++            raise ValueError(
++                "--enable-oasiskv draft worker uses dense MHA attention (e.g. flashinfer or triton), "
++                "not --speculative-draft-attention-backend oasiskv."
++            )
++        if cfg.max_running_requests is None and getattr(cfg, "max_mamba_cache_size", None) is None:
++            raise ValueError(
++                "--enable-oasiskv with speculative decoding requires --max-running-requests "
++                "(to bound draft KV pool and target verify scratch VRAM)."
++            )
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index 07a8d97..20ad674 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -1487,6 +1487,15 @@ def _hisparse_validation(view: Any) -> dict:
+     return {}
+ 
+ 
++@register_post_process
++def _oasiskv_validation(view: Any) -> dict:
++    """Read-only validation pass: --enable-oasiskv constraints."""
++    from sglang.srt.arg_groups.hisparse_hook import validate_oasiskv
++
++    validate_oasiskv(view)
++    return {}
++
++
+ @register_post_process
+ def _cutedsl_prefill_backend_fill(view: Any) -> dict:
+     """Validate decode-only CuteDSL MLA and default its prefill backend to trtllm_mla."""
+diff --git a/python/sglang/srt/layers/attention/attention_registry.py b/python/sglang/srt/layers/attention/attention_registry.py
+index f274442..91cadd2 100644
+--- a/python/sglang/srt/layers/attention/attention_registry.py
++++ b/python/sglang/srt/layers/attention/attention_registry.py
+@@ -268,6 +268,13 @@ def create_torch_native_backend(runner):
+     return TorchNativeAttnBackend(runner)
+ 
+ 
++@register_attention_backend("oasiskv")
++def create_oasiskv_backend(runner):
++    from sglang.srt.layers.attention.oasiskv_backend import OasisKVAttnBackend
++
++    return OasisKVAttnBackend(runner)
++
++
+ @register_attention_backend("flex_attention")
+ def create_flex_attention_backend(runner):
+     from sglang.srt.layers.attention.torch_flex_backend import TorchFlexAttnBackend
+@@ -528,6 +535,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
+                     allowed = HYBRID_GDN_SM100_BACKENDS
+                 prefill_be = runner.prefill_attention_backend_str
+                 decode_be = runner.decode_attention_backend_str
++                if prefill_be == "oasiskv" or decode_be == "oasiskv":
++                    allowed = set(allowed) | {"oasiskv"}
+                 assert prefill_be in allowed and decode_be in allowed, (
+                     f"Only {allowed} backends are supported on Blackwell GPUs for hybrid GDN models. "
+                     f"Got prefill={prefill_be}, decode={decode_be}."
+diff --git a/python/sglang/srt/layers/attention/oasiskv_backend.py b/python/sglang/srt/layers/attention/oasiskv_backend.py
+new file mode 100644
+index 0000000..f98d7a6
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/oasiskv_backend.py
+@@ -0,0 +1,481 @@
++"""`oasiskv` attention backend for SGLang.
++
++Targets upstream SGLang commit a3f0bff5babfe18d3862e134449cd8fd11fcb84a, whose
++`AttentionBackend` contract is `init_forward_metadata` / `init_forward_metadata_out_graph(fb,
++in_capture)` / `init_forward_metadata_in_graph(fb)` / `on_after_cuda_graph_warmup`. The legacy
++`init_forward_metadata_capture_cuda_graph` / `..._replay_cuda_graph` hooks were removed from the
++upstream ABC; they are kept here as thin shims for older SGLang trees.
++
++Decode path per layer (all static-shape, captured into the decode CUDA graph):
++  wait for this layer's previous-step prefetch -> append token into the tail slot ->
++  paged attention over the request's W shared pages -> fork the lookahead prefetch.
++
++The attention kernels here are the PyTorch SDPA reference (paged gather + mask), which is exact
++and runs on CPU for tests. The production decode kernel is FlashInfer's paged decode in HND
++layout over the same `(page_ids, last_page_len)` metadata; see WIRING_PATCH.md (GPU follow-up).
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++import os
++from types import SimpleNamespace
++from typing import Any, Optional
++
++import torch
++import torch.nn.functional as F
++
++from sglang.srt.managers.oasiskv_coordinator import OasisKVCoordinator
++from sglang.srt.mem_cache.oasiskv_memory_pool import OasisMHATokenToKVPool
++
++try:  # pragma: no cover - GPU fast path when FlashInfer is installed
++    from flashinfer import (
++        BatchDecodeWithPagedKVCacheWrapper as _FlashInferDecodeWrapper,
++        single_prefill_with_kv_cache as _flashinfer_single_prefill,
++    )
++
++    FLASHINFER_AVAILABLE = True
++except ImportError:
++    _FlashInferDecodeWrapper = None
++    _flashinfer_single_prefill = None
++    FLASHINFER_AVAILABLE = False
++
++try:  # pragma: no cover - exercised only where SGLang is installed
++    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend as _AttentionBackendBase
++
++    SGLANG_AVAILABLE = True
++except ImportError:  # local venv: no SGLang, keep the same method surface
++    SGLANG_AVAILABLE = False
++
++    class _AttentionBackendBase:  # type: ignore[no-redef]
++        """Minimal stand-in for `sglang...base_attn_backend.AttentionBackend`."""
++
++        forward_metadata: Optional[object] = None
++
++        def init_forward_metadata(self, forward_batch: Any) -> None:
++            self.init_forward_metadata_out_graph(forward_batch)
++            self.init_forward_metadata_in_graph(forward_batch)
++
++        def init_forward_metadata_out_graph(self, forward_batch: Any, in_capture: bool = False) -> None:
++            pass
++
++        def init_forward_metadata_in_graph(self, forward_batch: Any) -> None:
++            pass
++
++        def on_after_cuda_graph_warmup(self) -> None:
++            pass
++
++        def forward(self, q, k, v, layer, forward_batch, save_kv_cache: bool = True, **kwargs):
++            if forward_batch.forward_mode.is_idle():
++                return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
++            if forward_batch.forward_mode.is_decode():
++                return self.forward_decode(q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs)
++            return self.forward_extend(q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs)
++
++
++LOCAL_ATTENTION_BACKENDS: dict[str, Any] = {}
++
++
++@dataclass
++class OasisDecodeMetadata:
++    page_ids: torch.Tensor       # (bs, W) shared physical pages per row
++    slot_valid: torch.Tensor     # (bs, W)
++    last_page_len: torch.Tensor  # (bs,)
++    token_mask: torch.Tensor     # (bs, W*B)
++
++
++class OasisKVAttnBackend(_AttentionBackendBase):
++    """Attention backend over `OasisMHATokenToKVPool` (capped shared pages + head-wise indirection)."""
++
++    def __init__(self, model_runner: Any) -> None:
++        raw_pool = model_runner.token_to_kv_pool
++        if hasattr(raw_pool, "full_kv_pool") and getattr(raw_pool.full_kv_pool, "is_oasiskv", False):
++            self.pool: OasisMHATokenToKVPool = raw_pool.full_kv_pool
++            self._layer_id_map: dict[int, int] | None = dict(raw_pool.full_attention_layer_id_mapping)
++        else:
++            self.pool = raw_pool
++            self._layer_id_map = None
++        # SGLang AttentionBackend / HybridLinearAttnBackend surface attributes
++        self.token_to_kv_pool = raw_pool
++        self.req_to_token_pool = model_runner.req_to_token_pool
++        self.runner_ids = getattr(model_runner, "runner_ids", None)
++        self.needs_cpu_seq_lens = True
++        self.use_captured_forward_metadata_for_breakable_cuda_graph = False
++        self.data_type = self.pool.dtype
++        self.kv_cache_dtype = self.pool.dtype
++        self.coordinator: OasisKVCoordinator = model_runner.oasiskv_coordinator
++        self.req_to_token: torch.Tensor = model_runner.req_to_token_pool.req_to_token
++        self.device = self.pool.device
++        self.cfg = self.pool.cfg
++        self.forward_metadata = None
++        W, B = self.cfg.resident_blocks, self.cfg.block_size
++        n = self.coordinator.max_bs
++        # Graph-stable metadata buffers, filled in place by `init_forward_metadata_in_graph`.
++        self._page_ids = torch.zeros((n, W), dtype=torch.int64, device=self.device)
++        self._slot_valid = torch.zeros((n, W), dtype=torch.bool, device=self.device)
++        self._last_len = torch.zeros((n,), dtype=torch.int64, device=self.device)
++        self._mask = torch.zeros((n, W * B), dtype=torch.bool, device=self.device)
++
++        # FlashInfer zero-copy HND paged decode fast path (CUDA + supported head_dim/dtype).
++        disable_fi = os.environ.get("OASISKV_SGLANG_DISABLE_FLASHINFER", "0") == "1"
++        self._use_flashinfer = (
++            FLASHINFER_AVAILABLE
++            and not disable_fi
++            and self.device.type == "cuda"
++            and self.pool.head_dim in (64, 128, 256)
++            and self.pool.dtype in (torch.float16, torch.bfloat16)
++        )
++        self._fi_workspace: torch.Tensor | None = None
++        self._fi_use_tensor_cores = (self.cfg.num_q_heads // max(1, self.pool.head_num)) >= 4
++        hf_cfg = getattr(getattr(model_runner, "model_config", None), "hf_config", None)
++        qpas = getattr(hf_cfg, "query_pre_attn_scalar", None)
++        self._fi_sm_scale = (float(qpas) ** -0.5) if qpas is not None else (float(self.pool.head_dim) ** -0.5)
++        self._fi_eager_wrapper: Any = None
++        self._fi_graph_wrappers: dict[int, Any] = {}
++        self._active_fi_wrapper: Any = None
++        self._fi_ring_idx = 0
++        self._fi_indptr_ring: list[torch.Tensor] = []
++        self._fi_indices_ring: list[torch.Tensor] = []
++        self._fi_last_len_ring: list[torch.Tensor] = []
++        if self._use_flashinfer:
++            self._fi_workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
++            self._fi_eager_wrapper = _FlashInferDecodeWrapper(
++                self._fi_workspace,
++                kv_layout="HND",
++                use_cuda_graph=False,
++                use_tensor_cores=self._fi_use_tensor_cores,
++            )
++            # 4-slot ring of pinned CPU buffers avoids per-step pageable allocations & H2D overwrite races.
++            for _ in range(4):
++                self._fi_indptr_ring.append(torch.empty((n + 1,), dtype=torch.int32, pin_memory=True))
++                self._fi_indices_ring.append(torch.empty((n * W,), dtype=torch.int32, pin_memory=True))
++                self._fi_last_len_ring.append(torch.empty((n,), dtype=torch.int32, pin_memory=True))
++
++    def _plan_flashinfer_decode(
++        self,
++        rows: list[int],
++        padded_bs: int,
++        in_capture: bool,
++    ) -> None:
++        """Plan FlashInfer HND paged decode outside CUDA graph capture (zero GPU sync)."""
++        if not self._use_flashinfer:
++            self._active_fi_wrapper = None
++            return
++        pool, cfg = self.pool, self.cfg
++        W, B, H, Hq, D = cfg.resident_blocks, pool.page_size, pool.head_num, cfg.num_q_heads, pool.head_dim
++        real_bs = len(rows)
++
++        slot_idx = self._fi_ring_idx
++        self._fi_ring_idx = (slot_idx + 1) & 3
++        indptr_buf = self._fi_indptr_ring[slot_idx]
++        indices_buf = self._fi_indices_ring[slot_idx]
++        last_buf = self._fi_last_len_ring[slot_idx]
++
++        indptr_buf[0] = 0
++        off = 0
++        for i in range(padded_bs):
++            if not in_capture and i < real_bs:
++                r = int(rows[i])
++                pages_t = pool.occupied_pages_i32_cpu(r)
++                lp = int(pages_t.numel())
++                if lp > 0:
++                    s = pool.seq_lens[r]
++                    rem = s % B
++                    indices_buf[off : off + lp].copy_(pages_t)
++                    last_buf[i] = B if rem == 0 else rem
++                    off += lp
++                else:
++                    indices_buf[off] = 0
++                    last_buf[i] = 1
++                    off += 1
++            elif in_capture:
++                # Capture with W sink pages per row so FlashInfer plans for full working-set capacity.
++                indices_buf[off : off + W].zero_()
++                last_buf[i] = 1
++                off += W
++            else:
++                indices_buf[off] = 0
++                last_buf[i] = 1
++                off += 1
++            indptr_buf[i + 1] = off
++
++        if in_capture:
++            wrapper = self._fi_graph_wrappers.get(padded_bs)
++            if wrapper is None:
++                wrapper = _FlashInferDecodeWrapper(
++                    self._fi_workspace,
++                    kv_layout="HND",
++                    use_cuda_graph=True,
++                    use_tensor_cores=self._fi_use_tensor_cores,
++                    paged_kv_indptr_buffer=torch.empty((padded_bs + 1,), dtype=torch.int32, device=self.device),
++                    paged_kv_indices_buffer=torch.empty((padded_bs * W,), dtype=torch.int32, device=self.device),
++                    paged_kv_last_page_len_buffer=torch.empty((padded_bs,), dtype=torch.int32, device=self.device),
++                )
++                self._fi_graph_wrappers[padded_bs] = wrapper
++        elif padded_bs in self._fi_graph_wrappers:
++            wrapper = self._fi_graph_wrappers[padded_bs]
++        else:
++            wrapper = self._fi_eager_wrapper
++
++        wrapper.plan(
++            indptr_buf[: padded_bs + 1],
++            indices_buf[:off],
++            last_buf[:padded_bs],
++            num_qo_heads=Hq,
++            num_kv_heads=H,
++            head_dim=D,
++            page_size=B,
++            pos_encoding_mode="NONE",
++            sm_scale=self._fi_sm_scale,
++            q_data_type=pool.dtype,
++            kv_data_type=pool.dtype,
++        )
++        self._active_fi_wrapper = wrapper
++
++    # ------------------------------------------------------------------ metadata
++    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
++        if max_bs > self.coordinator.max_bs:
++            raise ValueError(f"cuda graph max_bs {max_bs} > coordinator max_bs {self.coordinator.max_bs}")
++
++    def get_cuda_graph_seq_len_fill_value(self) -> int:
++        return 1
++
++    def init_forward_metadata(self, forward_batch: Any) -> None:
++        self.init_forward_metadata_out_graph(forward_batch)
++        self.init_forward_metadata_in_graph(forward_batch)
++
++    def init_forward_metadata_out_graph(self, forward_batch: Any, in_capture: bool = False) -> None:
++        """Host work: tail rotation + static input buffers. Never captured."""
++        mode = forward_batch.forward_mode
++        if not (mode.is_decode() or mode.is_target_verify()):
++            return
++        bs = forward_batch.batch_size
++        real_bs_attr = getattr(forward_batch, "real_batch_size", None)
++        if real_bs_attr is not None:
++            real_bs = int(real_bs_attr)
++        else:
++            real_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
++        real_bs = max(0, min(bs, real_bs))
++        # Host copy avoids a device sync; the replay view carries it after the wiring patch.
++        rows_src = getattr(forward_batch, "req_pool_indices_cpu", None)
++        rows_src = forward_batch.req_pool_indices if rows_src is None else rows_src
++        rows = rows_src[:real_bs].tolist() if real_bs > 0 else []
++        if mode.is_decode():
++            lens = forward_batch.seq_lens_cpu[:real_bs].tolist() if real_bs > 0 else []
++            self.coordinator.prepare_decode(rows, lens, padded_bs=bs, in_capture=in_capture)
++            self._plan_flashinfer_decode(rows, padded_bs=bs, in_capture=in_capture)
++        else:
++            self._active_fi_wrapper = None
++            lens_src = getattr(forward_batch, "seq_lens_cpu", None)
++            lens = (lens_src[:real_bs].tolist() if real_bs > 0 else []) if lens_src is not None else None
++            spec_info = getattr(forward_batch, "spec_info", None)
++            num_draft = getattr(spec_info, "draft_token_num", None) if spec_info is not None else None
++            self.coordinator.prepare_verify(
++                rows,
++                padded_bs=bs,
++                in_capture=in_capture,
++                seq_lens=lens,
++                num_draft_tokens=num_draft,
++            )
++
++    def init_forward_metadata_in_graph(self, forward_batch: Any) -> None:
++        """Graph-recordable: shared page list + key mask from on-device tables."""
++        if not (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify()):
++            self.forward_metadata = None
++            return
++        if forward_batch.forward_mode.is_decode() and self._active_fi_wrapper is not None:
++            # FlashInfer already planned paged_kv_indptr/indices/last_page_len out-of-graph.
++            self.forward_metadata = None
++            return
++        coord = self.coordinator
++        bs = coord.bs
++        kv_lens = torch.where(coord.active, coord.positions + 1, torch.zeros_like(coord.positions))
++        page_ids, slot_valid, last_len = self.pool.page_table_for(coord.rows, kv_lens)
++        slot_valid = slot_valid & coord.active.unsqueeze(1)
++        self._page_ids[:bs].copy_(page_ids)
++        self._slot_valid[:bs].copy_(slot_valid)
++        self._last_len[:bs].copy_(last_len)
++        self._mask[:bs].copy_(self.pool.token_mask(slot_valid, last_len))
++        self.forward_metadata = OasisDecodeMetadata(
++            self._page_ids[:bs], self._slot_valid[:bs], self._last_len[:bs], self._mask[:bs]
++        )
++
++    # Legacy (pre-out_graph/in_graph) SGLang hooks.
++    def init_forward_metadata_capture_cuda_graph(
++        self, bs, num_tokens, req_pool_indices, seq_lens, encoder_lens, forward_mode, spec_info
++    ) -> None:
++        rows_cpu = req_pool_indices.cpu()
++        fb = SimpleNamespace(
++            forward_mode=forward_mode, batch_size=bs, req_pool_indices=rows_cpu,
++            req_pool_indices_cpu=rows_cpu, seq_lens_cpu=seq_lens.cpu(),
++            real_batch_size=bs, spec_info=spec_info,
++        )
++        self.init_forward_metadata_out_graph(fb, in_capture=True)
++        self.init_forward_metadata_in_graph(fb)
++
++    def init_forward_metadata_replay_cuda_graph(
++        self, bs, req_pool_indices, seq_lens, seq_lens_sum, encoder_lens, forward_mode, spec_info,
++        seq_lens_cpu=None, real_batch_size=None,
++    ) -> None:
++        rows_cpu = req_pool_indices.cpu()
++        real_bs = bs if real_batch_size is None else int(real_batch_size)
++        fb = SimpleNamespace(
++            forward_mode=forward_mode, batch_size=bs, req_pool_indices=rows_cpu,
++            req_pool_indices_cpu=rows_cpu,
++            seq_lens_cpu=(seq_lens_cpu if seq_lens_cpu is not None else seq_lens.cpu()),
++            real_batch_size=real_bs, spec_info=spec_info,
++        )
++        self.init_forward_metadata_out_graph(fb)
++        self.init_forward_metadata_in_graph(fb)
++
++    def on_after_cuda_graph_warmup(self) -> None:
++        self.coordinator.restore_after_warmup()
++
++    def update_verify_buffers_to_fill_after_draft(
++        self, spec_info: Any, cuda_graph_bs: Optional[int]
++    ) -> None:
++        """Linear speculation (topk=1) uses a fixed causal tril draft mask; no post-draft buffer fixup needed."""
++        return None
++
++    # ------------------------------------------------------------------ attention
++    def _local_layer_id(self, layer: Any) -> int:
++        if self._layer_id_map is not None:
++            return self._layer_id_map[layer.layer_id]
++        return layer.layer_id - self.pool.start_layer
++
++    def _resident_kv(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
++        md = self.forward_metadata
++        bs, W = md.page_ids.shape
++        H, B, D = self.pool.head_num, self.pool.page_size, self.pool.head_dim
++        k = self.pool.k_buffer[layer][md.page_ids].permute(0, 2, 1, 3, 4).reshape(bs, H, W * B, D)
++        v = self.pool.v_buffer[layer][md.page_ids].permute(0, 2, 1, 3, 4).reshape(bs, H, W * B, D)
++        return k, v
++
++    def forward_decode(self, q, k, v, layer, forward_batch, save_kv_cache: bool = True, **kwargs):
++        coord, pool = self.coordinator, self.pool
++        l = self._local_layer_id(layer)
++        bs = coord.bs
++        Hq, D = self.cfg.num_q_heads, pool.head_dim
++        coord.wait_layer_ready(l)
++        if save_kv_cache:
++            pool.append_decode_tokens(l, coord.rows, coord.positions, k.view(bs, pool.head_num, D), v.view(bs, pool.head_num, D))
++        if self._active_fi_wrapper is not None and abs(float(layer.scaling) - self._fi_sm_scale) <= 1e-6:
++            q3 = q.reshape(bs, Hq, D).to(pool.dtype)
++            out = self._active_fi_wrapper.run(q3, (pool.k_buffer[l], pool.v_buffer[l]))
++            coord.submit_lookahead(l, q.reshape(bs, Hq, D))
++            return out.reshape(bs, Hq * D).to(q.dtype)
++        if self.forward_metadata is None:
++            kv_lens = torch.where(coord.active, coord.positions + 1, torch.zeros_like(coord.positions))
++            page_ids, slot_valid, last_len = pool.page_table_for(coord.rows, kv_lens)
++            slot_valid = slot_valid & coord.active.unsqueeze(1)
++            mask_2d = pool.token_mask(slot_valid, last_len)
++            self.forward_metadata = OasisDecodeMetadata(page_ids, slot_valid, last_len, mask_2d)
++        kr, vr = self._resident_kv(l)
++        q4 = q.reshape(bs, Hq, 1, D).to(kr.dtype)
++        mask = self.forward_metadata.token_mask.view(bs, 1, 1, -1)
++        out = F.scaled_dot_product_attention(
++            q4, kr, vr, attn_mask=mask, scale=layer.scaling, enable_gqa=(Hq != pool.head_num)
++        )
++        coord.submit_lookahead(l, q.reshape(bs, Hq, D))
++        return out.reshape(bs, Hq * D).to(q.dtype)
++
++    def forward_extend(self, q, k, v, layer, forward_batch, save_kv_cache: bool = True, **kwargs):
++        if forward_batch.forward_mode.is_target_verify():
++            return self._forward_verify(q, k, v, layer, forward_batch)
++        pool = self.pool
++        l = self._local_layer_id(layer)
++        Hq, H, D = self.cfg.num_q_heads, pool.head_num, pool.head_dim
++        if save_kv_cache:
++            pool.set_kv_buffer(layer, forward_batch.out_cache_loc, k, v, layer_id_override=l)
++        q3 = q.reshape(-1, Hq, D)
++        k3 = k.reshape(-1, H, D) if save_kv_cache else None
++        v3 = v.reshape(-1, H, D) if save_kv_cache else None
++        outs = []
++        start = 0
++        for i, row in enumerate(forward_batch.req_pool_indices.tolist()):
++            p = int(forward_batch.extend_prefix_lens_cpu[i])
++            e = int(forward_batch.extend_seq_lens_cpu[i])
++            if p == 0 and k3 is not None and v3 is not None:
++                # Fresh prefill / first chunk: attend directly to contiguous k/v instead of
++                # gathering right back from staging pages, keeping O(S) FlashAttention2 active.
++                ks = k3[start : start + e].to(pool.dtype)
++                vs = v3[start : start + e].to(pool.dtype)
++            else:
++                locs = self.req_to_token[row, : p + e].to(torch.int64)
++                ks, vs = pool.read_staged_tokens(l, locs)  # (p+e, H, D) from staging pages
++            if self._use_flashinfer and _flashinfer_single_prefill is not None and e > 0:
++                # Zero-mask Tensor-Core FlashInfer prefill (bottom-right causal handles p==0 and p>0 chunked prefill).
++                o_nhd = _flashinfer_single_prefill(
++                    q3[start : start + e].to(ks.dtype).contiguous(),
++                    ks.contiguous(),
++                    vs.contiguous(),
++                    causal=True,
++                    kv_layout="NHD",
++                    sm_scale=float(layer.scaling),
++                )
++                outs.append(o_nhd.reshape(e, Hq * D).to(q.dtype))
++            else:
++                qi = q3[start : start + e].transpose(0, 1).unsqueeze(0).to(ks.dtype)
++                ki = ks.transpose(0, 1).unsqueeze(0)
++                vi = vs.transpose(0, 1).unsqueeze(0)
++                if p == 0:
++                    # O(S) FlashAttention2 causal fast path (avoids O(S^2) boolean mask OOM at 32K-128K!)
++                    o = F.scaled_dot_product_attention(
++                        qi, ki, vi, attn_mask=None, is_causal=True, scale=layer.scaling, enable_gqa=(Hq != H)
++                    )
++                elif e == 1:
++                    o = F.scaled_dot_product_attention(
++                        qi, ki, vi, attn_mask=None, is_causal=False, scale=layer.scaling, enable_gqa=(Hq != H)
++                    )
++                else:
++                    causal = torch.arange(p + e, device=q.device)[None, :] <= (p + torch.arange(e, device=q.device))[:, None]
++                    o = F.scaled_dot_product_attention(
++                        qi, ki, vi,
++                        attn_mask=causal.view(1, 1, e, p + e), scale=layer.scaling, enable_gqa=(Hq != H),
++                    )
++                outs.append(o.squeeze(0).transpose(0, 1).reshape(e, Hq * D).to(q.dtype))
++            if e > 0:
++                self.coordinator.record_prefill_q(l, int(row), q3[start + e - 1])
++            start += e
++        return torch.cat(outs, dim=0)
++
++    def _forward_verify(self, q, k, v, layer, forward_batch):
++        """Target verify: attend over [resident pages, draft KV] without mutating the pool.
++
++        Token t of a row sees the row's committed working set plus drafts 0..t (inclusive).
++        100% zero-sync and CUDA-graph capturable.
++        """
++        coord, pool = self.coordinator, self.pool
++        l = self._local_layer_id(layer)
++        bs = coord.bs
++        Hq, H, D = self.cfg.num_q_heads, pool.head_num, pool.head_dim
++        if bs == 0:
++            return q.new_empty(0, Hq * D)
++        coord.wait_layer_ready(l)
++        qd = q.reshape(-1, Hq, D)
++        T = qd.shape[0] // bs
++        qd = qd.reshape(bs, T, Hq, D)
++        kd = k.reshape(bs, T, H, D)
++        vd = v.reshape(bs, T, H, D)
++        coord.stash_draft_kv(l, coord.rows, kd, vd, q=qd)
++        kr, vr = self._resident_kv(l)
++        k_all = torch.cat([kr, kd.transpose(1, 2).to(kr.dtype)], dim=2)
++        v_all = torch.cat([vr, vd.transpose(1, 2).to(vr.dtype)], dim=2)
++        res_mask = self.forward_metadata.token_mask.view(bs, 1, 1, -1).expand(bs, 1, T, -1)
++        draft_mask = torch.ones((T, T), dtype=torch.bool, device=q.device).tril().view(1, 1, T, T).expand(bs, 1, T, T)
++        mask = torch.cat([res_mask, draft_mask], dim=-1)
++        q4 = qd.transpose(1, 2).to(kr.dtype)
++        out = F.scaled_dot_product_attention(q4, k_all, v_all, attn_mask=mask, scale=layer.scaling, enable_gqa=(Hq != H))
++        return out.transpose(1, 2).reshape(bs * T, Hq * D).to(q.dtype)
++
++
++def create_oasiskv_backend(runner: Any) -> OasisKVAttnBackend:
++    return OasisKVAttnBackend(runner)
++
++
++if SGLANG_AVAILABLE:  # pragma: no cover
++    from sglang.srt.layers.attention.attention_registry import register_attention_backend
++
++    register_attention_backend("oasiskv")(create_oasiskv_backend)
++else:
++    LOCAL_ATTENTION_BACKENDS["oasiskv"] = create_oasiskv_backend
+diff --git a/python/sglang/srt/managers/oasiskv_coordinator.py b/python/sglang/srt/managers/oasiskv_coordinator.py
+new file mode 100644
+index 0000000..1398a6b
+--- /dev/null
++++ b/python/sglang/srt/managers/oasiskv_coordinator.py
+@@ -0,0 +1,863 @@
++"""OasisKV request coordinator for SGLang (analogue of `managers/hisparse_coordinator.py`).
++
++Targets upstream SGLang commit a3f0bff5babfe18d3862e134449cd8fd11fcb84a.
++
++Responsibilities
++* Prefill staging: after a request's prefill, copy its staged KV to the host tier, seed the
++  W-slot working set and keep W physical pages (`admit_request_into_staging` ->
++  `move_ready_reqs`), on a dedicated staging stream on CUDA.
++* Decode step prep (out of graph): block-boundary tail rotation from host-known seq lens,
++  then fill the static `rows/positions/active/step` buffers read by the captured graph.
++* Lookahead prefetch: Quest scoring -> head-wise delta select + capped LRS eviction ->
++  host->page gather, forked onto `bg_stream` after each layer's attention. Eager mode
++  synchronizes per layer with events; capture mode uses dedicated graph-only events and
++  joins `bg_stream` on the last layer so the captured DAG is self-contained.
++* Finish / retract cleanup (`release_request`).
++* Speculative decode: draft KV is stashed in a scratch buffer and never touches pages,
++  host tier or `k_min`/`k_max`; only accepted tokens are committed after verification.
++* CUDA-graph warmup: snapshot the dummy row + sink page before warmup and restore them in
++  `on_after_cuda_graph_warmup`.
++"""
++
++from __future__ import annotations
++
++from typing import Any, Sequence
++
++import torch
++
++from oasiskv.selector import delta_select_and_evict_device, quest_score_blocks
++
++from sglang.srt.mem_cache.oasiskv_memory_pool import OasisMHATokenToKVPool, OasisTokenToKVPoolAllocator
++
++
++def _req_pool_idx(req: Any) -> int:
++    kv = getattr(req, "kv", None)
++    return int(kv.req_pool_idx if kv is not None else req.req_pool_idx)
++
++
++def _prefill_len(req: Any) -> int:
++    n = getattr(req, "extend_end", None)
++    if n is None:
++        n = req.kv.kv_allocated_len
++    return int(n)
++
++
++@torch.no_grad()
++def batched_delta_select(
++    scores: torch.Tensor,      # (N, M) float, -inf where ineligible
++    gpu_to_cpu: torch.Tensor,  # (N, W) updated in place
++    cpu_to_gpu: torch.Tensor,  # (N, M) updated in place
++    last_step: torch.Tensor,   # (N, W) updated in place
++    step: torch.Tensor,        # (1,) int64 on device
++    sink_blocks: int,
++    local_slot_start: int,
++    transfer_cap_c: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Static-shape port of `oasiskv.selector.delta_select_and_evict_device` with an eligibility mask.
++
++    Eligibility is carried by -inf scores, so the top-k width is fixed at `sparse_slots` and no
++    host-side block counts are needed (CUDA-graph safe). Picks with -inf score are neither hits
++    nor misses. Returns `(src_blk, dst_slot, admit_valid)`, each `(N, C)`.
++    """
++    dev = scores.device
++    n, m = scores.shape
++    w = gpu_to_cpu.shape[1]
++    s_cnt = local_slot_start - sink_blocks
++    c_eff = min(transfer_cap_c, s_cnt)
++    top_v, top_b = scores.topk(k=s_cnt, dim=1, largest=True, sorted=True)
++    finite = torch.isfinite(top_v)
++    res = cpu_to_gpu.gather(1, top_b)
++    is_hit = finite & (res >= sink_blocks) & (res < local_slot_start)
++    is_miss = finite & (res < 0)
++
++    step_k = step.view(1, 1).expand(n, s_cnt)
++    hit_rel = torch.where(is_hit, res - sink_blocks, s_cnt)
++    prot = torch.zeros((n, s_cnt + 1), dtype=torch.bool, device=dev)
++    prot.scatter_(1, hit_rel, True)
++    protected = prot[:, :s_cnt]
++    lrs = torch.cat([last_step[:, sink_blocks:local_slot_start], torch.zeros((n, 1), dtype=torch.int64, device=dev)], 1)
++    lrs.scatter_(1, hit_rel, step_k)
++    last_step[:, sink_blocks:local_slot_start] = lrs[:, :s_cnt]
++
++    ranks = torch.arange(s_cnt, dtype=torch.int64, device=dev).expand(n, s_cnt)
++    miss_key = torch.where(is_miss, ranks, s_cnt + 1)
++    miss_vals, miss_pos = miss_key.topk(k=c_eff, dim=1, largest=False, sorted=True)
++    src = top_b.gather(1, miss_pos)
++    miss_valid = miss_vals < s_cnt
++
++    sparse_g2c = gpu_to_cpu[:, sink_blocks:local_slot_start]
++    tie = torch.arange(s_cnt, dtype=torch.int64, device=dev).unsqueeze(0)
++    big = 1 << 60
++    lrs_key = last_step[:, sink_blocks:local_slot_start] * (s_cnt + 1) + tie
++    evict_key = torch.where(sparse_g2c < 0, tie - (s_cnt + 1), torch.where(protected, torch.full_like(lrs_key, big), lrs_key))
++    vic_vals, vic_rel = evict_key.topk(k=c_eff, dim=1, largest=False, sorted=True)
++    admit = miss_valid & (vic_vals < big)
++    dst = vic_rel + sink_blocks
++
++    old = gpu_to_cpu.gather(1, dst)
++    c2g = torch.cat([cpu_to_gpu, torch.full((n, 1), -1, dtype=torch.int64, device=dev)], 1)
++    c2g.scatter_(1, torch.where(admit & (old >= 0), old, m), -1)
++    c2g.scatter_(1, torch.where(admit, src, m), dst)
++    cpu_to_gpu.copy_(c2g[:, :m])
++    safe_dst = torch.where(admit, dst, w)
++    g2c = torch.cat([gpu_to_cpu, torch.full((n, 1), -1, dtype=torch.int64, device=dev)], 1)
++    g2c.scatter_(1, safe_dst, src)
++    gpu_to_cpu.copy_(g2c[:, :w])
++    lrs_full = torch.cat([last_step, torch.zeros((n, 1), dtype=torch.int64, device=dev)], 1)
++    lrs_full.scatter_(1, safe_dst, step.view(1, 1).expand(n, c_eff))
++    last_step.copy_(lrs_full[:, :w])
++    return src, dst, admit
++
++
++class OasisKVCoordinator:
++    def __init__(
++        self,
++        pool: OasisMHATokenToKVPool,
++        allocator: OasisTokenToKVPoolAllocator,
++        req_to_token: torch.Tensor,
++        max_bs: int,
++        max_draft_tokens: int = 0,
++    ) -> None:
++        self.pool = pool
++        self.allocator = allocator
++        self.cfg = pool.cfg
++        self.req_to_token = req_to_token
++        self.device = pool.device
++        self.use_cuda = self.device.type == "cuda"
++        self.max_bs = max_bs
++        L = self.cfg.num_layers
++        dummy = pool.dummy_row
++
++        # Static, graph-stable per-step inputs (sliced to [:bs] per captured batch size).
++        self.rows_buf = torch.full((max_bs,), dummy, dtype=torch.int64, device=self.device)
++        self.positions_buf = torch.zeros((max_bs,), dtype=torch.int64, device=self.device)
++        self.active_buf = torch.zeros((max_bs,), dtype=torch.bool, device=self.device)
++        self.step_buf = torch.zeros((1,), dtype=torch.int64, device=self.device)
++        self.bs = 0
++        self.step = 0
++
++        # Speculative draft scratch: (L, rows+1, T, H, D) + verify queries (L, rows+1, T, H_q, D);
++        # never aliases pool pages, and all per-layer length/q flags stay on-device (zero sync, graph-safe).
++        self.max_draft_tokens = max_draft_tokens
++        T = max(1, max_draft_tokens)
++        H, D = pool.head_num, pool.head_dim
++        self.spec_k = torch.zeros((L, pool.num_rows, T, H, D), dtype=self.cfg.kv_dtype, device=self.device)
++        self.spec_v = torch.zeros_like(self.spec_k)
++        self.spec_q = torch.zeros((L, pool.num_rows, T, self.cfg.num_q_heads, D), dtype=self.cfg.kv_dtype, device=self.device)
++        self.spec_len = [0] * pool.num_rows
++        self.spec_layer_len = torch.zeros((L, pool.num_rows), dtype=torch.int64, device=self.device)
++        self._spec_has_q = torch.zeros((L, pool.num_rows), dtype=torch.bool, device=self.device)
++        # Last prefill query per (layer, row) so sparse admission primes the working set before decode step 1.
++        self._prefill_last_q = torch.zeros((L, pool.num_rows, self.cfg.num_q_heads, D), dtype=self.cfg.kv_dtype, device=self.device)
++        self._has_prefill_q = [False] * pool.num_rows
++        # Static lookahead transfer-plan scratch buffers (reused across layers on bg_stream; graph-safe).
++        c_max = max(1, min(self.cfg.transfer_cap_c, max(1, self.cfg.sparse_slots)))
++        self._la_src = torch.empty((max_bs * H, c_max), dtype=torch.int64, device=self.device)
++        self._la_dst = torch.empty((max_bs * H, c_max), dtype=torch.int64, device=self.device)
++        self._la_valid = torch.empty((max_bs * H, c_max), dtype=torch.bool, device=self.device)
++        self._la_scores = torch.empty((max_bs * H, self.cfg.max_blocks), dtype=torch.float32, device=self.device)
++        self._elig_h_buf = torch.zeros((max_bs * H, self.cfg.max_blocks), dtype=torch.bool, device=self.device)
++        # Per-layer static query snapshot copied on fg before forking bg_stream so CUDA-graph
++        # memory reuse on fg can never clobber q while bg_stream scores Quest blocks.
++        self._la_q = torch.empty((L, max_bs, self.cfg.num_q_heads, D), dtype=self.cfg.kv_dtype, device=self.device)
++
++        # Staging queue of (finish_event | None, req, surplus_pages).
++        self.ack_staging_queue: list[tuple[Any, Any, list[int]]] = []
++        # Row -> staging finish event; the first forward touching the row waits on it GPU-side.
++        self._staging_event_by_row: dict[int, Any] = {}
++
++        if self.use_cuda:
++            self.bg_stream = torch.cuda.Stream(device=self.device)
++            self.staging_stream = torch.cuda.Stream(device=self.device)
++            self.fg_attn_done = [torch.cuda.Event() for _ in range(L)]
++            self.transfer_done = [torch.cuda.Event() for _ in range(L)]
++            # Graph-only events: eager steps never re-record an event a captured graph uses.
++            self.graph_fg_attn_done = [torch.cuda.Event() for _ in range(L)]
++            self.graph_bg_join = torch.cuda.Event()
++        else:
++            self.bg_stream = None
++            self.staging_stream = None
++        self._pending = [False] * L
++        self._warmup_snapshot: dict[str, Any] | None = None
++        # The scheduler's forward stream (SGLang overlap mode runs forwards off the current stream).
++        self.decode_producer_stream = None
++        if hasattr(self.allocator, "set_reclaim_callback"):
++            self.allocator.set_reclaim_callback(self.reclaim_staging_pages)
++
++    def set_decode_producer_stream(self, stream) -> None:
++        self.decode_producer_stream = stream
++
++    def _after_producer(self) -> None:
++        """Order the current stream after in-flight forwards before touching rows or pages."""
++        if self.use_cuda and self.decode_producer_stream is not None:
++            torch.cuda.current_stream(self.device).wait_stream(self.decode_producer_stream)
++
++    # ================================================================== request lifecycle
++    @torch.no_grad()
++    def record_prefill_q(self, layer: int, row: int, q_last: torch.Tensor) -> None:
++        """Save the final prefill query `(H_q, D)` for `row` so sparse admission can prime GPU slots."""
++        if 0 <= row < self.pool.num_rows:
++            self._prefill_last_q[layer, row].copy_(q_last.to(self._prefill_last_q.dtype))
++            if layer == self.pool.layer_num - 1:
++                self._has_prefill_q[row] = True
++
++    @torch.no_grad()
++    def _prime_row_after_prefill(self, row: int, S: int) -> None:
++        """Prime a sparse request's working set with its final prefill query before decode step 1."""
++        cfg, pool = self.cfg, self.pool
++        B, M, H, W = cfg.block_size, cfg.max_blocks, pool.head_num, cfg.resident_blocks
++        n_blks = (S + B - 1) // B
++        if n_blks <= W or cfg.sparse_slots <= 0 or not self._has_prefill_q[row]:
++            return
++        local_start = n_blks - cfg.local_blocks
++        if local_start <= cfg.sink_blocks:
++            return
++        elig = torch.zeros((1, M), dtype=torch.bool, device=self.device)
++        elig[0, cfg.sink_blocks : local_start] = True
++        elig_h = elig.expand(H, M)
++        c_prime = min(64, cfg.sparse_slots)
++        row_t = torch.tensor([row], dtype=torch.int64, device=self.device)
++        hs = pool._hs(row)
++        for l in range(pool.layer_num):
++            q_last = self._prefill_last_q[l, row]  # (H_q, D)
++            scores = quest_score_blocks(
++                q_last.unsqueeze(0),
++                pool.k_min[l, hs],
++                pool.k_max[l, hs],
++                num_valid_blocks=M,
++                gqa_reduce=cfg.gqa_reduce,
++                k_min_scale=pool.k_min_scale[l, hs] if pool.k_min_scale is not None else None,
++                k_max_scale=pool.k_max_scale[l, hs] if pool.k_max_scale is not None else None,
++                quest_alpha=cfg.quest_alpha,
++            )
++            scores = torch.where(elig_h, scores, float("-inf"))
++            plan = delta_select_and_evict_device(
++                scores=scores,
++                gpu_to_cpu=pool.gpu_to_cpu[l, hs],
++                cpu_to_gpu=pool.cpu_to_gpu[l, hs],
++                last_selected_step=pool.last_selected_step[l, hs],
++                step=0,
++                sink_blocks=cfg.sink_blocks,
++                local_slot_start=cfg.local_slot_start,
++                local_start_blk=M,
++                num_valid_blocks=M,
++                transfer_cap_c=c_prime,
++                update_tables=True,
++                compute_host_stats=False,
++            )
++            pool.gather_blocks_to_slots(
++                l,
++                row_t,
++                plan.src_cpu_blocks.view(1, H, -1),
++                plan.dst_gpu_slots.view(1, H, -1),
++                plan.admit_valid.view(1, H, -1),
++            )
++        self._has_prefill_q[row] = False
++
++    @torch.no_grad()
++    def _admit_row_from_staging(self, row: int, S: int) -> list[int]:
++        """Copy row `row`'s `S` staged prefill tokens to host + W-slot working set; return surplus pages."""
++        pool, alloc = self.pool, self.allocator
++        locs = self.req_to_token[row, :S].to(device=self.device, dtype=torch.int64)
++        page, off = pool.translate_loc_to_phys(locs)
++        h = pool._h_arange[None, :]
++        kept, surplus = alloc.alloc_device_buffer(locs)
++        pool.bind_request(row, kept)
++        for l in range(pool.layer_num):
++            # Gather into temporaries first: kept pages are also staging pages being read.
++            k = pool.k_buffer[l][page[:, None], h, off[:, None]]
++            v = pool.v_buffer[l][page[:, None], h, off[:, None]]
++            pool.commit_prefill_layer(l, row, k, v)
++        pool.seq_lens[row] = S
++        self._prime_row_after_prefill(row, S)
++        return surplus
++
++    @torch.no_grad()
++    def admit_request_into_staging(self, req: Any) -> None:
++        """Move a prefilled request from staging pages to (host tier + W-slot working set)."""
++        row = _req_pool_idx(req)
++        S = _prefill_len(req)
++        # In SGLang overlap mode, decode step 1 may have already admitted this row inline.
++        if self.pool.seq_lens[row] > 0:
++            req.oasiskv_staging = False
++            return
++        req.oasiskv_staging = True
++
++        if self.use_cuda:
++            self._after_producer()
++            start = torch.cuda.Event()
++            finish = torch.cuda.Event()
++            start.record()
++            with torch.cuda.stream(self.staging_stream):
++                self.staging_stream.wait_event(start)
++                surplus = self._admit_row_from_staging(row, S)
++                finish.record(self.staging_stream)
++            self.ack_staging_queue.append((finish, row, req, surplus))
++            self._staging_event_by_row[row] = finish
++        else:
++            self.ack_staging_queue.append((None, row, req, self._admit_row_from_staging(row, S)))
++
++    def wait_staging(self, rows: Sequence[int]) -> None:
++        """Order the current stream after any in-flight staging copy of `rows` (no host sync).
++
++        This is what makes it safe to decode a request before `move_ready_reqs` reports it.
++        """
++        if not self.use_cuda:
++            return
++        cur = torch.cuda.current_stream(self.device)
++        for r in rows:
++            ev = self._staging_event_by_row.pop(int(r), None)
++            if ev is not None:
++                cur.wait_event(ev)
++
++    def reclaim_staging_pages(self, min_pages: int = 1) -> int:
++        """Synchronize queued staging events only if needed to free surplus physical pages for prefill."""
++        before = self.allocator.phys_available_pages()
++        self.move_ready_reqs()
++        freed = self.allocator.phys_available_pages() - before
++        if min_pages <= 0 or freed >= min_pages:
++            return freed
++        while self.ack_staging_queue and freed < min_pages:
++            ev, _row, req, surplus = self.ack_staging_queue.pop(0)
++            if ev is not None:
++                ev.synchronize()
++            self.allocator.free_phys_pages_list(surplus)
++            freed += len(surplus)
++            if req is not None:
++                req.oasiskv_staging = False
++        return freed
++
++    def move_ready_reqs(self) -> list[Any]:
++        """Return requests whose staging finished; frees their surplus staging pages.
++
++        deliberate: per-rank event polling; multi-TP deployments must all-reduce the ready
++        count like HiSparse does before acting on it.
++        """
++        ready, keep = [], []
++        for ev, row, req, surplus in self.ack_staging_queue:
++            if ev is None or ev.query():
++                self.allocator.free_phys_pages_list(surplus)
++                if req is not None:
++                    req.oasiskv_staging = False
++                    ready.append(req)
++            else:
++                keep.append((ev, row, req, surplus))
++        self.ack_staging_queue = keep
++        return ready
++
++    def release_request(self, req: Any) -> None:
++        """Free a finished, aborted or retracted request's capped pages and per-row state.
++
++        The caller still frees the logical token locs through `allocator.free` (SGLang's
++        `release_kv_cache`), which also returns any staging pages of an unadmitted request.
++        """
++        row = _req_pool_idx(req)
++        self._after_producer()
++        for i, (ev, r_row, r, surplus) in enumerate(self.ack_staging_queue):
++            if r is req or r_row == row:
++                if ev is not None:
++                    ev.synchronize()
++                self.allocator.free_phys_pages_list(surplus)
++                del self.ack_staging_queue[i]
++                break
++        req.oasiskv_staging = False
++        self.wait_all()
++        self.wait_staging([row])
++        self.allocator.free_phys_pages_list(self.pool.unbind_request(row))
++        self.spec_len[row] = 0
++        self.spec_layer_len[:, row] = 0
++        self._spec_has_q[:, row] = False
++        self._has_prefill_q[row] = False
++
++    # ================================================================== decode step preparation (out of graph)
++    @torch.no_grad()
++    def prepare_decode(
++        self,
++        req_pool_indices: Sequence[int],
++        seq_lens: Sequence[int],
++        padded_bs: int | None = None,
++        in_capture: bool = False,
++    ) -> int:
++        """Rotate tails at block boundaries and fill the static graph inputs.
++
++        `seq_lens` follows SGLang decode semantics: it already counts the token being decoded,
++        so that token's position is `seq_len - 1`. During capture all entries point at the
++        dummy row so warmup/capture never mutate live requests.
++        """
++        bs = len(req_pool_indices)
++        padded = bs if padded_bs is None else padded_bs
++        if padded > self.max_bs:
++            raise ValueError(f"batch {padded} exceeds max_bs {self.max_bs}")
++        self.wait_all()
++        self.wait_staging(req_pool_indices)
++        pool = self.pool
++        B = pool.page_size
++        rows = [pool.dummy_row] * padded
++        pos = [0] * padded
++        act = [False] * padded
++        if in_capture:
++            if self._warmup_snapshot is None:
++                self._warmup_snapshot = self._snapshot()
++        else:
++            self._warmup_snapshot = None
++            crossing: list[tuple[int, int]] = []
++            for i, (row, s) in enumerate(zip(req_pool_indices, seq_lens)):
++                row = int(row)
++                p = int(s) - 1
++                if pool.seq_lens[row] == 0 and p > 0:
++                    # SGLang overlap scheduler launches decode step 1 before batch_result_processor
++                    # calls admit_request_into_staging; admit inline on the current stream (ordered
++                    # after prefill) and queue surplus staging pages for async reclamation.
++                    surplus = self._admit_row_from_staging(row, p)
++                    if surplus:
++                        ev = None
++                        if self.use_cuda:
++                            ev = torch.cuda.Event()
++                            ev.record()
++                        self.ack_staging_queue.append((ev, row, None, surplus))
++                if pool.seq_lens[row] != p:
++                    raise RuntimeError(f"row {row}: pool has {pool.seq_lens[row]} committed tokens, decode position {p}")
++                if p % B == 0:
++                    crossing.append((row, p // B))
++                rows[i], pos[i], act[i] = row, p, True
++            if crossing:
++                pool.begin_new_blocks(crossing)
++            for i in range(bs):
++                pool.seq_lens[rows[i]] = pos[i] + 1
++            self.step += 1
++        cpu_rows = torch.tensor(rows, dtype=torch.int64)
++        self.rows_buf[:padded].copy_(cpu_rows, non_blocking=True)
++        self.positions_buf[:padded].copy_(torch.tensor(pos, dtype=torch.int64), non_blocking=True)
++        self.active_buf[:padded].copy_(torch.tensor(act), non_blocking=True)
++        self.step_buf.fill_(self.step)
++        self.bs = padded
++        if not self._uses_fused_scorer(padded):
++            self._elig_h_buf[: padded * pool.head_num].copy_(self.eligibility().repeat_interleave(pool.head_num, dim=0))
++        return padded
++
++    @torch.no_grad()
++    def prepare_verify(
++        self,
++        req_pool_indices: Sequence[int],
++        padded_bs: int | None = None,
++        in_capture: bool = False,
++        seq_lens: Sequence[int] | None = None,
++        num_draft_tokens: int | None = None,
++    ) -> int:
++        """Target-verify prep: no rotation and no seq_len change (drafts are not committed)."""
++        bs = len(req_pool_indices)
++        padded = bs if padded_bs is None else padded_bs
++        if padded > self.max_bs:
++            raise ValueError(f"batch {padded} exceeds max_bs {self.max_bs}")
++        if num_draft_tokens is not None and int(num_draft_tokens) > self.spec_k.shape[2]:
++            raise ValueError(
++                f"{int(num_draft_tokens)} draft tokens exceed max_draft_tokens={self.spec_k.shape[2]}"
++            )
++        self.wait_all()
++        pool = self.pool
++        rows = [pool.dummy_row] * padded
++        pos = [0] * padded
++        act = [False] * padded
++        if in_capture:
++            if self._warmup_snapshot is None:
++                self._warmup_snapshot = self._snapshot()
++        else:
++            self._warmup_snapshot = None
++            self.wait_staging(req_pool_indices)
++            for i, row in enumerate(req_pool_indices):
++                row_i = int(row)
++                if seq_lens is not None:
++                    expected_len = int(seq_lens[i])
++                    if expected_len <= 0:
++                        raise RuntimeError(
++                            f"row {row_i}: invalid verify prefix len {expected_len} (must be > 0)"
++                        )
++                    if pool.seq_lens[row_i] == 0:
++                        # Overlap scheduler may launch first TARGET_VERIFY before
++                        # batch_result_processor calls admit_request_into_staging.
++                        surplus = self._admit_row_from_staging(row_i, expected_len)
++                        if surplus:
++                            ev = None
++                            if self.use_cuda:
++                                ev = torch.cuda.Event()
++                                ev.record()
++                            self.ack_staging_queue.append((ev, row_i, None, surplus))
++                    if pool.seq_lens[row_i] != expected_len:
++                        raise RuntimeError(
++                            f"row {row_i}: pool has {pool.seq_lens[row_i]} committed tokens, verify prefix len {expected_len}"
++                        )
++                elif pool.seq_lens[row_i] <= 0:
++                    raise RuntimeError(
++                        f"row {row_i}: cannot prepare_verify on unadmitted row (pool.seq_lens={pool.seq_lens[row_i]}) without seq_lens"
++                    )
++                rows[i], pos[i], act[i] = row_i, pool.seq_lens[row_i] - 1, True
++                if num_draft_tokens is not None:
++                    self.spec_len[row_i] = int(num_draft_tokens)
++        self.rows_buf[:padded].copy_(torch.tensor(rows, dtype=torch.int64), non_blocking=True)
++        self.positions_buf[:padded].copy_(torch.tensor(pos, dtype=torch.int64), non_blocking=True)
++        self.active_buf[:padded].copy_(torch.tensor(act), non_blocking=True)
++        self.bs = padded
++        return padded
++
++    @property
++    def rows(self) -> torch.Tensor:
++        return self.rows_buf[: self.bs]
++
++    @property
++    def positions(self) -> torch.Tensor:
++        return self.positions_buf[: self.bs]
++
++    @property
++    def active(self) -> torch.Tensor:
++        return self.active_buf[: self.bs]
++
++    # ================================================================== lookahead prefetch
++    def wait_layer_ready(self, layer: int) -> None:
++        """Eager: the foreground stream waits only on `layer`'s previous-step gather."""
++        if self.use_cuda and self._pending[layer]:
++            torch.cuda.current_stream(self.device).wait_event(self.transfer_done[layer])
++            self._pending[layer] = False
++
++    def wait_all(self) -> None:
++        for l in range(self.cfg.num_layers):
++            self.wait_layer_ready(l)
++
++    @torch.no_grad()
++    def submit_lookahead(self, layer: int, q: torch.Tensor) -> None:
++        """Fork predict->select->gather for `layer` onto `bg_stream` after its attention."""
++        if not self.use_cuda:
++            self._lookahead(layer, q)
++            return
++        if self.bs == 0:
++            return
++        q_snap = self._la_q[layer, : self.bs]
++        q_snap.copy_(q.reshape(self.bs, self.cfg.num_q_heads, -1))
++        fg = torch.cuda.current_stream(self.device)
++        capturing = torch.cuda.is_current_stream_capturing()
++        ev = self.graph_fg_attn_done[layer] if capturing else self.fg_attn_done[layer]
++        ev.record(fg)
++        self.bg_stream.wait_event(ev)
++        with torch.cuda.stream(self.bg_stream):
++            self._lookahead(layer, q_snap)
++        if capturing:
++            if layer == self.cfg.num_layers - 1:
++                self.graph_bg_join.record(self.bg_stream)
++                fg.wait_event(self.graph_bg_join)
++        else:
++            self.transfer_done[layer].record(self.bg_stream)
++            self._pending[layer] = True
++
++    def eligibility(self) -> torch.Tensor:
++        """`(bs, M)` bool: block is a sparse-selection candidate (sparse mode, not sink/local)."""
++        cfg = self.cfg
++        B, M = cfg.block_size, cfg.max_blocks
++        n = (self.positions + 1 + B - 1) // B
++        b = torch.arange(M, device=self.device).unsqueeze(0)
++        return (
++            self.active.unsqueeze(1)
++            & (n > cfg.resident_blocks).unsqueeze(1)
++            & (b >= cfg.sink_blocks)
++            & (b < (n - cfg.local_blocks).unsqueeze(1))
++        )
++
++    def _uses_fused_scorer(self, bs: int) -> bool:
++        pool, cfg = self.pool, self.cfg
++        return (
++            pool._uva_ext is not None
++            and pool.head_dim <= 2048
++            and bs * pool.head_num <= 65535
++            and cfg.kv_dtype in (torch.float16, torch.bfloat16, torch.float32)
++        )
++
++    @torch.no_grad()
++    def _lookahead(self, layer: int, q: torch.Tensor) -> None:
++        cfg, pool = self.cfg, self.pool
++        if cfg.transfer_cap_c <= 0 or cfg.sparse_slots <= 0 or self.bs == 0:
++            return
++        bs = self.bs
++        H, W, M, D = pool.head_num, cfg.resident_blocks, cfg.max_blocks, pool.head_dim
++        R1 = pool.num_rows
++        rows = self.rows
++        q3 = q.reshape(bs, cfg.num_q_heads, D)
++        if self._uses_fused_scorer(bs):
++            scores = self._la_scores[: bs * H]
++            q_in = q3 if q3.dtype == cfg.kv_dtype else q3.to(cfg.kv_dtype)
++            pool._uva_ext.quest_score_indexed(
++                q_in,
++                pool.k_min[layer],
++                pool.k_max[layer],
++                rows,
++                self.positions,
++                self.active,
++                scores,
++                block_size=cfg.block_size,
++                resident_blocks=W,
++                sink_blocks=cfg.sink_blocks,
++                local_blocks=cfg.local_blocks,
++                quest_alpha=cfg.quest_alpha,
++                gqa_reduce=cfg.gqa_reduce,
++                k_min_scale_layer=pool.k_min_scale[layer] if pool.k_min_scale is not None else None,
++                k_max_scale_layer=pool.k_max_scale[layer] if pool.k_max_scale is not None else None,
++            )
++        else:
++            kmn = pool.k_min[layer].view(R1, H, M, D)[rows].reshape(bs * H, M, D)
++            kmx = pool.k_max[layer].view(R1, H, M, D)[rows].reshape(bs * H, M, D)
++            smn = (
++                pool.k_min_scale[layer].view(R1, H, M, 1)[rows].reshape(bs * H, M, 1)
++                if pool.k_min_scale is not None
++                else None
++            )
++            smx = (
++                pool.k_max_scale[layer].view(R1, H, M, 1)[rows].reshape(bs * H, M, 1)
++                if pool.k_max_scale is not None
++                else None
++            )
++            scores = quest_score_blocks(
++                q3.reshape(1, bs * cfg.num_q_heads, D),
++                kmn,
++                kmx,
++                num_valid_blocks=M,
++                gqa_reduce=cfg.gqa_reduce,
++                k_min_scale=smn,
++                k_max_scale=smx,
++                quest_alpha=cfg.quest_alpha,
++            )
++            elig = self._elig_h_buf[: bs * H]
++            scores = torch.where(elig, scores, float("-inf"))
++
++        s_cnt = cfg.local_slot_start - cfg.sink_blocks
++        c_eff = min(cfg.transfer_cap_c, s_cnt)
++        if (
++            pool._uva_ext is not None
++            and s_cnt <= 2048
++            and c_eff <= 64
++            and (cfg.pcie_quant != "int8" or cfg.kv_dtype in (torch.float16, torch.bfloat16))
++        ):
++            top_v, top_b = scores.topk(k=s_cnt, dim=1, largest=True, sorted=True)
++            n_bh = bs * H
++            assert c_eff == self._la_src.size(1)
++            src_buf = self._la_src[:n_bh]
++            dst_buf = self._la_dst[:n_bh]
++            val_buf = self._la_valid[:n_bh]
++            if cfg.pcie_quant == "int8":
++                pool._uva_ext.fused_select_and_gather_paged_hnd_int8_dev(
++                    top_v, top_b, rows, self.active,
++                    pool.gpu_to_cpu[layer], pool.cpu_to_gpu[layer], pool.last_selected_step[layer],
++                    src_buf, dst_buf, val_buf, pool.block_table,
++                    pool._host_k_dev_ptrs[layer], pool._host_v_dev_ptrs[layer],
++                    pool._host_ks_dev_ptrs[layer], pool._host_vs_dev_ptrs[layer],
++                    pool.k_buffer[layer], pool.v_buffer[layer],
++                    cfg.sink_blocks, cfg.local_slot_start, self.step_buf,
++                )
++            else:
++                pool._uva_ext.fused_select_and_gather_paged_hnd_raw_dev(
++                    top_v, top_b, rows, self.active,
++                    pool.gpu_to_cpu[layer], pool.cpu_to_gpu[layer], pool.last_selected_step[layer],
++                    src_buf, dst_buf, val_buf, pool.block_table,
++                    pool._host_k_dev_ptrs[layer], pool._host_v_dev_ptrs[layer],
++                    pool.k_buffer[layer], pool.v_buffer[layer],
++                    cfg.sink_blocks, cfg.local_slot_start, self.step_buf,
++                )
++            return
++
++        g2c = pool.gpu_to_cpu[layer].view(R1, H, W)[rows].reshape(bs * H, W)
++        c2g = pool.cpu_to_gpu[layer].view(R1, H, M)[rows].reshape(bs * H, M)
++        lrs = pool.last_selected_step[layer].view(R1, H, W)[rows].reshape(bs * H, W)
++        src, dst, admit = batched_delta_select(
++            scores, g2c, c2g, lrs, self.step_buf, cfg.sink_blocks, cfg.local_slot_start, cfg.transfer_cap_c
++        )
++        # Padding rows all alias the dummy row and are inactive, so these scatters are idempotent.
++        pool.gpu_to_cpu[layer].view(R1, H, W)[rows] = g2c.view(bs, H, W)
++        pool.cpu_to_gpu[layer].view(R1, H, M)[rows] = c2g.view(bs, H, M)
++        pool.last_selected_step[layer].view(R1, H, W)[rows] = lrs.view(bs, H, W)
++        C = src.shape[1]
++        pool.gather_blocks_to_slots(layer, rows, src.view(bs, H, C), dst.view(bs, H, C), admit.view(bs, H, C))
++
++    # ================================================================== speculative decoding
++    @torch.no_grad()
++    def stash_draft_kv(
++        self,
++        layer: int,
++        rows: torch.Tensor,
++        k: torch.Tensor,
++        v: torch.Tensor,
++        q: torch.Tensor | None = None,
++    ) -> None:
++        """Keep target-verify KV `(bs, T, H, D)` and optional queries `(bs, T, H_q, D)` in scratch.
++
++        100% zero-sync and CUDA-graph capturable: pool pages, host tier and Quest summaries remain
++        untouched until `commit_spec_accept_tokens`.
++        """
++        T = k.shape[1]
++        if T > self.spec_k.shape[2]:
++            raise ValueError(f"{T} draft tokens exceed max_draft_tokens={self.spec_k.shape[2]}")
++        self.spec_k[layer, rows, :T] = k.to(self.spec_k.dtype)
++        self.spec_v[layer, rows, :T] = v.to(self.spec_v.dtype)
++        if q is not None:
++            self.spec_q[layer, rows, :T] = q.to(self.spec_q.dtype)
++            self._spec_has_q[layer].index_fill_(0, rows, True)
++        else:
++            self._spec_has_q[layer].index_fill_(0, rows, False)
++        self.spec_layer_len[layer].index_fill_(0, rows, int(T))
++
++    @torch.no_grad()
++    def commit_spec_accept_tokens(self, req_pool_indices: Sequence[int], accept_lens: Sequence[int]) -> None:
++        """Append only the verified prefix of each row's stashed tokens (linear speculation),
++        batched across rows per step, then refresh lookahead from each row's last accepted query."""
++        if not req_pool_indices:
++            return
++        if len(req_pool_indices) != len(accept_lens):
++            raise ValueError(
++                f"req_pool_indices length ({len(req_pool_indices)}) != accept_lens length ({len(accept_lens)})"
++            )
++        rows_int = [int(r) for r in req_pool_indices]
++        accept_int = [int(n) for n in accept_lens]
++        if len(set(rows_int)) != len(rows_int):
++            raise ValueError(f"duplicate req_pool_indices in commit_spec_accept_tokens: {rows_int}")
++
++        self.wait_all()
++        self.wait_staging(rows_int)
++        pool = self.pool
++        B = pool.page_size
++        max_stash = self.spec_k.shape[2]
++        rows_t = torch.tensor(rows_int, dtype=torch.int64, device=self.device)
++        # Single batched D2H read of per-row stashed length and query availability.
++        meta = torch.stack(
++            [
++                self.spec_layer_len[:, rows_t].amin(dim=0),
++                self._spec_has_q[:, rows_t].all(dim=0).to(torch.int64),
++            ],
++            dim=0,
++        ).cpu().tolist()
++        stashed_all: list[int] = meta[0]
++        has_q_all: list[bool] = [bool(x) for x in meta[1]]
++
++        # Validate every row BEFORE mutating pool or seq_lens.
++        for row, n_acc, stashed in zip(rows_int, accept_int, stashed_all):
++            if n_acc < 0 or n_acc > max_stash:
++                raise ValueError(f"accept_len {n_acc} out of range for stash size {max_stash}")
++            if n_acc > stashed:
++                raise ValueError(f"row {row}: accept_len {n_acc} exceeds stashed draft length {stashed}")
++
++        # Batched commit: one boundary batch + one append per (step t, layer l) across active rows.
++        max_acc = max(accept_int, default=0)
++        for t in range(max_acc):
++            step_rows = [r for r, n_acc in zip(rows_int, accept_int) if t < n_acc]
++            step_pos = [pool.seq_lens[r] for r in step_rows]
++            crossing = [(r, p // B) for r, p in zip(step_rows, step_pos) if p % B == 0]
++            if crossing:
++                pool.begin_new_blocks(crossing)
++            r_t = torch.tensor(step_rows, dtype=torch.int64, device=self.device)
++            p_t = torch.tensor(step_pos, dtype=torch.int64, device=self.device)
++            for l in range(pool.layer_num):
++                pool.append_decode_tokens(
++                    l,
++                    r_t,
++                    p_t,
++                    self.spec_k[l, r_t, t].contiguous(),
++                    self.spec_v[l, r_t, t].contiguous(),
++                )
++            for r, p in zip(step_rows, step_pos):
++                pool.seq_lens[r] = p + 1
++
++        # Batched lookahead refresh using each accepted row's last accepted target query.
++        la_rows = [r for r, n_acc, hq in zip(rows_int, accept_int, has_q_all) if n_acc >= 1 and hq]
++        la_idx = [n_acc - 1 for n_acc, hq in zip(accept_int, has_q_all) if n_acc >= 1 and hq]
++        if la_rows:
++            self.step += 1
++            self.step_buf.fill_(self.step)
++            for start in range(0, len(la_rows), self.max_bs):
++                if start > 0:
++                    # Wait for previous chunk's bg_stream before reusing static lookahead buffers.
++                    self.wait_all()
++                c_rows = la_rows[start : start + self.max_bs]
++                c_idx = la_idx[start : start + self.max_bs]
++                c_bs = len(c_rows)
++                c_pos = [pool.seq_lens[r] - 1 for r in c_rows]
++                c_rows_t = torch.tensor(c_rows, dtype=torch.int64, device=self.device)
++                c_idx_t = torch.tensor(c_idx, dtype=torch.int64, device=self.device)
++                self.rows_buf[:c_bs].copy_(torch.tensor(c_rows, dtype=torch.int64), non_blocking=True)
++                self.positions_buf[:c_bs].copy_(torch.tensor(c_pos, dtype=torch.int64), non_blocking=True)
++                self.active_buf[:c_bs].fill_(True)
++                self.bs = c_bs
++                if not self._uses_fused_scorer(c_bs):
++                    self._elig_h_buf[: c_bs * pool.head_num].copy_(
++                        self.eligibility().repeat_interleave(pool.head_num, dim=0)
++                    )
++                for l in range(pool.layer_num):
++                    q_last = self.spec_q[l, c_rows_t, c_idx_t]
++                    self.submit_lookahead(l, q_last)
++
++        self.spec_layer_len[:, rows_t] = 0
++        self._spec_has_q[:, rows_t] = False
++        for row in rows_int:
++            self.spec_len[row] = 0
++
++    # ================================================================== CUDA-graph warmup reset
++    def _snapshot(self) -> dict[str, Any]:
++        pool = self.pool
++        hs = pool._hs(pool.dummy_row)
++        d = pool.dummy_row
++        snap: dict[str, Any] = {
++            "k_page0": [k[0].clone() for k in pool.k_buffer],
++            "v_page0": [v[0].clone() for v in pool.v_buffer],
++            "k_min": pool.k_min[:, hs].clone(),
++            "k_max": pool.k_max[:, hs].clone(),
++            "k_min_scale": pool.k_min_scale[:, hs].clone() if pool.k_min_scale is not None else None,
++            "k_max_scale": pool.k_max_scale[:, hs].clone() if pool.k_max_scale is not None else None,
++            "tail_k_min": pool._tail_k_min[:, hs].clone() if pool._tail_k_min is not None else None,
++            "tail_k_max": pool._tail_k_max[:, hs].clone() if pool._tail_k_max is not None else None,
++            "g2c": pool.gpu_to_cpu[:, hs].clone(),
++            "c2g": pool.cpu_to_gpu[:, hs].clone(),
++            "lrs": pool.last_selected_step[:, hs].clone(),
++            "spec_k": self.spec_k[:, d].clone(),
++            "spec_v": self.spec_v[:, d].clone(),
++            "spec_q": self.spec_q[:, d].clone(),
++            "spec_layer_len": self.spec_layer_len[:, d].clone(),
++            "spec_has_q": self._spec_has_q[:, d].clone(),
++            "step": self.step,
++            "step_buf": self.step_buf.clone(),
++            "seq_len": pool.seq_lens[d],
++        }
++        return snap
++
++    @torch.no_grad()
++    def restore_after_warmup(self) -> None:
++        """Undo every mutation the warmup forward made (dummy row + sink page only).
++
++        Warmup never writes the host tier (flushes happen only in eager tail rotation, which
++        capture skips), so pinned host memory is deliberately not snapshotted.
++        """
++        snap = self._warmup_snapshot
++        if snap is None:
++            return
++        self.wait_all()
++        if self.use_cuda:
++            torch.cuda.current_stream(self.device).wait_stream(self.bg_stream)
++        pool = self.pool
++        hs = pool._hs(pool.dummy_row)
++        d = pool.dummy_row
++        for l in range(pool.layer_num):
++            pool.k_buffer[l][0].copy_(snap["k_page0"][l])
++            pool.v_buffer[l][0].copy_(snap["v_page0"][l])
++        pool.k_min[:, hs] = snap["k_min"]
++        pool.k_max[:, hs] = snap["k_max"]
++        if pool.k_min_scale is not None and snap["k_min_scale"] is not None:
++            pool.k_min_scale[:, hs] = snap["k_min_scale"]
++            pool.k_max_scale[:, hs] = snap["k_max_scale"]
++        if pool._tail_k_min is not None and snap["tail_k_min"] is not None:
++            pool._tail_k_min[:, hs] = snap["tail_k_min"]
++            pool._tail_k_max[:, hs] = snap["tail_k_max"]
++        pool.gpu_to_cpu[:, hs] = snap["g2c"]
++        pool.cpu_to_gpu[:, hs] = snap["c2g"]
++        pool.last_selected_step[:, hs] = snap["lrs"]
++        self.spec_k[:, d] = snap["spec_k"]
++        self.spec_v[:, d] = snap["spec_v"]
++        self.spec_q[:, d] = snap["spec_q"]
++        self.spec_layer_len[:, d] = snap["spec_layer_len"]
++        self._spec_has_q[:, d] = snap["spec_has_q"]
++        self.step = snap["step"]
++        self.step_buf.copy_(snap["step_buf"])
++        pool.seq_lens[d] = snap["seq_len"]
++        self.spec_len[d] = 0
++        # Preserve _warmup_snapshot across SGLang's two consecutive warmup hooks; cleared on first live forward.
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index aa3a580..f75cb6e 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -705,6 +705,11 @@ class Scheduler(
+             c.attach_radix_cache(self.tree_cache)
+ 
+         self.init_hisparse_coordinator()
++        self.oasiskv_coordinator = getattr(
++            self.tp_worker.model_runner, "oasiskv_coordinator", None
++        )
++        if self.oasiskv_coordinator is not None:
++            self.oasiskv_coordinator.set_decode_producer_stream(self.forward_stream)
+         self.init_penalty_status_pool()
+         self.init_sampler_params_pool()
+ 
+@@ -3014,6 +3019,7 @@ class Scheduler(
+             tree_cache=self.tree_cache,
+             beam_coordinator=self.beam_coordinator,
+             hisparse_coordinator=self.hisparse_coordinator,
++            oasiskv_coordinator=self.oasiskv_coordinator,
+             uocr_runtime=self.uocr_runtime,
+             penalty_status_pool=self.penalty_status_pool,
+             send_abort_output=self.send_abort_output,
+@@ -3046,6 +3052,7 @@ class Scheduler(
+             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+             tree_cache=self.tree_cache,
+             hisparse_coordinator=self.hisparse_coordinator,
++            oasiskv_coordinator=self.oasiskv_coordinator,
+             req_to_token_pool=self.req_to_token_pool,
+             kv_weight_version_tracker=self.kv_weight_version_tracker,
+             decode_offload_manager=self.decode_offload_manager,
+@@ -4383,6 +4390,10 @@ class Scheduler(
+             if self.chunked_req.extend_end > self.chunked_req.prefix_len:
+                 self.stash_chunked_request(self.chunked_req)
+ 
++        # OasisKV: return surplus staging pages of admitted requests (event polls only).
++        if self.oasiskv_coordinator is not None:
++            self.oasiskv_coordinator.move_ready_reqs()
++            running_batch.batch_is_full = False
+         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
+         if self.enable_hisparse:
+             ready_reqs = self.hisparse_coordinator.move_ready_reqs(self.running_reqs)
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 86f01d0..e718e1e 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -170,6 +170,7 @@ class SchedulerBatchResultProcessor:
+     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
+     tree_cache: BasePrefixCache
+     hisparse_coordinator: Optional[HiSparseCoordinator]
++    oasiskv_coordinator: Optional[object] = None
+     req_to_token_pool: ReqToTokenPool
+     kv_weight_version_tracker: Optional[KvWeightVersionTracker]
+     decode_offload_manager: Optional[DecodeKVCacheOffloadManager]
+@@ -557,6 +558,13 @@ class SchedulerBatchResultProcessor:
+                                     req,
+                                 )
+                             )
++                        if self.oasiskv_coordinator is not None:
++                            kv_ops.append(
++                                partial(
++                                    self.oasiskv_coordinator.admit_request_into_staging,
++                                    req,
++                                )
++                            )
+ 
+                     if discard_finish_reason is None:
+                         self._maybe_collect_customized_info(i, req, logits_output)
+diff --git a/python/sglang/srt/managers/scheduler_components/request_retirer.py b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+index b8f63e8..fc04356 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_retirer.py
++++ b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+@@ -43,6 +43,7 @@ class RequestRetirer:
+         beam_coordinator: BeamCoordinator,
+         hisparse_coordinator: Optional[HiSparseCoordinator],
+         uocr_runtime: Optional[UocrSchedulerRuntime],
++        oasiskv_coordinator: Optional[object] = None,
+         penalty_status_pool: PenaltyStatusPool,
+         send_abort_output: Callable[[AbortReq, Req], None],
+         stream_output: Callable[..., None],
+@@ -50,6 +51,7 @@ class RequestRetirer:
+         self.tree_cache = tree_cache
+         self.beam_coordinator = beam_coordinator
+         self.hisparse_coordinator = hisparse_coordinator
++        self.oasiskv_coordinator = oasiskv_coordinator
+         self.uocr_runtime = uocr_runtime
+         self.penalty_status_pool = penalty_status_pool
+         self.send_abort_output = send_abort_output
+@@ -111,6 +113,8 @@ class RequestRetirer:
+         # HiSparse clears its mapping of the row before the row is freed.
+         if req.kv.holds_kv and self.hisparse_coordinator is not None:
+             self.hisparse_coordinator.release_request(req)
++        if req.kv.holds_kv and self.oasiskv_coordinator is not None:
++            self.oasiskv_coordinator.release_request(req)
+         if req.kv.holds_kv or req.kv.holds_mamba:
+             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+ 
+@@ -118,6 +122,8 @@ class RequestRetirer:
+         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+         if req.kv.holds_kv and self.hisparse_coordinator is not None:
+             self.hisparse_coordinator.release_request(req)
++        if req.kv.holds_kv and self.oasiskv_coordinator is not None:
++            self.oasiskv_coordinator.release_request(req)
+ 
+         # PD decode backs the KV up to host to restore it without recompute; a caller
+         # that will rebootstrap passes offload_kv=False to skip the copy.
+diff --git a/python/sglang/srt/mem_cache/allocation.py b/python/sglang/srt/mem_cache/allocation.py
+index e366dad..ca2d5d0 100644
+--- a/python/sglang/srt/mem_cache/allocation.py
++++ b/python/sglang/srt/mem_cache/allocation.py
+@@ -893,6 +893,21 @@ def alloc_for_spec_decode(
+                     raise RuntimeError(
+                         "HiSparse spec decode failed to allocate logical KV slots."
+                     )
++            elif getattr(allocator, "is_oasiskv", False):
++                # OasisKV reserves logical target slots here (zero physical staging pages);
++                # target verify writes into scratch and commits only accepted tokens into W pages.
++                out_cache_loc = allocator.alloc_logical_only(
++                    cur_kv_lens,
++                    cur_kv_lens_cpu,
++                    nxt_kv_lens,
++                    nxt_kv_lens_cpu,
++                    last_loc,
++                    num_needed_tokens,
++                )
++                if out_cache_loc is None:
++                    raise RuntimeError(
++                        "OasisKV spec decode failed to allocate logical KV slots."
++                    )
+             else:
+                 out_cache_loc = ALLOC_EXTEND_FUNCS[_device_type(batch)](
+                     tree_cache,
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 398a774..4118c18 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -876,15 +876,28 @@ class KVCacheConfigurator:
+                         page_size=max(int(self.pool_page_size or 1), 1),
+                     ),
+                 )
+-            elif isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
+-                # HiSparse's target allocator hands out logical IDs from its
+-                # host-expanded address space. Draft KV is direct-indexed by
+-                # those shared IDs, so its GPU pool must span the same space.
++            elif isinstance(
++                token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
++            ) or getattr(token_to_kv_pool_allocator, "is_oasiskv", False):
++                # HiSparse / OasisKV target allocators hand out logical IDs from
++                # their host-expanded address space (size_full). Draft KV is
++                # direct-indexed by those shared IDs, so its GPU pool must span
++                # the same logical space.
+                 draft_virtual_id_space = token_to_kv_pool_allocator.size_full
+                 page = max(int(self.pool_page_size or 1), 1)
+                 draft_virtual_id_space = (
+                     (draft_virtual_id_space + page - 1) // page * page
+                 )
++                if getattr(token_to_kv_pool_allocator, "is_oasiskv", False):
++                    reserved_tokens = getattr(
++                        token_to_kv_pool_allocator, "_oasiskv_reserved_draft_tokens", None
++                    )
++                    if reserved_tokens is not None and draft_virtual_id_space > reserved_tokens:
++                        logger.warning(
++                            "OasisKV draft_virtual_id_space (%d) exceeds upfront reserved draft tokens (%d).",
++                            draft_virtual_id_space,
++                            reserved_tokens,
++                        )
+                 sizes = msgspec.structs.replace(
+                     sizes, max_total_num_tokens=draft_virtual_id_space
+                 )
+@@ -1978,15 +1991,39 @@ class KVCacheConfigurator:
+                         "page-major KV layout is not supported with fp4 KV cache"
+                     )
+                 follows_target_swa = self._draft_follows_target_swa()
+-                token_to_kv_pool = self._build_mha_kv_pool(
+-                    max_total_num_tokens=(
+-                        self.memory_pool_config.swa_max_total_num_tokens
+-                        if follows_target_swa
+-                        else sizes.max_total_num_tokens
+-                    ),
+-                    mha_pool_class=mha_pool_class,
+-                    quant_method=quant_method,
+-                )
++                if get_memory().enable_oasiskv and not self.is_draft_worker:
++                    from sglang.srt.mem_cache.oasiskv_memory_pool import (
++                        build_oasiskv_pool,
++                    )
++
++                    token_to_kv_pool = build_oasiskv_pool(
++                        max_total_num_tokens=sizes.max_total_num_tokens,
++                        page_size=self.pool_page_size,
++                        kv_dtype=self.kv_cache_dtype,
++                        num_q_heads=self.model_config.get_num_attention_heads(
++                            get_parallel().attn_tp_size
++                        ),
++                        num_kv_heads=self.model_config.get_num_kv_heads(
++                            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
++                        ),
++                        head_dim=self.model_config.head_dim,
++                        num_layers=self.layer_info.num_effective_layers,
++                        start_layer=self.layer_info.start_layer,
++                        max_context_len=req_to_token_pool.req_to_token.shape[1],
++                        num_rows=req_to_token_pool.req_to_token.shape[0],
++                        device=self.device,
++                        config_json=get_memory().oasiskv_config,
++                    )
++                else:
++                    token_to_kv_pool = self._build_mha_kv_pool(
++                        max_total_num_tokens=(
++                            self.memory_pool_config.swa_max_total_num_tokens
++                            if follows_target_swa
++                            else sizes.max_total_num_tokens
++                        ),
++                        mha_pool_class=mha_pool_class,
++                        quant_method=quant_method,
++                    )
+                 if follows_target_swa:
+                     token_to_kv_pool.follows_target_swa_ids = True
+                     logger.info(
+@@ -2955,6 +2992,31 @@ class KVCacheConfigurator:
+                 modelslim_cache_layout=self.modelslim_cache_layout,
+                 is_draft_worker=self.is_draft_worker,
+             )
++        if get_memory().enable_oasiskv and not self.is_draft_worker:
++            if self.use_mla_backend or qsa_profile is not None or self.kv_shard_rank is not None:
++                raise ValueError(
++                    "--enable-oasiskv hybrid linear support requires standard GQA/MHA full-attention layers (no MLA/QSA/KV-sharding)."
++                )
++            from sglang.srt.mem_cache.oasiskv_memory_pool import build_oasiskv_pool
++
++            extra_args["full_kv_pool"] = build_oasiskv_pool(
++                max_total_num_tokens=max_total_num_tokens,
++                page_size=self.pool_page_size,
++                kv_dtype=self.kv_cache_dtype,
++                num_q_heads=self.model_config.get_num_attention_heads(
++                    get_parallel().attn_tp_size
++                ),
++                num_kv_heads=self.model_config.get_num_kv_heads(
++                    get_parallel().attn_tp_size, get_parallel().attn_dcp_size
++                ),
++                head_dim=self.model_config.head_dim,
++                num_layers=len(full_attention_layer_ids),
++                start_layer=0,
++                max_context_len=req_to_token_pool.req_to_token.shape[1],
++                num_rows=req_to_token_pool.req_to_token.shape[0],
++                device=self.device,
++                config_json=get_memory().oasiskv_config,
++            )
+         token_to_kv_pool = pool_class(
+             page_size=self.pool_page_size,
+             size=max_total_num_tokens,
+@@ -2977,6 +3039,89 @@ class KVCacheConfigurator:
+         )
+         return token_to_kv_pool
+ 
++    def _oasiskv_draft_kv_bytes(self) -> int:
++        if (
++            self.is_draft_worker
++            or not get_memory().enable_oasiskv
++            or self.spec_algorithm.is_none()
++        ):
++            return 0
++        from sglang.srt.mem_cache.oasiskv_memory_pool import (
++            oasiskv_spec_reserved_bytes,
++        )
++
++        sched_reqs = get_schedule().max_running_requests
++        if sched_reqs is not None:
++            max_num_reqs = max(1, int(sched_reqs) // self.attn_dp_size)
++        elif (
++            self.mambaish_config is not None
++            and get_schedule().max_mamba_cache_size is not None
++        ):
++            max_num_reqs = max(
++                1,
++                int(get_schedule().max_mamba_cache_size)
++                // max(1, self._calculate_mamba_ratio()),
++            )
++        else:
++            raise ValueError(
++                "--enable-oasiskv with speculative decoding requires --max-running-requests "
++                "(to bound draft KV pool and target verify scratch VRAM)."
++            )
++        aux = self.spec_aux_config
++        draft_cfg = aux.draft_model_config or self.model_config
++        draft_layers = int(aux.draft_kv_num_layers or 1)
++        req_rows = (
++            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
++        )
++        extra_ctx = get_req_to_token_extra_context_len()
++        target_layers = (
++            len(
++                [
++                    i
++                    for i in self.mambaish_config.full_attention_layer_ids
++                    if self.layer_info.start_layer <= i < self.layer_info.end_layer
++                ]
++            )
++            if self.mambaish_config is not None
++            else self.layer_info.num_effective_layers
++        )
++        max_draft = int(get_spec().speculative_num_draft_tokens or 1)
++        total_bytes, draft_logical_tokens, scratch_bytes = oasiskv_spec_reserved_bytes(
++            req_rows=req_rows,
++            context_len=int(self.model_config.context_len),
++            extra_context_len=int(extra_ctx),
++            page_size=max(int(self.pool_page_size or 1), 1),
++            draft_num_layers=draft_layers,
++            draft_num_kv_heads=draft_cfg.get_num_kv_heads(
++                self.draft_attn_tp_size, get_parallel().attn_dcp_size
++            ),
++            draft_head_dim=draft_cfg.head_dim,
++            target_num_layers=target_layers,
++            target_num_q_heads=self.model_config.get_num_attention_heads(
++                get_parallel().attn_tp_size
++            ),
++            target_num_kv_heads=self.model_config.get_num_kv_heads(
++                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
++            ),
++            target_head_dim=self.model_config.head_dim,
++            max_draft_tokens=max_draft,
++            kv_dtype=self.kv_cache_dtype,
++        )
++        import sglang.srt.mem_cache.oasiskv_memory_pool as _oasiskv_mp
++
++        if not hasattr(_oasiskv_mp, "_RESERVED_DRAFT_TOKENS_BY_CFG"):
++            _oasiskv_mp._RESERVED_DRAFT_TOKENS_BY_CFG = {}
++        _oasiskv_mp._RESERVED_DRAFT_TOKENS_BY_CFG[id(self)] = draft_logical_tokens
++        logger.info(
++            "OasisKV spec reservation: draft=%d logical tokens x %d layer(s) (%.2f GB) + verify scratch (%.2f GB) = %.2f GB charged to KV budget.",
++            draft_logical_tokens,
++            draft_layers,
++            (total_bytes - scratch_bytes) / (1 << 30),
++            scratch_bytes / (1 << 30),
++            total_bytes / (1 << 30),
++        )
++        return total_bytes
++
+     def _dflash_draft_kv_ring_bytes(self) -> int:
+         if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+             return 0
+@@ -3196,7 +3341,26 @@ class KVCacheConfigurator:
+                         req_to_token_pool=req_to_token_pool,
+                     )
+                 else:
+-                    if get_memory().enable_hisparse:
++                    _oasis_inner = (
++                        token_to_kv_pool.full_kv_pool
++                        if isinstance(token_to_kv_pool, HybridLinearKVPool)
++                        else token_to_kv_pool
++                    )
++                    if getattr(_oasis_inner, "is_oasiskv", False):
++                        from sglang.srt.mem_cache.oasiskv_memory_pool import (
++                            OasisTokenToKVPoolAllocator,
++                        )
++
++                        token_to_kv_pool_allocator = OasisTokenToKVPoolAllocator(
++                            _oasis_inner.logical_size,
++                            kvcache=token_to_kv_pool,
++                        )
++                        import sglang.srt.mem_cache.oasiskv_memory_pool as _oasiskv_mp
++
++                        token_to_kv_pool_allocator._oasiskv_reserved_draft_tokens = getattr(
++                            _oasiskv_mp, "_RESERVED_DRAFT_TOKENS_BY_CFG", {}
++                        ).pop(id(self), None)
++                    elif get_memory().enable_hisparse:
+                         from sglang.srt.mem_cache.sparsity import (
+                             parse_hisparse_config,
+                         )
+@@ -3350,6 +3514,7 @@ class KVCacheConfigurator:
+         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
+             rest_memory = self._handle_max_mamba_cache(rest_memory)
+         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
++        rest_memory -= self._oasiskv_draft_kv_bytes() / (1 << 30)
+ 
+         # Loaded weights (target + draft) can exceed the static budget
+         if rest_memory <= 0:
+diff --git a/python/sglang/srt/mem_cache/oasiskv_memory_pool.py b/python/sglang/srt/mem_cache/oasiskv_memory_pool.py
+new file mode 100644
+index 0000000..dec9934
+--- /dev/null
++++ b/python/sglang/srt/mem_cache/oasiskv_memory_pool.py
+@@ -0,0 +1,1191 @@
++"""OasisKV paged KV pool + allocator for SGLang (extends the HiSparse design, PR #20343).
++
++Targets upstream SGLang commit a3f0bff5babfe18d3862e134449cd8fd11fcb84a.
++
++Head-Wise Logical-to-Logical Indirection over a capped shared block table
++-------------------------------------------------------------------------
++* Every admitted request row ``r`` owns exactly ``W = cfg.resident_blocks`` physical GPU
++  pages, ``block_table[r, 0:W]``. The page list is SHARED by all KV heads, so a stock
++  paged-decode kernel (FlashInfer HND) reads it unmodified.
++* Per-head divergence lives only in the GPU-resident tables
++  ``gpu_to_cpu[l, r*H + h, slot]`` / ``cpu_to_gpu[l, r*H + h, blk]``: head ``h``'s slice of
++  physical page ``block_table[r, slot]`` holds logical host block ``gpu_to_cpu[l, r*H+h, slot]``.
++  Attention is a set operation over keys (RoPE is applied before caching), so per-head
++  contents may differ while the page list stays shared.
++* The full logical sequence lives in pinned host RAM (``host_k[l, r, h, blk]``), optionally
++  INT8 + FP32 per-token scales so PCIe moves ~half the bytes.
++* Prefill writes into transient *staging* pages (one physical page per logical page, like
++  HiSparse's full device pool during prefill). At admission the coordinator copies the
++  prompt to host, seeds the W-slot working set, keeps the first W staging pages as the
++  request's capped buffer, and frees the surplus.
++
++Slot semantics (sink / sparse / local ring / tail) intentionally mirror
++``oasiskv.pool.TieredKVPool`` so the selector and the parity tests carry over.
++
++Physical page 0 is a padding sink (never owned by a request), and row ``R = cfg.batch_size``
++is a dummy padding row: CUDA-graph padding entries point at it, so captured writes never
++touch live requests.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++from typing import Sequence
++
++import torch
++
++from oasiskv.config import OasisConfig
++from oasiskv.pool import _dequantize_int8_per_token, _quantize_index_int8, _quantize_int8_per_token
++
++try:  # pragma: no cover - inherit real SGLang bases when installed
++    from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator as _AllocatorBase
++    from sglang.srt.mem_cache.memory_pool import KVCache as _KVCacheBase
++except ImportError:
++    _AllocatorBase = object  # type: ignore[misc,assignment]
++    _KVCacheBase = object  # type: ignore[misc,assignment]
++
++PAD_PAGE = 0
++
++
++class _CudaArrayAlias:
++    """`__cuda_array_interface__` shim exposing pinned host memory as a CUDA tensor (UVA)."""
++
++    def __init__(self, dev_ptr: int, t: torch.Tensor) -> None:
++        typestr = {
++            torch.float16: "<f2",
++            torch.int16: "<i2",  # bfloat16 is aliased through an int16 view
++            torch.float32: "<f4",
++            torch.int8: "|i1",
++        }[t.dtype]
++        self.__cuda_array_interface__ = {
++            "shape": tuple(t.shape),
++            "typestr": typestr,
++            "data": (dev_ptr, False),
++            "strides": tuple(s * t.element_size() for s in t.stride()),
++            "version": 3,
++        }
++
++
++def _device_alias_of_host(t: torch.Tensor, device: torch.device) -> torch.Tensor:
++    """Zero-copy device view of a pinned host tensor (identity on CPU).
++
++    On CUDA the returned tensor aliases pinned host RAM through its UVA device pointer, so
++    ordinary PyTorch indexing on it is a zero-sync, CUDA-Graph-capturable PCIe gather/scatter.
++    GPU-UNVALIDATED in this lane (no local GPU): verify on L4 before relying on it.
++    """
++    if device.type != "cuda":
++        return t
++    from oasiskv.uva_gather import get_uva_extension
++
++    dev_ptr = get_uva_extension().host_to_device_ptr(t)
++    if t.dtype == torch.bfloat16:
++        alias = torch.as_tensor(_CudaArrayAlias(dev_ptr, t.view(torch.int16)), device=device)
++        return alias.view(torch.bfloat16)
++    return torch.as_tensor(_CudaArrayAlias(dev_ptr, t), device=device)
++
++
++def oasiskv_spec_reserved_bytes(
++    *,
++    req_rows: int,
++    context_len: int,
++    extra_context_len: int,
++    page_size: int,
++    draft_num_layers: int,
++    draft_num_kv_heads: int,
++    draft_head_dim: int,
++    target_num_layers: int,
++    target_num_q_heads: int,
++    target_num_kv_heads: int,
++    target_head_dim: int,
++    max_draft_tokens: int,
++    kv_dtype: torch.dtype,
++    draft_kv_dtype: torch.dtype | None = None,
++) -> tuple[int, int, int]:
++    """Compute `(total_reserved_bytes, draft_logical_tokens, verify_scratch_bytes)` for OasisKV + spec decode.
++
++    Single source of truth shared between SGLang's upfront KV budget reservation and draft pool
++    virtual-space verification:
++    - `draft_logical_tokens` matches `OasisMHATokenToKVPool.logical_size` (`req_rows * aligned_ctx`)
++      so a direct-indexed draft pool spans the entire target logical ID space (`+ page_size` padding).
++    - `verify_scratch_bytes` covers the coordinator's `spec_k`, `spec_v`, and `spec_q` GPU scratch
++      tensors (`L_target * (req_rows + 1) * T * (2 * H_kv + H_q) * D * elem_bytes`).
++    """
++    page = max(int(page_size), 1)
++    max_seq = ((int(context_len) + int(extra_context_len) + page - 1) // page) * page
++    draft_logical_tokens = int(req_rows) * max_seq
++    d_dtype = kv_dtype if draft_kv_dtype is None else draft_kv_dtype
++    draft_elem_bytes = torch.empty((), dtype=d_dtype).element_size()
++    target_elem_bytes = torch.empty((), dtype=kv_dtype).element_size()
++    # SGLang MHATokenToKVPool allocates `size + page_size` slots (page 0 is reserved padding).
++    draft_pool_bytes = (
++        (draft_logical_tokens + page)
++        * max(0, int(draft_num_layers))
++        * 2
++        * int(draft_num_kv_heads)
++        * int(draft_head_dim)
++        * draft_elem_bytes
++    )
++    t_slots = max(1, int(max_draft_tokens))
++    verify_scratch_bytes = (
++        max(0, int(target_num_layers))
++        * (int(req_rows) + 1)
++        * t_slots
++        * (2 * int(target_num_kv_heads) + int(target_num_q_heads))
++        * int(target_head_dim)
++        * target_elem_bytes
++    )
++    return draft_pool_bytes + verify_scratch_bytes, draft_logical_tokens, verify_scratch_bytes
++
++
++def build_oasiskv_pool(
++    *,
++    max_total_num_tokens: int,
++    page_size: int,
++    kv_dtype: torch.dtype,
++    num_q_heads: int,
++    num_kv_heads: int,
++    head_dim: int,
++    num_layers: int,
++    start_layer: int,
++    max_context_len: int,
++    num_rows: int,
++    device: torch.device | str,
++    config_json: str | None,
++) -> "OasisMHATokenToKVPool":
++    """SGLang glue: `--oasiskv-config` JSON + model geometry -> pool.
++
++    `max_total_num_tokens` sizes the shared physical page pool (staging + W pages per request);
++    the logical (host-backed) space is `num_rows * max_context_len` tokens.
++    """
++    extra = json.loads(config_json) if config_json else {}
++    allowed = {"resident_tokens", "sink_blocks", "local_blocks", "transfer_cap_c", "pcie_quant", "index_quant", "gqa_reduce", "quest_alpha", "max_draft_tokens"}
++    unknown = set(extra) - allowed
++    if unknown:
++        raise ValueError(f"unknown --oasiskv-config keys: {sorted(unknown)}")
++    extra.pop("max_draft_tokens", None)  # consumed by the coordinator
++    max_seq = -(-max_context_len // page_size) * page_size
++    cfg = OasisConfig(
++        num_layers=num_layers, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
++        block_size=page_size, max_seq_len=max_seq, kv_dtype=kv_dtype, batch_size=num_rows, **extra,
++    )
++    num_pages = max_total_num_tokens // page_size
++    pool = OasisMHATokenToKVPool(cfg, num_pages=num_pages, device=device, start_layer=start_layer)
++    return pool
++
++
++class OasisMHATokenToKVPool(_KVCacheBase):
++    """Paged GPU working set (capped at W pages/request) + pinned host tier + head-wise tables.
++
++    GPU KV layout is page-major HND: ``k_buffer[l]`` is ``(num_pages + 1, H_kv, B, D)``.
++    ``cfg.batch_size`` is the number of request rows (SGLang ``req_to_token_pool`` size).
++    """
++
++    def __init__(
++        self,
++        cfg: OasisConfig,
++        num_pages: int,
++        device: torch.device | str = "cpu",
++        start_layer: int = 0,
++    ) -> None:
++        if num_pages < cfg.resident_blocks:
++            raise ValueError(f"num_pages ({num_pages}) must hold at least one request (W={cfg.resident_blocks})")
++        self.cfg = cfg
++        self.device = torch.device(device)
++        self.start_layer = start_layer
++        self.end_layer = start_layer + cfg.num_layers
++        self.layer_num = cfg.num_layers
++        self.page_size = cfg.block_size
++        self.head_num = cfg.num_kv_heads
++        self.head_dim = cfg.head_dim
++        self.dtype = cfg.kv_dtype
++        self.store_dtype = cfg.kv_dtype
++        self.num_pages = num_pages
++        self.size = num_pages * cfg.block_size
++        self.dummy_row = cfg.batch_size
++        self.num_rows = cfg.batch_size + 1  # + dummy padding row
++        self.is_oasiskv = True
++        self.requires_physical_write_loc = False
++        self.logical_size = cfg.batch_size * cfg.max_seq_len
++        # SGLang KVCache base-class surface attributes
++        self.layer_shard_enabled = False
++        self.post_capture_active = False
++        self.rows_are_dcp_collapsed = False
++        self.hicache_write_back_staging = None
++        self.cpu_copy_carries_mamba = False
++        self.follows_target_swa_ids = False
++        self.layer_transfer_counter = None
++        self.cpu_offloading_chunk_size = 8192
++
++        L, H, B, D = cfg.num_layers, cfg.num_kv_heads, cfg.block_size, cfg.head_dim
++        M, W, R1 = cfg.max_blocks, cfg.resident_blocks, self.num_rows
++        dev = self.device
++        pin = dev.type == "cuda"
++
++        # Shared physical GPU pages (page 0 = padding sink).
++        self.k_buffer = [torch.zeros((num_pages + 1, H, B, D), dtype=cfg.kv_dtype, device=dev) for _ in range(L)]
++        self.v_buffer = [torch.zeros((num_pages + 1, H, B, D), dtype=cfg.kv_dtype, device=dev) for _ in range(L)]
++
++        # Full logical host tier per request row.
++        host_dtype = torch.int8 if cfg.pcie_quant == "int8" else cfg.kv_dtype
++        self.host_k = torch.zeros((L, R1, H, M, B, D), dtype=host_dtype, pin_memory=pin)
++        self.host_v = torch.zeros((L, R1, H, M, B, D), dtype=host_dtype, pin_memory=pin)
++        if cfg.pcie_quant == "int8":
++            self.host_k_scale = torch.zeros((L, R1, H, M, B, 1), dtype=torch.float32, pin_memory=pin)
++            self.host_v_scale = torch.zeros((L, R1, H, M, B, 1), dtype=torch.float32, pin_memory=pin)
++        else:
++            self.host_k_scale = None
++            self.host_v_scale = None
++        self._hk = _device_alias_of_host(self.host_k, dev)
++        self._hv = _device_alias_of_host(self.host_v, dev)
++        self._hks = _device_alias_of_host(self.host_k_scale, dev) if self.host_k_scale is not None else None
++        self._hvs = _device_alias_of_host(self.host_v_scale, dev) if self.host_v_scale is not None else None
++
++        # Pre-resolved UVA device pointers + fused paged-HND CUDA kernels (zero sync, graph-safe).
++        self._use_fused_cuda = (
++            dev.type == "cuda"
++            and os.environ.get("OASISKV_SGLANG_DISABLE_FUSED_KERNELS", "0") != "1"
++        )
++        self._uva_ext = None
++        self._host_k_dev_ptrs: list[int] = []
++        self._host_v_dev_ptrs: list[int] = []
++        self._host_ks_dev_ptrs: list[int] = []
++        self._host_vs_dev_ptrs: list[int] = []
++        if self._use_fused_cuda:
++            from oasiskv.uva_gather import get_uva_extension
++
++            ext = get_uva_extension()
++            self._uva_ext = ext
++            self._host_k_dev_ptrs = [ext.host_to_device_ptr(self.host_k[l]) for l in range(L)]
++            self._host_v_dev_ptrs = [ext.host_to_device_ptr(self.host_v[l]) for l in range(L)]
++            if self.host_k_scale is not None and self.host_v_scale is not None:
++                self._host_ks_dev_ptrs = [ext.host_to_device_ptr(self.host_k_scale[l]) for l in range(L)]
++                self._host_vs_dev_ptrs = [ext.host_to_device_ptr(self.host_v_scale[l]) for l in range(L)]
++
++        # Quest summaries + head-wise logical-to-logical tables (all on device, zero sync).
++        if cfg.index_quant == "int8":
++            self.k_min = torch.zeros((L, R1 * H, M, D), dtype=torch.int8, device=dev)
++            self.k_max = torch.zeros((L, R1 * H, M, D), dtype=torch.int8, device=dev)
++            self.k_min_scale = torch.zeros((L, R1 * H, M, 1), dtype=torch.float32, device=dev)
++            self.k_max_scale = torch.zeros((L, R1 * H, M, 1), dtype=torch.float32, device=dev)
++            # Exact FP32 open-tail extrema so decode appends never compound INT8 rounding error across B tokens.
++            self._tail_k_min = torch.zeros((L, R1 * H, D), dtype=torch.float32, device=dev)
++            self._tail_k_max = torch.zeros((L, R1 * H, D), dtype=torch.float32, device=dev)
++        else:
++            self.k_min = torch.zeros((L, R1 * H, M, D), dtype=cfg.kv_dtype, device=dev)
++            self.k_max = torch.zeros((L, R1 * H, M, D), dtype=cfg.kv_dtype, device=dev)
++            self.k_min_scale = None
++            self.k_max_scale = None
++            self._tail_k_min = None
++            self._tail_k_max = None
++        self.gpu_to_cpu = torch.full((L, R1 * H, W), -1, dtype=torch.int64, device=dev)
++        self.cpu_to_gpu = torch.full((L, R1 * H, M), -1, dtype=torch.int64, device=dev)
++        self.last_selected_step = torch.zeros((L, R1 * H, W), dtype=torch.int64, device=dev)
++
++        # Capped shared block table: W physical pages per row; 0 = padding sink.
++        self.block_table = torch.zeros((R1, W), dtype=torch.int64, device=dev)
++        self._block_table_host: list[list[int]] = [[PAD_PAGE] * W for _ in range(R1)]
++        self._slot_valid_host: list[list[bool]] = [[False] * W for _ in range(R1)]
++        self._occupied_pages_cache: list[list[int] | None] = [None] * R1
++        self._occupied_pages_i32_cache: list[torch.Tensor | None] = [None] * R1
++        # 4-slot ring of contiguous pinned CPU buffers for batched boundary ops (race-free under overlap).
++        self._boundary_ops_ring = [torch.empty((8 * R1,), dtype=torch.int64, pin_memory=pin) for _ in range(4)]
++        self._boundary_ops_ring_idx = 0
++        self._boundary_ops_dev = torch.empty((8 * R1,), dtype=torch.int64, device=dev)
++        # Committed tokens per row (all layers advance in lockstep inside one forward).
++        self.seq_lens: list[int] = [0] * R1
++        self._h_arange = torch.arange(H, dtype=torch.int64, device=dev)
++
++        # Logical token loc -> physical staging page (registered by the allocator).
++        self.logical_to_phys_page: torch.Tensor | None = None
++        k_bytes, v_bytes = self.get_kv_size_bytes()
++        self.mem_usage = (k_bytes + v_bytes) / (1024 ** 3)
++        self._layer_router = None
++
++    # ------------------------------------------------------------------ SGLang KVCache surface
++    @property
++    def backing_owner(self):
++        return self
++
++    @property
++    def layer_router(self):
++        if self._layer_router is None:
++            try:
++                from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
++                from sglang.srt.mem_cache.kv.router import PlainPoolRouter
++
++                self._layer_router = PlainPoolRouter(self, IdSpaceKind.FULL)
++            except ImportError:
++                class _StubRouter:
++                    def __init__(self, pool):
++                        self._pool = pool
++                    def sub_pool(self, kind):
++                        return self._pool if str(kind).lower().endswith("full") else None
++                self._layer_router = _StubRouter(self)
++        return self._layer_router
++
++    def get_kv_size_bytes(self) -> tuple[int, int]:
++        k_bytes = sum(t.numel() * t.element_size() for t in self.k_buffer)
++        v_bytes = sum(t.numel() * t.element_size() for t in self.v_buffer)
++        return k_bytes, v_bytes
++
++    def clear(self) -> None:
++        for kb, vb in zip(self.k_buffer, self.v_buffer):
++            kb.zero_()
++            vb.zero_()
++
++    def register_mapping(self, logical_to_phys_page: torch.Tensor) -> None:
++        self.logical_to_phys_page = logical_to_phys_page
++
++    def register_layer_transfer_counter(self, layer_transfer_counter) -> None:
++        self.layer_transfer_counter = layer_transfer_counter
++
++    def _local_layer(self, layer_id: int) -> int:
++        return layer_id - self.start_layer
++
++    def get_key_buffer(self, layer_id: int, scale: float | None = None) -> torch.Tensor:
++        return self.k_buffer[self._local_layer(layer_id)]
++
++    def get_value_buffer(self, layer_id: int, scale: float | None = None) -> torch.Tensor:
++        return self.v_buffer[self._local_layer(layer_id)]
++
++    def get_kv_buffer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
++        return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
++
++    def translate_loc_to_phys(self, loc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        """Logical token locs -> (physical page, in-page offset). Unmapped pages hit the sink."""
++        assert self.logical_to_phys_page is not None, "allocator must register_mapping() first"
++        B = self.page_size
++        loc = getattr(loc, "loc", loc).to(torch.int64)
++        return self.logical_to_phys_page[loc // B], loc % B
++
++    @torch.no_grad()
++    def set_kv_buffer(
++        self,
++        layer,
++        loc: torch.Tensor,
++        cache_k: torch.Tensor,
++        cache_v: torch.Tensor,
++        *args,
++        layer_id_override: int | None = None,
++        **kwargs,
++    ) -> None:
++        """Extend/prefill write into staging pages. Decode writes go through `append_decode_tokens`."""
++        l = layer_id_override if layer_id_override is not None else self._local_layer(layer.layer_id)
++        page, off = self.translate_loc_to_phys(loc)
++        H = self.head_num
++        k = cache_k.view(-1, H, self.head_dim).to(self.dtype)
++        v = cache_v.view(-1, H, self.head_dim).to(self.dtype)
++        self.k_buffer[l][page[:, None], self._h_arange[None, :], off[:, None]] = k
++        self.v_buffer[l][page[:, None], self._h_arange[None, :], off[:, None]] = v
++
++    def read_staged_tokens(self, layer: int, loc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        """Gather staged prefill KV `(S, H, D)` for logical token locs (local layer index)."""
++        page, off = self.translate_loc_to_phys(loc)
++        k = self.k_buffer[layer][page[:, None], self._h_arange[None, :], off[:, None]]
++        v = self.v_buffer[layer][page[:, None], self._h_arange[None, :], off[:, None]]
++        return k, v
++
++    def get_cpu_copy(self, *args, **kwargs):
++        raise NotImplementedError("OasisMHATokenToKVPool keeps its own host tier; use --disable-radix-cache")
++
++    def load_cpu_copy(self, *args, **kwargs):
++        raise NotImplementedError("OasisMHATokenToKVPool keeps its own host tier; use --disable-radix-cache")
++
++    # ------------------------------------------------------------------ slot geometry (mirrors TieredKVPool)
++    @property
++    def tail_slot(self) -> int:
++        return self.cfg.resident_blocks - 1
++
++    def _local_slot_for(self, blk: int) -> int:
++        cfg = self.cfg
++        if cfg.local_blocks == 1:
++            return cfg.resident_blocks - 1
++        return cfg.local_slot_start + (blk % (cfg.local_blocks - 1))
++
++    def num_blocks(self, row: int) -> int:
++        s = self.seq_lens[row]
++        return (s + self.page_size - 1) // self.page_size
++
++    def is_sparse(self, row: int) -> bool:
++        return self.num_blocks(row) > self.cfg.resident_blocks
++
++    def _hs(self, row: int) -> slice:
++        H = self.head_num
++        return slice(row * H, (row + 1) * H)
++
++    def _page(self, row: int, slot: int) -> int:
++        return self._block_table_host[row][slot]
++
++    def _invalidate_row_pages_cache(self, row: int) -> None:
++        self._occupied_pages_cache[row] = None
++        self._occupied_pages_i32_cache[row] = None
++
++    def occupied_pages_host(self, row: int) -> list[int]:
++        """Host-only list of occupied physical pages for `row` in slot order (tail always last)."""
++        cached = self._occupied_pages_cache[row]
++        if cached is not None:
++            return cached
++        pages = [p for p, ok in zip(self._block_table_host[row], self._slot_valid_host[row]) if ok and p != PAD_PAGE]
++        self._occupied_pages_cache[row] = pages
++        return pages
++
++    def occupied_pages_i32_cpu(self, row: int) -> torch.Tensor:
++        """Cached contiguous CPU int32 tensor of occupied physical pages for `row` (FlashInfer fast path)."""
++        cached = self._occupied_pages_i32_cache[row]
++        if cached is not None:
++            return cached
++        t = torch.tensor(self.occupied_pages_host(row), dtype=torch.int32)
++        self._occupied_pages_i32_cache[row] = t
++        return t
++
++    # ------------------------------------------------------------------ request row binding
++    @torch.no_grad()
++    def bind_request(self, row: int, pages: Sequence[int]) -> None:
++        """Attach a request row to exactly W physical pages and reset its per-row state."""
++        W = self.cfg.resident_blocks
++        if len(pages) != W:
++            raise ValueError(f"expected {W} pages, got {len(pages)}")
++        if row == self.dummy_row:
++            raise ValueError("cannot bind the dummy padding row")
++        if any(p == PAD_PAGE for p in pages):
++            raise ValueError("page 0 is the padding sink and cannot be owned")
++        self._block_table_host[row] = [int(p) for p in pages]
++        self.block_table[row] = torch.tensor(self._block_table_host[row], dtype=torch.int64, device=self.device)
++        self._reset_row_state(row)
++
++    @torch.no_grad()
++    def unbind_request(self, row: int) -> list[int]:
++        """Detach a row; returns its W physical pages for the allocator to free."""
++        pages = [p for p in self._block_table_host[row] if p != PAD_PAGE]
++        self._block_table_host[row] = [PAD_PAGE] * self.cfg.resident_blocks
++        self.block_table[row].fill_(PAD_PAGE)
++        self._reset_row_state(row)
++        return pages
++
++    def _reset_row_state(self, row: int) -> None:
++        hs = self._hs(row)
++        self.gpu_to_cpu[:, hs].fill_(-1)
++        self.cpu_to_gpu[:, hs].fill_(-1)
++        self.last_selected_step[:, hs].zero_()
++        self.k_min[:, hs].zero_()
++        self.k_max[:, hs].zero_()
++        if self.k_min_scale is not None and self.k_max_scale is not None:
++            self.k_min_scale[:, hs].zero_()
++            self.k_max_scale[:, hs].zero_()
++        if self._tail_k_min is not None and self._tail_k_max is not None:
++            self._tail_k_min[:, hs].zero_()
++            self._tail_k_max[:, hs].zero_()
++        self.seq_lens[row] = 0
++        self._slot_valid_host[row] = [False] * self.cfg.resident_blocks
++        self._invalidate_row_pages_cache(row)
++
++    # ------------------------------------------------------------------ table maintenance
++    def _bind_slot_all_heads(self, layer: int, row: int, slot: int, new_blk: int) -> None:
++        """Zero-sync in-place rebinding of `slot` -> `new_blk` across row `row`'s KV heads (no full-M copy)."""
++        hs = self._hs(row)
++        g2c = self.gpu_to_cpu[layer, hs]
++        c2g = self.cpu_to_gpu[layer, hs]
++        old_cpu = g2c[:, slot]
++        valid_old = old_cpu >= 0
++        safe_old = torch.where(valid_old, old_cpu, torch.zeros_like(old_cpu))
++        cur_inv = c2g[self._h_arange, safe_old]
++        should_clear = valid_old & (cur_inv == slot)
++        c2g[self._h_arange, safe_old] = torch.where(should_clear, torch.full_like(cur_inv, -1), cur_inv)
++        if new_blk >= 0:
++            prev_slot = c2g[:, new_blk]
++            has_prev = (prev_slot >= 0) & (prev_slot != slot)
++            safe_prev = torch.where(has_prev, prev_slot, torch.zeros_like(prev_slot))
++            cur_g2c = g2c[self._h_arange, safe_prev]
++            g2c[self._h_arange, safe_prev] = torch.where(has_prev, torch.full_like(cur_g2c, -1), cur_g2c)
++            c2g[:, new_blk] = slot
++        g2c[:, slot] = new_blk
++        if layer == 0:
++            new_valid = new_blk >= 0
++            if self._slot_valid_host[row][slot] != new_valid:
++                self._slot_valid_host[row][slot] = new_valid
++                self._invalidate_row_pages_cache(row)
++
++    def _write_host_blocks(self, layer: int, row: int, blk0: int, k_blks: torch.Tensor, v_blks: torch.Tensor) -> None:
++        """Write `(H, n, B, D)` blocks starting at logical block `blk0` into the host tier."""
++        n = k_blks.shape[1]
++        sl = slice(blk0, blk0 + n)
++        if self.cfg.pcie_quant == "int8":
++            qk, sk = _quantize_int8_per_token(k_blks)
++            qv, sv = _quantize_int8_per_token(v_blks)
++            self._hk[layer, row, :, sl] = qk
++            self._hv[layer, row, :, sl] = qv
++            self._hks[layer, row, :, sl] = sk
++            self._hvs[layer, row, :, sl] = sv
++        else:
++            self._hk[layer, row, :, sl] = k_blks.to(self._hk.dtype)
++            self._hv[layer, row, :, sl] = v_blks.to(self._hv.dtype)
++
++    def _flush_slot_to_host(self, layer: int, row: int, slot: int, blk: int) -> None:
++        page = self._page(row, slot)
++        self._write_host_blocks(
++            layer, row, blk, self.k_buffer[layer][page].unsqueeze(1), self.v_buffer[layer][page].unsqueeze(1)
++        )
++
++    # ------------------------------------------------------------------ prefill commit (staging -> host + seed)
++    @torch.no_grad()
++    def commit_prefill_layer(self, layer: int, row: int, k: torch.Tensor, v: torch.Tensor) -> None:
++        """Host-store the full prompt and seed the W-slot working set. `k`/`v` are token-major `(S, H, D)`.
++
++        Slot assignment mirrors `TieredKVPool.prefill_layer` exactly.
++        """
++        cfg = self.cfg
++        S, H, D = k.shape
++        B = cfg.block_size
++        if S == 0:
++            raise ValueError("empty prefill")
++        if S > cfg.max_seq_len:
++            raise ValueError(f"seq_len {S} exceeds max_seq_len {cfg.max_seq_len}")
++        if (H, D) != (self.head_num, self.head_dim):
++            raise ValueError(f"shape mismatch {(H, D)} vs {(self.head_num, self.head_dim)}")
++        hs = self._hs(row)
++        nb = (S + B - 1) // B
++        pad = nb * B - S
++        k_h = k.to(device=self.device, dtype=cfg.kv_dtype).transpose(0, 1)
++        v_h = v.to(device=self.device, dtype=cfg.kv_dtype).transpose(0, 1)
++        if pad:
++            k_h = torch.cat([k_h, k_h.new_zeros((H, pad, D))], dim=1)
++            v_h = torch.cat([v_h, v_h.new_zeros((H, pad, D))], dim=1)
++        k_blks = k_h.reshape(H, nb, B, D)
++        v_blks = v_h.reshape(H, nb, B, D)
++
++        blk_min = torch.empty((H, nb, D), dtype=cfg.kv_dtype, device=self.device)
++        blk_max = torch.empty((H, nb, D), dtype=cfg.kv_dtype, device=self.device)
++        if nb > 1:
++            blk_min[:, : nb - 1] = k_blks[:, : nb - 1].amin(dim=2)
++            blk_max[:, : nb - 1] = k_blks[:, : nb - 1].amax(dim=2)
++        last_valid = S - (nb - 1) * B
++        blk_min[:, nb - 1] = k_blks[:, nb - 1, :last_valid].amin(dim=1)
++        blk_max[:, nb - 1] = k_blks[:, nb - 1, :last_valid].amax(dim=1)
++        if self.k_min_scale is not None and self.k_max_scale is not None:
++            qmn, smn, qmx, smx = _quantize_index_int8(blk_min, blk_max)
++            self.k_min[layer, hs, :nb] = qmn
++            self.k_min_scale[layer, hs, :nb] = smn
++            self.k_max[layer, hs, :nb] = qmx
++            self.k_max_scale[layer, hs, :nb] = smx
++            assert self._tail_k_min is not None and self._tail_k_max is not None
++            self._tail_k_min[layer, hs] = blk_min[:, nb - 1].float()
++            self._tail_k_max[layer, hs] = blk_max[:, nb - 1].float()
++        else:
++            self.k_min[layer, hs, :nb] = blk_min
++            self.k_max[layer, hs, :nb] = blk_max
++        self._write_host_blocks(layer, row, 0, k_blks, v_blks)
++
++        self.gpu_to_cpu[layer, hs].fill_(-1)
++        self.cpu_to_gpu[layer, hs].fill_(-1)
++        self.last_selected_step[layer, hs].zero_()
++
++        pairs: list[tuple[int, int]] = []
++        last_blk = nb - 1
++        if nb <= cfg.resident_blocks:
++            local_start = max(cfg.sink_blocks, nb - cfg.local_blocks)
++            for b in range(nb):
++                if b < cfg.sink_blocks:
++                    pairs.append((b, b))
++                elif b == last_blk:
++                    pairs.append((self.tail_slot, b))
++                elif b >= local_start:
++                    pairs.append((self._local_slot_for(b), b))
++                else:
++                    pairs.append((b, b))
++        else:
++            for b in range(cfg.sink_blocks):
++                pairs.append((b, b))
++            local_start = nb - cfg.local_blocks
++            for b in range(local_start, nb):
++                pairs.append((self.tail_slot if b == last_blk else self._local_slot_for(b), b))
++            seed_start = max(cfg.sink_blocks, local_start - cfg.sparse_slots)
++            for i, b in enumerate(range(seed_start, local_start)):
++                pairs.append((cfg.sparse_slot_start + i, b))
++
++        slots = [s for s, _ in pairs]
++        blks = [b for _, b in pairs]
++        pages = [self._page(row, s) for s in slots]
++        pages_t = torch.tensor(pages, dtype=torch.int64, device=self.device)
++        slots_t = torch.tensor(slots, dtype=torch.int64, device=self.device)
++        blks_t = torch.tensor(blks, dtype=torch.int64, device=self.device)
++        self.k_buffer[layer][pages_t] = k_blks[:, blks_t].transpose(0, 1)
++        self.v_buffer[layer][pages_t] = v_blks[:, blks_t].transpose(0, 1)
++        self.gpu_to_cpu[layer, hs, slots_t] = blks_t.unsqueeze(0)
++        self.cpu_to_gpu[layer, hs, blks_t] = slots_t.unsqueeze(0)
++        if layer == 0:
++            self._slot_valid_host[row] = [False] * cfg.resident_blocks
++            for s in slots:
++                self._slot_valid_host[row][s] = True
++            self._invalidate_row_pages_cache(row)
++
++    # ------------------------------------------------------------------ decode: block-boundary tail rotation (eager)
++    def id_spaces(self) -> dict[str, Any]:
++        """Match SGLang RunnerIds non-translating KV pool contract."""
++        try:
++            from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
++
++            return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
++        except ImportError:
++            return {"full": None}
++
++    @torch.no_grad()
++    def begin_new_blocks(self, row_blk_pairs: Sequence[tuple[int, int]]) -> None:
++        """Batched block-boundary flush, tail->ring rotation, zeroing, INT8 index seal, and rebind.
++
++        Sparse crossing rows execute in 1 fused CUDA kernel launch per layer (zero per-row host
++        quantization loops, zero length-M table copies). Dense crossing rows fall back to
++        `begin_new_block` to preserve sparse-slot preservation of displaced ring blocks.
++        """
++        if not row_blk_pairs:
++            return
++        cfg = self.cfg
++        row_ids = [int(r) for r, _ in row_blk_pairs]
++        if len(set(row_ids)) != len(row_ids):
++            # Duplicate row in one call: execute sequentially in exact caller order.
++            for row, blk in row_blk_pairs:
++                self.begin_new_block(int(row), int(blk))
++            return
++
++        sparse_ops: list[tuple[int, int]] = []
++        fallback_ops: list[tuple[int, int]] = []
++        can_fuse = (
++            self._uva_ext is not None
++            and self.device.type == "cuda"
++            and cfg.kv_dtype in (torch.float16, torch.bfloat16, torch.float32)
++        )
++        for row, blk in row_blk_pairs:
++            row_i, blk_i = int(row), int(blk)
++            if can_fuse and self.num_blocks(row_i) > cfg.resident_blocks and blk_i > 0:
++                sparse_ops.append((row_i, blk_i))
++            else:
++                fallback_ops.append((row_i, blk_i))
++
++        for row_i, blk_i in fallback_ops:
++            self.begin_new_block(row_i, blk_i)
++
++        if not sparse_ops:
++            return
++
++        n = len(sparse_ops)
++        ring_idx = self._boundary_ops_ring_idx
++        self._boundary_ops_ring_idx = (ring_idx + 1) & 3
++        ops_cpu = self._boundary_ops_ring[ring_idx][: 8 * n].view(8, n)
++        for idx, (row_i, blk_i) in enumerate(sparse_ops):
++            prev_blk = blk_i - 1
++            prev_slot = prev_blk if prev_blk < cfg.sink_blocks else self.tail_slot
++            prev_page = self._page(row_i, prev_slot)
++            new_slot = blk_i if blk_i < cfg.sink_blocks else self.tail_slot
++            new_page = self._page(row_i, new_slot)
++            if new_slot == self.tail_slot and prev_blk >= cfg.sink_blocks and cfg.local_blocks > 1:
++                ring_slot = self._local_slot_for(prev_blk)
++                ring_page = self._page(row_i, ring_slot)
++            else:
++                ring_slot = -1
++                ring_page = 0
++            ops_cpu[0, idx] = row_i
++            ops_cpu[1, idx] = prev_page
++            ops_cpu[2, idx] = prev_blk
++            ops_cpu[3, idx] = ring_page
++            ops_cpu[4, idx] = ring_slot
++            ops_cpu[5, idx] = new_page
++            ops_cpu[6, idx] = new_slot
++            ops_cpu[7, idx] = blk_i
++            if ring_slot >= 0 and not self._slot_valid_host[row_i][ring_slot]:
++                self._slot_valid_host[row_i][ring_slot] = True
++                self._invalidate_row_pages_cache(row_i)
++            if not self._slot_valid_host[row_i][new_slot]:
++                self._slot_valid_host[row_i][new_slot] = True
++                self._invalidate_row_pages_cache(row_i)
++
++        ops_dev_flat = self._boundary_ops_dev[: 8 * n]
++        ops_dev_flat.copy_(self._boundary_ops_ring[ring_idx][: 8 * n], non_blocking=True)
++        ops_dev = ops_dev_flat.view(8, n)
++        op_rows, op_prev_page, op_prev_blk, op_ring_page, op_ring_slot, op_new_page, op_new_slot, op_new_blk = (
++            ops_dev[0], ops_dev[1], ops_dev[2], ops_dev[3], ops_dev[4], ops_dev[5], ops_dev[6], ops_dev[7]
++        )
++        pcie_int8 = cfg.pcie_quant == "int8"
++        seal_i8 = self.k_min_scale is not None
++        assert self._uva_ext is not None
++        for l in range(cfg.num_layers):
++            self._uva_ext.flush_rotate_zero_rebind_paged_hnd(
++                self.k_buffer[l],
++                self.v_buffer[l],
++                self._host_k_dev_ptrs[l],
++                self._host_v_dev_ptrs[l],
++                self._host_ks_dev_ptrs[l] if pcie_int8 else 0,
++                self._host_vs_dev_ptrs[l] if pcie_int8 else 0,
++                self.gpu_to_cpu[l],
++                self.cpu_to_gpu[l],
++                op_rows, op_prev_page, op_prev_blk, op_ring_page, op_ring_slot,
++                op_new_page, op_new_slot, op_new_blk,
++                pcie_int8=pcie_int8,
++                tail_k_min_layer=self._tail_k_min[l] if seal_i8 else None,
++                tail_k_max_layer=self._tail_k_max[l] if seal_i8 else None,
++                idx_k_min_layer=self.k_min[l] if seal_i8 else None,
++                idx_k_max_layer=self.k_max[l] if seal_i8 else None,
++                idx_k_min_scale_layer=self.k_min_scale[l] if seal_i8 else None,
++                idx_k_max_scale_layer=self.k_max_scale[l] if seal_i8 else None,
++            )
++
++    @torch.no_grad()
++    def begin_new_block(self, row: int, blk: int) -> None:
++        """Flush the finished tail block to host, rotate it into the local ring, bind a fresh tail.
++
++        Called out-of-graph (host knows seq_lens) when the next token starts block `blk`.
++        Mirrors `TieredKVPool.prepare_new_tail_block` + its end-of-block flush.
++        """
++        cfg = self.cfg
++        hs = self._hs(row)
++        h0 = hs.start
++        n_before = self.num_blocks(row)
++        dense = n_before <= cfg.resident_blocks
++        for l in range(cfg.num_layers):
++            if blk > 0:
++                prev = blk - 1
++                prev_slot = prev if prev < cfg.sink_blocks else self.tail_slot
++                self._flush_slot_to_host(l, row, prev_slot, prev)
++                if self.k_min_scale is not None and self.k_max_scale is not None:
++                    assert self._tail_k_min is not None and self._tail_k_max is not None
++                    qmn, smn, qmx, smx = _quantize_index_int8(self._tail_k_min[l, hs], self._tail_k_max[l, hs])
++                    self.k_min[l, hs, prev] = qmn
++                    self.k_min_scale[l, hs, prev] = smn
++                    self.k_max[l, hs, prev] = qmx
++                    self.k_max_scale[l, hs, prev] = smx
++            slot = blk if blk < cfg.sink_blocks else self.tail_slot
++            if slot == self.tail_slot:
++                prev_tail = (blk - 1) if blk > cfg.sink_blocks else -1
++                if prev_tail >= cfg.sink_blocks and cfg.local_blocks > 1:
++                    ring = self._local_slot_for(prev_tail)
++                    ring_page = self._page(row, ring)
++                    if dense:
++                        displaced = int(self.gpu_to_cpu[l, h0, ring].item())
++                        if displaced >= 0:
++                            sparse_row = self.gpu_to_cpu[l, h0, cfg.sparse_slot_start : cfg.sparse_slot_end]
++                            empties = (sparse_row < 0).nonzero(as_tuple=False)
++                            if empties.numel() > 0:
++                                dst = cfg.sparse_slot_start + int(empties[0].item())
++                                dst_page = self._page(row, dst)
++                                self.k_buffer[l][dst_page].copy_(self.k_buffer[l][ring_page])
++                                self.v_buffer[l][dst_page].copy_(self.v_buffer[l][ring_page])
++                                self._bind_slot_all_heads(l, row, dst, displaced)
++                    tail_page = self._page(row, self.tail_slot)
++                    self.k_buffer[l][ring_page].copy_(self.k_buffer[l][tail_page])
++                    self.v_buffer[l][ring_page].copy_(self.v_buffer[l][tail_page])
++                    self._bind_slot_all_heads(l, row, ring, prev_tail)
++                elif prev_tail >= cfg.sink_blocks and cfg.local_blocks == 1 and dense:
++                    # Preserve committed tail page into an empty sparse slot while still in dense regime
++                    sparse_row = self.gpu_to_cpu[l, h0, cfg.sparse_slot_start : cfg.sparse_slot_end]
++                    empties = (sparse_row < 0).nonzero(as_tuple=False)
++                    if empties.numel() > 0:
++                        dst = cfg.sparse_slot_start + int(empties[0].item())
++                        dst_page = self._page(row, dst)
++                        tail_page = self._page(row, self.tail_slot)
++                        self.k_buffer[l][dst_page].copy_(self.k_buffer[l][tail_page])
++                        self.v_buffer[l][dst_page].copy_(self.v_buffer[l][tail_page])
++                        self._bind_slot_all_heads(l, row, dst, prev_tail)
++            page = self._page(row, slot)
++            self.k_buffer[l][page].zero_()
++            self.v_buffer[l][page].zero_()
++            self._bind_slot_all_heads(l, row, slot, blk)
++
++    # ------------------------------------------------------------------ decode: graph-safe token append
++    @torch.no_grad()
++    def append_decode_tokens(
++        self, layer: int, rows: torch.Tensor, positions: torch.Tensor, k: torch.Tensor, v: torch.Tensor
++    ) -> None:
++        """CUDA-Graph-safe append of one token per row at `positions` (static shapes, zero sync).
++
++        `rows`/`positions` are `(bs,)` int64 on device; `k`/`v` are `(bs, H, D)`. Block-boundary
++        rotation must already have run (`begin_new_block`). Padding entries use the dummy row.
++        """
++        if self._uva_ext is not None:
++            if self._tail_k_min is not None and self._tail_k_max is not None:
++                self._uva_ext.append_decode_paged_hnd_tail_f32(
++                    self.k_buffer[layer],
++                    self.v_buffer[layer],
++                    self._tail_k_min[layer],
++                    self._tail_k_max[layer],
++                    self.block_table,
++                    k,
++                    v,
++                    rows,
++                    positions,
++                    self.cfg.sink_blocks,
++                    self.tail_slot,
++                    self.cfg.max_blocks,
++                )
++            else:
++                self._uva_ext.append_decode_paged_hnd(
++                    self.k_buffer[layer],
++                    self.v_buffer[layer],
++                    self.k_min[layer],
++                    self.k_max[layer],
++                    self.block_table,
++                    k,
++                    v,
++                    rows,
++                    positions,
++                    self.cfg.sink_blocks,
++                    self.tail_slot,
++                )
++            return
++        cfg = self.cfg
++        H = self.head_num
++        B = cfg.block_size
++        blk = positions // B
++        off = positions % B
++        slot = torch.where(blk < cfg.sink_blocks, blk, torch.full_like(blk, self.tail_slot))
++        page = self.block_table[rows, slot]
++        kd = k.reshape(-1, H, self.head_dim).to(cfg.kv_dtype)
++        vd = v.reshape(-1, H, self.head_dim).to(cfg.kv_dtype)
++        h = self._h_arange[None, :]
++        self.k_buffer[layer][page[:, None], h, off[:, None]] = kd
++        self.v_buffer[layer][page[:, None], h, off[:, None]] = vd
++
++        rh = rows[:, None] * H + h  # (bs, H)
++        first = (off == 0)[:, None, None]
++        if self._tail_k_min is not None and self._tail_k_max is not None:
++            kf = kd.float()
++            old_min = self._tail_k_min[layer][rh]
++            old_max = self._tail_k_max[layer][rh]
++            self._tail_k_min[layer][rh] = torch.where(first, kf, torch.minimum(old_min, kf))
++            self._tail_k_max[layer][rh] = torch.where(first, kf, torch.maximum(old_max, kf))
++        else:
++            b2 = blk[:, None].expand_as(rh)
++            old_min = self.k_min[layer][rh, b2]
++            old_max = self.k_max[layer][rh, b2]
++            self.k_min[layer][rh, b2] = torch.where(first, kd, torch.minimum(old_min, kd))
++            self.k_max[layer][rh, b2] = torch.where(first, kd, torch.maximum(old_max, kd))
++
++    # ------------------------------------------------------------------ lookahead: host -> head slices of shared pages
++    @torch.no_grad()
++    def gather_blocks_to_slots(
++        self,
++        layer: int,
++        rows: torch.Tensor,      # (bs,)
++        src_blk: torch.Tensor,   # (bs, H, C)
++        dst_slot: torch.Tensor,  # (bs, H, C)
++        valid: torch.Tensor,     # (bs, H, C) bool
++    ) -> None:
++        """Write each head's admitted host block into THAT HEAD's slice of `block_table[r, slot]`.
++
++        Static-shape and sync-free: rejected entries are redirected to the padding sink page /
++        dummy host row instead of being filtered with `nonzero`.
++        """
++        bs, H, C = src_blk.shape
++        rows3 = rows.view(bs, 1, 1).expand(bs, H, C)
++        h3 = self._h_arange.view(1, H, 1).expand(bs, H, C)
++        page = self.block_table[rows3, dst_slot.clamp(0, self.cfg.resident_blocks - 1)]
++        page = torch.where(valid, page, torch.full_like(page, PAD_PAGE))
++        src_row = torch.where(valid, rows3, torch.full_like(rows3, self.dummy_row))
++        src = torch.where(valid, src_blk, torch.zeros_like(src_blk))
++        k_g = self._hk[layer][src_row, h3, src]
++        v_g = self._hv[layer][src_row, h3, src]
++        if self.cfg.pcie_quant == "int8":
++            k_g = _dequantize_int8_per_token(k_g, self._hks[layer][src_row, h3, src], self.cfg.kv_dtype)
++            v_g = _dequantize_int8_per_token(v_g, self._hvs[layer][src_row, h3, src], self.cfg.kv_dtype)
++        self.k_buffer[layer][page, h3] = k_g.to(self.cfg.kv_dtype)
++        self.v_buffer[layer][page, h3] = v_g.to(self.cfg.kv_dtype)
++
++    # ------------------------------------------------------------------ attention metadata
++    def page_table_for(self, rows: torch.Tensor, kv_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Shared page list per row: `(page_ids (bs, W), slot_valid (bs, W), last_page_len (bs,))`.
++
++        Occupancy is identical across heads and layers (only per-head *contents* differ), so it
++        is read from layer 0 / head 0. The highest occupied slot always holds the partial block.
++        """
++        H, W, B = self.head_num, self.cfg.resident_blocks, self.page_size
++        g2c = self.gpu_to_cpu[0].view(self.num_rows, H, W)[rows, 0]
++        slot_valid = g2c >= 0
++        page_ids = self.block_table[rows]
++        rem = kv_lens % B
++        last_page_len = torch.where(rem == 0, torch.full_like(rem, B), rem)
++        last_page_len = torch.where(kv_lens > 0, last_page_len, torch.zeros_like(rem))
++        return page_ids, slot_valid, last_page_len
++
++    def token_mask(self, slot_valid: torch.Tensor, last_page_len: torch.Tensor) -> torch.Tensor:
++        """`(bs, W*B)` key-validity mask; dummy rows get one sink key so softmax never NaNs."""
++        bs, W = slot_valid.shape
++        B = self.page_size
++        slot_idx = torch.arange(W, device=slot_valid.device).expand(bs, W)
++        last_slot = torch.where(slot_valid, slot_idx, torch.full_like(slot_idx, -1)).amax(dim=1)
++        tok = torch.arange(B, device=slot_valid.device).view(1, 1, B)
++        is_last = (slot_idx == last_slot[:, None]).unsqueeze(-1)
++        within = (~is_last) | (tok < last_page_len.view(bs, 1, 1))
++        mask = (slot_valid.unsqueeze(-1) & within).reshape(bs, W * B)
++        mask[:, 0] |= ~slot_valid.any(dim=1)
++        return mask
++
++    def verify_invariants(self, rows: Sequence[int] | None = None) -> None:
++        """Bijection of gpu_to_cpu/cpu_to_gpu per (layer, row, head) + block-table ownership."""
++        H = self.head_num
++        rows = list(range(self.cfg.batch_size)) if rows is None else list(rows)
++        g2c = self.gpu_to_cpu.cpu()
++        c2g = self.cpu_to_gpu.cpu()
++        owned: set[int] = set()
++        for r in rows:
++            pages = [p for p in self._block_table_host[r] if p != PAD_PAGE]
++            assert not (set(pages) & owned), f"row {r} shares a physical page with another row"
++            owned |= set(pages)
++            for l in range(self.cfg.num_layers):
++                for h in range(r * H, (r + 1) * H):
++                    seen: set[int] = set()
++                    for s, c in enumerate(g2c[l, h].tolist()):
++                        if c >= 0:
++                            assert c not in seen, f"dup block {c} l={l} rh={h}"
++                            seen.add(c)
++                            assert int(c2g[l, h, c]) == s, f"inverse mismatch l={l} rh={h} blk={c}"
++                    nz = set((c2g[l, h] >= 0).nonzero().flatten().tolist())
++                    assert nz == seen, f"dangling cpu_to_gpu entries l={l} rh={h}"
++
++
++class OasisTokenToKVPoolAllocator(_AllocatorBase):
++    """Logical token allocator over the full (host-backed) space + capped physical page allocator.
++
++    Mirrors `HiSparseTokenToKVPoolAllocator`: prefill (`alloc_extend`) maps every logical page to a
++    transient physical staging page; decode (`alloc_decode`) is logical-only; admission
++    (`alloc_device_buffer`) keeps W physical pages per request and frees the surplus.
++    """
++
++    def __init__(self, logical_size: int, kvcache: OasisMHATokenToKVPool) -> None:
++        # Support both plain OasisMHATokenToKVPool and HybridLinearKVPool wrapping one.
++        oasis_pool = (
++            kvcache.full_kv_pool
++            if hasattr(kvcache, "full_kv_pool") and getattr(kvcache.full_kv_pool, "is_oasiskv", False)
++            else kvcache
++        )
++        self._kvcache = kvcache
++        self._oasis_pool: OasisMHATokenToKVPool = oasis_pool
++        self.page_size = oasis_pool.page_size
++        self.device = oasis_pool.device
++        self.dtype = oasis_pool.dtype
++        self.need_sort = False
++        self.free_pages = None
++        self.release_pages = None
++        self.free_group = None
++        self.hands_out_virtual_ids = False
++        self.is_oasiskv = True
++        self._free_group_depth = 0
++        self._free_group_buf: list[torch.Tensor] = []
++        if logical_size % self.page_size:
++            raise ValueError("logical_size must be page aligned")
++        self.size = logical_size
++        self.num_logical_pages = logical_size // self.page_size
++        self._reclaim_cb = None
++        # Index 0 is the reserved logical page (SGLang convention: loc 0..B-1 is padding).
++        self.logical_to_phys_page = torch.zeros(self.num_logical_pages + 1, dtype=torch.int64, device=self.device)
++        self.clear()
++        kvcache.register_mapping(self.logical_to_phys_page)
++
++    @property
++    def size_full(self) -> int:
++        return self.size
++
++    def set_reclaim_callback(self, cb) -> None:
++        """Register coordinator callback `cb(need_pages)` to reclaim completed staging pages on demand."""
++        self._reclaim_cb = cb
++
++    def alloc(self, need_size: int) -> torch.Tensor | None:
++        """Allocate `need_size` logical+physical staging tokens (page-granular)."""
++        if need_size <= 0:
++            return torch.empty((0,), dtype=torch.int64, device=self.device)
++        B = self.page_size
++        n_pages = (need_size + B - 1) // B
++        if n_pages > len(self.free_logical_pages) or n_pages > len(self.free_phys_pages):
++            return None
++        lpages = self._take(self.free_logical_pages, n_pages)
++        ppages = self._take(self.free_phys_pages, n_pages)
++        self.logical_to_phys_page[torch.tensor(lpages, device=self.device)] = torch.tensor(ppages, device=self.device)
++        out = [lp * B + off for lp in lpages for off in range(B)][:need_size]
++        return torch.tensor(out, dtype=torch.int64, device=self.device)
++
++    def get_kvcache(self) -> OasisMHATokenToKVPool:
++        return self._kvcache
++
++    def clear(self) -> None:
++        self.free_logical_pages: list[int] = list(range(1, self.num_logical_pages + 1))
++        self.free_phys_pages: list[int] = list(range(1, self._oasis_pool.num_pages + 1))
++        self.logical_to_phys_page.zero_()
++        self._free_group_depth = 0
++        self._free_group_buf.clear()
++
++    def available_size(self) -> int:
++        # When idle, report full host-backed logical capacity so SGLang's StateCheck matches
++        # `size_full`. While requests are active, cap by physical staging headroom (reclaiming
++        # finished staging events first) so SGLang's PrefillAdder never over-commits staging pages.
++        if (
++            len(self.free_logical_pages) == self.num_logical_pages
++            and len(self.free_phys_pages) == self._oasis_pool.num_pages
++        ):
++            return self.size
++        if self._reclaim_cb is not None:
++            self._reclaim_cb(0)
++        return min(len(self.free_logical_pages), len(self.free_phys_pages)) * self.page_size
++
++    def phys_available_pages(self) -> int:
++        return len(self.free_phys_pages)
++
++    def _take(self, pool: list[int], n: int) -> list[int]:
++        out = pool[:n]
++        del pool[:n]
++        return out
++
++    def get_extend_allocation_demand(
++        self,
++        prefix_lens_cpu: torch.Tensor,
++        seq_lens_cpu: torch.Tensor,
++        conservative_num_tokens: int = 0,
++        shard_size: int = 1,
++    ) -> int:
++        """Exact logical/staging token demand for SGLang KVStorage.alloc_extend."""
++        B = self.page_size
++        pre = [int(x) for x in prefix_lens_cpu.tolist()]
++        seq = [int(x) for x in seq_lens_cpu.tolist()]
++        new_pages = sum((s + B - 1) // B - (p + B - 1) // B for p, s in zip(pre, seq))
++        return max(new_pages * B, 0)
++
++    def alloc_extend(
++        self,
++        prefix_lens: torch.Tensor,
++        prefix_lens_cpu: torch.Tensor,
++        seq_lens: torch.Tensor,
++        seq_lens_cpu: torch.Tensor,
++        last_loc: torch.Tensor,
++        extend_num_tokens: int,
++        consumer: Any = None,
++    ) -> torch.Tensor | None:
++        """Paged extend allocation (SGLang signature). Returns logical token locs or None."""
++        B = self.page_size
++        W = self._oasis_pool.cfg.resident_blocks
++        pre = [int(x) for x in prefix_lens_cpu.tolist()]
++        seq = [int(x) for x in seq_lens_cpu.tolist()]
++        last = [int(x) for x in last_loc.cpu().tolist()]
++        new_pages = [(s + B - 1) // B - (p + B - 1) // B for p, s in zip(pre, seq)]
++        need = sum(new_pages)
++        # Every fresh prefill (p == 0) will need at least W physical pages at admission,
++        # so refuse extend early if free physical pages cannot admit the batch.
++        admit_phys_need = sum(max(n_new, W) if p == 0 else n_new for p, n_new in zip(pre, new_pages))
++        if admit_phys_need > len(self.free_phys_pages) and self._reclaim_cb is not None:
++            self._reclaim_cb(admit_phys_need - len(self.free_phys_pages))
++        if need > len(self.free_logical_pages) or admit_phys_need > len(self.free_phys_pages):
++            return None
++        out: list[int] = []
++        new_l: list[int] = []
++        new_p: list[int] = []
++        for p, s, ll, n_new in zip(pre, seq, last, new_pages):
++            pages = self._take(self.free_logical_pages, n_new)
++            phys = self._take(self.free_phys_pages, n_new)
++            new_l += pages
++            new_p += phys
++            it = iter(pages)
++            cur = ll // B if p % B else None
++            for pos in range(p, s):
++                if pos % B == 0:
++                    cur = next(it)
++                out.append(cur * B + pos % B)
++        if new_l:
++            self.logical_to_phys_page[torch.tensor(new_l, device=self.device)] = torch.tensor(new_p, device=self.device)
++        assert len(out) == extend_num_tokens, (len(out), extend_num_tokens)
++        return torch.tensor(out, dtype=torch.int64, device=self.device)
++
++    def alloc_logical_only(
++        self,
++        prefix_lens: torch.Tensor,
++        prefix_lens_cpu: torch.Tensor,
++        seq_lens: torch.Tensor,
++        seq_lens_cpu: torch.Tensor,
++        last_loc: torch.Tensor,
++        extend_num_tokens: int,
++    ) -> torch.Tensor | None:
++        """Logical-only extend allocation for speculative decode reservations (zero physical staging pages)."""
++        B = self.page_size
++        pre = [int(x) for x in prefix_lens_cpu.tolist()]
++        seq = [int(x) for x in seq_lens_cpu.tolist()]
++        last = [int(x) for x in last_loc.cpu().tolist()]
++        new_pages = [(s + B - 1) // B - (p + B - 1) // B for p, s in zip(pre, seq)]
++        need = sum(new_pages)
++        if need > len(self.free_logical_pages):
++            return None
++        out: list[int] = []
++        for p, s, ll, n_new in zip(pre, seq, last, new_pages):
++            pages = self._take(self.free_logical_pages, n_new)
++            it = iter(pages)
++            cur = ll // B if p % B else None
++            for pos in range(p, s):
++                if pos % B == 0:
++                    cur = next(it)
++                out.append(cur * B + pos % B)
++        assert len(out) == extend_num_tokens, (len(out), extend_num_tokens)
++        return torch.tensor(out, dtype=torch.int64, device=self.device)
++
++    def alloc_decode(self, seq_lens: torch.Tensor, seq_lens_cpu: torch.Tensor, last_loc: torch.Tensor) -> torch.Tensor | None:
++        """Logical-only decode allocation; the token itself is written into the request's tail slot."""
++        B = self.page_size
++        seq = [int(x) for x in seq_lens_cpu.tolist()]
++        last = [int(x) for x in last_loc.cpu().tolist()]
++        need = sum(1 for s in seq if (s - 1) % B == 0)
++        if need > len(self.free_logical_pages):
++            return None
++        out = []
++        for s, ll in zip(seq, last):
++            out.append(self._take(self.free_logical_pages, 1)[0] * B if (s - 1) % B == 0 else ll + 1)
++        return torch.tensor(out, dtype=torch.int64, device=self.device)
++
++    def alloc_device_buffer(self, logical_locs: torch.Tensor) -> tuple[list[int], list[int]]:
++        """Keep W physical pages for a prefilled request; return `(kept_pages, surplus_pages)`.
++
++        The surplus still holds staged KV until the admission copy finishes, so the caller frees
++        it (`free_phys_pages_list`) only after staging completes.
++        """
++        W = self._oasis_pool.cfg.resident_blocks
++        B = self.page_size
++        lpages = (logical_locs[::B].to(torch.int64) // B)
++        phys = [int(p) for p in self.logical_to_phys_page[lpages].tolist() if p != PAD_PAGE]
++        kept, surplus = phys[:W], phys[W:]
++        extra = max(0, W - len(kept))
++        if extra > len(self.free_phys_pages) and self._reclaim_cb is not None:
++            self._reclaim_cb(extra - len(self.free_phys_pages))
++        if extra > len(self.free_phys_pages):
++            # Fail BEFORE clearing logical_to_phys_page so staged KV stays intact and retryable.
++            raise RuntimeError("OasisKV: not enough physical pages for the capped device buffer")
++        self.logical_to_phys_page[lpages] = PAD_PAGE
++        if extra > 0:
++            kept += self._take(self.free_phys_pages, extra)
++        return kept, surplus
++
++    def free_phys_pages_list(self, pages: Sequence[int]) -> None:
++        pages = [int(p) for p in pages if p != PAD_PAGE]
++        assert not (set(pages) & set(self.free_phys_pages)), "double free of physical page"
++        self.free_phys_pages.extend(pages)
++
++    def free_group_begin(self) -> None:
++        self._free_group_depth += 1
++
++    def free_group_end(self) -> None:
++        if self._free_group_depth <= 0:
++            return
++        self._free_group_depth -= 1
++        if self._free_group_depth == 0 and self._free_group_buf:
++            combined = torch.cat(self._free_group_buf)
++            self._free_group_buf.clear()
++            self._free_now(combined)
++
++    def free(self, free_index: torch.Tensor) -> None:
++        """Free logical token locs (page granularity) and any still-mapped staging pages."""
++        if free_index.numel() == 0:
++            return
++        if self._free_group_depth > 0:
++            self._free_group_buf.append(free_index.to(torch.int64))
++            return
++        self._free_now(free_index)
++
++    def _free_now(self, free_index: torch.Tensor) -> None:
++        lpages = torch.unique(free_index.to(torch.int64) // self.page_size)
++        lpages = lpages[lpages > 0]
++        phys = self.logical_to_phys_page[lpages]
++        self.free_phys_pages_list(phys[phys != PAD_PAGE].tolist())
++        self.logical_to_phys_page[lpages] = PAD_PAGE
++        pages = [int(p) for p in lpages.tolist()]
++        assert not (set(pages) & set(self.free_logical_pages)), "double free of logical page"
++        self.free_logical_pages.extend(pages)
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index ac0dd00..7f9d4ba 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -320,7 +320,11 @@ def resolve_draft_attention_backend(
+     """
+     if not is_draft_worker:
+         return None
+-    return draft_attention_backend or get_spec().speculative_draft_attention_backend
++    resolved = draft_attention_backend or get_spec().speculative_draft_attention_backend
++    if resolved is None and get_memory().enable_oasiskv:
++        # Draft workers use a standard dense MHA KV pool, never the OasisKV target backend.
++        return "flashinfer"
++    return resolved
+ 
+ 
+ class ModelRunner:
+@@ -518,6 +522,8 @@ class ModelRunner:
+ 
+         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
+         self.hisparse_coordinator = None
++        # OasisKV coordinator (target KV only; created before CUDA graph capture)
++        self.oasiskv_coordinator = None
+ 
+         # The native overlap path replaces this during load_model(). Keep the
+         # no-pending-work invariant for lightweight backends that override the
+@@ -1071,6 +1077,7 @@ class ModelRunner:
+         self.init_sampling_pipeline()
+ 
+         self.maybe_init_hisparse_coordinator()
++        self.maybe_init_oasiskv_coordinator()
+ 
+         self.init_routed_experts_capturer()
+         self.init_indexer_capturer()
+@@ -1082,6 +1089,33 @@ class ModelRunner:
+         # Captured decode bs; exposed via /get_server_info for role-switch queries.
+         self.decode_cuda_graph_capture_bs: list[int] = []
+ 
++    def maybe_init_oasiskv_coordinator(self):
++        if not get_memory().enable_oasiskv or self.is_draft_worker:
++            return
++        import json
++
++        from sglang.srt.managers.oasiskv_coordinator import OasisKVCoordinator
++
++        extra = json.loads(get_memory().oasiskv_config or "{}")
++        max_draft = 0
++        if not self.spec_algorithm.is_none():
++            max_draft = extra.get(
++                "max_draft_tokens", get_spec().speculative_num_draft_tokens
++            )
++        oasis_pool = (
++            self.token_to_kv_pool.full_kv_pool
++            if hasattr(self.token_to_kv_pool, "full_kv_pool")
++            and getattr(self.token_to_kv_pool.full_kv_pool, "is_oasiskv", False)
++            else self.token_to_kv_pool
++        )
++        self.oasiskv_coordinator = OasisKVCoordinator(
++            pool=oasis_pool,
++            allocator=self.token_to_kv_pool_allocator,
++            req_to_token=self.req_to_token_pool.req_to_token,
++            max_bs=self.req_to_token_pool.req_to_token.shape[0],
++            max_draft_tokens=max_draft,
++        )
++
+     def maybe_init_hisparse_coordinator(self):
+         if not self.enable_hisparse:
+             return
+@@ -1590,6 +1624,8 @@ class ModelRunner:
+     @property
+     def logical_max_total_num_tokens(self):
+         """Request-token capacity in logical tokens, not per-rank DCP rows."""
++        if getattr(self, "oasiskv_coordinator", None) is not None:
++            return self.token_to_kv_pool_allocator.size_full
+         return self.req_to_token_pool.schedulable_token_capacity(
+             self.kv_cache_configurator.logical_token_capacity(
+                 max_total_num_tokens=self.max_total_num_tokens
+@@ -1621,8 +1657,8 @@ class ModelRunner:
+     @property
+     def max_token_pool_size(self):
+         """Return the max token pool size considering hybrid swa and hisparse settings."""
+-        if self.enable_hisparse:
+-            # HiSparse uses the host-backed full pool capacity.
++        if self.enable_hisparse or self.oasiskv_coordinator is not None:
++            # HiSparse / OasisKV use the host-backed full logical pool capacity.
+             size_full = getattr(self.token_to_kv_pool_allocator, "size_full", None)
+             if size_full is not None:
+                 return size_full
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 397566e..d5904e8 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -217,6 +217,8 @@ def build_replay_fb_view(
+         input_ids=buffers.input_ids[:num_tokens],
+         positions=buffers.positions[:num_tokens],
+         req_pool_indices=buffers.req_pool_indices[:bs],
++        req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None),
++        real_batch_size=raw_bs,
+         seq_lens=buffers.seq_lens[:bs],
+         seq_lens_sum=(
+             None
+diff --git a/python/sglang/srt/speculative/eagle_worker_common.py b/python/sglang/srt/speculative/eagle_worker_common.py
+index b694d8f..ba469ef 100644
+--- a/python/sglang/srt/speculative/eagle_worker_common.py
++++ b/python/sglang/srt/speculative/eagle_worker_common.py
+@@ -946,11 +946,12 @@ def run_eagle_verify(
+     )
+     kvcache = token_to_kv_pool_allocator.get_kvcache()
+     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
++    has_oasiskv = getattr(target_worker.model_runner, "oasiskv_coordinator", None) is not None
+     # SGLang's post-verify graphs when they are on, for a batch they can replay;
+-    # they skip the c128 cleanup below, so not for a KV pool that needs it.
++    # they skip the c128 / OasisKV post-verify commit below, so disable them when active.
+     post = (
+         None
+-        if post_verify_graphs is None or clears_c128
++        if post_verify_graphs is None or clears_c128 or has_oasiskv
+         else post_verify_graphs.run(
+             batch=batch,
+             verify_input=verify_input,
+@@ -1038,6 +1039,15 @@ def run_eagle_verify(
+             batch=batch,
+             accept_indices=accept_index,
+         )
++    oasiskv = getattr(target_worker.model_runner, "oasiskv_coordinator", None)
++    if oasiskv is not None and not batch.forward_mode.is_idle():
++        # deliberate: one host read of accept_lens per verify step (linear spec only).
++        rows_cpu = (
++            batch.req_pool_indices_cpu.tolist()
++            if getattr(batch, "req_pool_indices_cpu", None) is not None
++            else batch.req_pool_indices.tolist()
++        )
++        oasiskv.commit_spec_accept_tokens(rows_cpu, accept_lens.tolist())
+     if clears_c128 and not batch.forward_mode.is_idle():
+         kvcache.clear_unaccepted_c128_draft_states(
+             batch.req_pool_indices,

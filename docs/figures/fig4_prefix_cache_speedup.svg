@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" width="1120" height="580" role="img" aria-label="Tiered RAM/NVMe Prefix Cache Speedup">
+  <title>Tiered RAM/NVMe Prefix Cache Speedup</title>
+  <rect x="0" y="0" width="1120" height="580" fill="#FFFFFF" />
+  <text x="36.0" y="36.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0F172A" text-anchor="start">Tiered DDR5 RAM &amp; NVMe Prefix Cache Speedups (OKVP1 / OKVS1)</text>
+  <text x="36.0" y="56.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Metrics differ by panel: A = SGLang request wall; B = llama-server prompt processing; C = file read vs. prefill TTFT; D = save overhead.</text>
+  <rect x="36.0" y="82.0" width="512.0" height="216.0" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.0" rx="6.0" />
+  <text x="50.0" y="104.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="start">A. SGLang Live 28.8K Prefix Cache (Qwen3-8B BF16, A100)</text>
+  <text x="50.0" y="120.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#475569" text-anchor="start">Request wall time · 99.97% hit · badges vs. each mode's own cold request</text>
+  <text x="224.0" y="153.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Cold Prefill (RAM mode)</text>
+  <rect x="234.0" y="138.0" width="190.3" height="22.0" fill="#64748B" rx="3.0" />
+  <text x="431.3" y="153.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#0F172A" text-anchor="start">5,596 ms</text>
+  <text x="224.0" y="189.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">NVMe INT8 (2,125 MiB, /10.1s)</text>
+  <rect x="234.0" y="174.5" width="82.8" height="22.0" fill="#0072B2" rx="3.0" />
+  <text x="323.8" y="189.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#0072B2" text-anchor="start">2,434 ms</text>
+  <rect x="474.0" y="175.5" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="505.0" y="189.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">4.13×</text>
+  <text x="224.0" y="226.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">NVMe WHT4 (1,112 MiB, /7.1s)</text>
+  <rect x="234.0" y="211.0" width="53.0" height="22.0" fill="#D55E00" rx="3.0" />
+  <text x="294.0" y="226.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#D55E00" text-anchor="start">1,559 ms</text>
+  <rect x="474.0" y="212.0" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="505.0" y="225.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">4.57×</text>
+  <text x="224.0" y="262.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0F172A" text-anchor="end">RAM WHT4 (0 disk, /5.6s)</text>
+  <rect x="234.0" y="247.5" width="21.2" height="22.0" fill="#009E73" rx="3.0" />
+  <text x="262.2" y="262.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#009E73" text-anchor="start">622 ms</text>
+  <rect x="474.0" y="248.5" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="505.0" y="262.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">9.0×</text>
+  <rect x="572.0" y="82.0" width="512.0" height="216.0" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.0" rx="6.0" />
+  <text x="586.0" y="104.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="start">B. llama.cpp Live 6.3K Prompt Cache (Qwen3-8B-Q4_K_M, A100)</text>
+  <text x="586.0" y="120.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#475569" text-anchor="start">Prompt-processing time (prompt_ms) · badges vs. own cold prefill</text>
+  <text x="760.0" y="153.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Cold Prefill (WHT-INT4 run)</text>
+  <rect x="770.0" y="138.0" width="190.1" height="22.0" fill="#64748B" rx="3.0" />
+  <text x="967.1" y="153.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#0F172A" text-anchor="start">1,770 ms</text>
+  <text x="760.0" y="189.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">NVMe INT8 (469M, /1.81s)</text>
+  <rect x="770.0" y="174.5" width="5.8" height="22.0" fill="#0072B2" rx="3.0" />
+  <text x="782.8" y="189.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#0072B2" text-anchor="start">54.3 ms</text>
+  <rect x="1010.0" y="175.5" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="189.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">33.3×</text>
+  <text x="760.0" y="226.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">RAM INT8 (0 disk, /1.82s)</text>
+  <rect x="770.0" y="211.0" width="5.8" height="22.0" fill="#009E73" rx="3.0" />
+  <text x="782.8" y="226.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#009E73" text-anchor="start">53.8 ms</text>
+  <rect x="1010.0" y="212.0" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="225.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">33.8×</text>
+  <text x="760.0" y="262.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0F172A" text-anchor="end">NVMe WHT4 (245M, /1.77s)</text>
+  <rect x="770.0" y="247.5" width="4.0" height="22.0" fill="#D55E00" rx="3.0" />
+  <text x="781.0" y="262.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#D55E00" text-anchor="start">35.8 ms</text>
+  <rect x="1010.0" y="248.5" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="262.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">49.4×</text>
+  <rect x="36.0" y="322.0" width="512.0" height="216.0" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.0" rx="6.0" />
+  <text x="50.0" y="344.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="start">C. Qwen3.8-27B 64K Cold NVMe Restore vs. A100 Prefill TTFT</text>
+  <text x="50.0" y="360.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#475569" text-anchor="start">Cold NVMe file read vs. prefill TTFT (not request latency)</text>
+  <text x="224.0" y="393.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Live A100 BF16 Prefill TTFT</text>
+  <rect x="234.0" y="378.0" width="142.1" height="22.0" fill="#64748B" rx="3.0" />
+  <text x="383.1" y="393.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#64748B" text-anchor="start">18,110 ms</text>
+  <rect x="474.0" y="379.0" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="505.0" y="392.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">1.0×</text>
+  <text x="224.0" y="441.7" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Cold NVMe Read (INT8)</text>
+  <rect x="234.0" y="426.7" width="12.2" height="22.0" fill="#0072B2" rx="3.0" />
+  <text x="253.2" y="441.7" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#0072B2" text-anchor="start">1,550 ms</text>
+  <rect x="474.0" y="427.7" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="505.0" y="441.2" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">11.7×</text>
+  <text x="224.0" y="490.3" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0F172A" text-anchor="end">Cold NVMe Read (WHT-INT4)</text>
+  <rect x="234.0" y="475.3" width="6.3" height="22.0" fill="#D55E00" rx="3.0" />
+  <text x="247.3" y="490.3" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#D55E00" text-anchor="start">805 ms</text>
+  <rect x="474.0" y="476.3" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="505.0" y="489.8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">22.5×</text>
+  <rect x="572.0" y="322.0" width="512.0" height="216.0" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.0" rx="6.0" />
+  <text x="586.0" y="344.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="start">D. llama.cpp OKVS1 Save Overhead (Qwen3.6-35B-A3B, 15.3K)</text>
+  <text x="586.0" y="360.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#475569" text-anchor="start">Save overhead after removing double export · pre-opt time approx.</text>
+  <text x="760.0" y="393.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Pre-Opt Double Export</text>
+  <rect x="770.0" y="378.0" width="142.8" height="22.0" fill="#64748B" rx="3.0" />
+  <text x="919.8" y="393.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#64748B" text-anchor="start">~3,500 ms</text>
+  <rect x="1010.0" y="379.0" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="392.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">1.0×</text>
+  <text x="760.0" y="429.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Fast-Save NVMe (INT8, 218M)</text>
+  <rect x="770.0" y="414.5" width="27.1" height="22.0" fill="#0072B2" rx="3.0" />
+  <text x="804.1" y="429.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#0072B2" text-anchor="start">665 ms</text>
+  <rect x="1010.0" y="415.5" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="429.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">5.3×</text>
+  <text x="760.0" y="466.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#0F172A" text-anchor="end">Fast-Save NVMe (WHT4, 143M)</text>
+  <rect x="770.0" y="451.0" width="16.6" height="22.0" fill="#D55E00" rx="3.0" />
+  <text x="793.6" y="466.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#D55E00" text-anchor="start">408 ms</text>
+  <rect x="1010.0" y="452.0" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="465.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">~9×</text>
+  <text x="760.0" y="502.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0F172A" text-anchor="end">Fast-Save RAM (WHT-INT4)</text>
+  <rect x="770.0" y="487.5" width="9.5" height="22.0" fill="#009E73" rx="3.0" />
+  <text x="786.5" y="502.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" fill="#009E73" text-anchor="start">233 ms</text>
+  <rect x="1010.0" y="488.5" width="62.0" height="20.0" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.0" rx="3.0" />
+  <text x="1041.0" y="502.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#D55E00" text-anchor="middle">15.0×</text>
+  <text x="36.0" y="566.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748B" text-anchor="start">SGLang NVMe ratios use each mode's cold+save request (10,065 ms INT8 / 7,117 ms WHT-INT4).</text>
+</svg>

@@ -1,0 +1,36 @@
+[project]
+name = "basinkv"
+version = "0.1.0"
+description = "Bounded-VRAM sparse KV serving (SphereIndex, WHT-INT4, tiered RAM/NVMe prefix caches, and 1-hop successor co-fetch) for llama.cpp, SGLang, and vLLM V1"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "matplotlib>=3.8",
+]
+
+[project.urls]
+Homepage = "https://zellige.ai"
+Repository = "https://github.com/zellige-ai/basinkv"
+
+[project.entry-points."vllm.general_plugins"]
+oasiskv = "integrations.vllm:register"
+
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src", "."]
+include = ["oasiskv*", "integrations*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
