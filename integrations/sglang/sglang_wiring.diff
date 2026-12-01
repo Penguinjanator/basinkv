@@ -757,9 +757,9 @@ index 0000000..1398a6b
 +        self.rows_buf = torch.full((max_bs,), dummy, dtype=torch.int64, device=self.device)
 +        self.positions_buf = torch.zeros((max_bs,), dtype=torch.int64, device=self.device)
 +        self.active_buf = torch.zeros((max_bs,), dtype=torch.bool, device=self.device)
-+        self.step_buf = torch.zeros((1,), dtype=torch.int64, device=self.device)
++        self.step_buf = torch.ones((1,), dtype=torch.int64, device=self.device)
 +        self.bs = 0
-+        self.step = 0
++        self.step = 1
 +
 +        # Speculative draft scratch: (L, rows+1, T, H, D) + verify queries (L, rows+1, T, H_q, D);
 +        # never aliases pool pages, and all per-layer length/q flags stay on-device (zero sync, graph-safe).
@@ -861,7 +861,7 @@ index 0000000..1398a6b
 +                gpu_to_cpu=pool.gpu_to_cpu[l, hs],
 +                cpu_to_gpu=pool.cpu_to_gpu[l, hs],
 +                last_selected_step=pool.last_selected_step[l, hs],
-+                step=0,
++                step=max(self.step, 1),
 +                sink_blocks=cfg.sink_blocks,
 +                local_slot_start=cfg.local_slot_start,
 +                local_start_blk=M,

@@ -223,7 +223,10 @@ class OasisKVCoordinator:
         self.rows_buf = torch.full((max_bs,), dummy, dtype=torch.int64, device=self.device)
         self.positions_buf = torch.zeros((max_bs,), dtype=torch.int64, device=self.device)
         self.active_buf = torch.zeros((max_bs,), dtype=torch.bool, device=self.device)
-        self.step_buf = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        # Start the logical LRS clock at 1 (strictly above 0-initialized unprimed tail seeds) so
+        # `_prime_row_after_prefill` can stamp primed blocks read-only without mutating `step_buf`
+        # from the staging stream.
+        self.step_buf = torch.ones((1,), dtype=torch.int64, device=self.device)
         # 4-slot pinned host rings + zero-copy numpy views & per-slot CUDA events eliminate pageable H2D copies.
         self._rows_ring = [torch.empty((max_bs,), dtype=torch.int64, pin_memory=pin) for _ in range(4)]
         self._pos_ring = [torch.empty((max_bs,), dtype=torch.int64, pin_memory=pin) for _ in range(4)]
@@ -249,7 +252,7 @@ class OasisKVCoordinator:
         self._la_idx_ring_idx = 0
         self._la_idx_dev = torch.empty((max_bs,), dtype=torch.int64, device=self.device)
         self.bs = 0
-        self.step = 0
+        self.step = 1
 
         # Speculative draft scratch: (L, rows+1, T, H, D) + verify queries (L, rows+1, T, H_q, D);
         # never aliases pool pages, and all per-layer length/q flags stay on-device (zero sync, graph-safe).
@@ -382,6 +385,9 @@ class OasisKVCoordinator:
         elig[0, cfg.sink_blocks : local_start] = True
         elig_h = elig.expand(H, M)
         c_prime = min(64, cfg.sparse_slots)
+        # Stamp primed prompt blocks with the current clock (>= 1) so they outrank unprimed
+        # tail-adjacent seeds (`last_selected_step == 0`) without mutating `step_buf` on staging.
+        prime_step = max(self.step, 1)
         row_t = torch.tensor([row], dtype=torch.int64, device=self.device)
         hs = pool._hs(row)
         for l in range(pool.layer_num):
@@ -424,7 +430,7 @@ class OasisKVCoordinator:
                 gpu_to_cpu=pool.gpu_to_cpu[l, hs],
                 cpu_to_gpu=pool.cpu_to_gpu[l, hs],
                 last_selected_step=pool.last_selected_step[l, hs],
-                step=0,
+                step=prime_step,
                 sink_blocks=cfg.sink_blocks,
                 local_slot_start=cfg.local_slot_start,
                 local_start_blk=M,
@@ -657,6 +663,15 @@ class OasisKVCoordinator:
             raise
         self._restored_prefix_len[row_i] = restored_len
         self._restored_locs_by_row[row_i] = locs
+        # Keep the host coordinator clock monotonic above restored exact LRS timestamps so the
+        # next decode/spec-commit step publishes a strictly larger `step_buf` after `wait_all()`
+        # (never mutating `step_buf` here while an unrelated row's background lookahead may read it).
+        if snap.resident_exact is not None and "last_selected_step" in snap.resident_exact:
+            lrs_t = snap.resident_exact["last_selected_step"]
+            if lrs_t.numel() > 0:
+                max_lrs = int(lrs_t.max().item())
+                if max_lrs > self.step:
+                    self.step = max_lrs
         return restored_len, locs, snap.recurrent_state
 
     @torch.no_grad()

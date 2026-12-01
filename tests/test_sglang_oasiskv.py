@@ -135,7 +135,7 @@ class Harness:
                 self.ref.prefill_layer(l, k[l].transpose(0, 1), v[l].transpose(0, 1), req_idx=row)
                 if self.ref.is_sparse_active_for_layer(l, req_idx=row) and c_prime > 0:
                     object.__setattr__(self.ref.cfg, "transfer_cap_c", c_prime)
-                    self.ref_coord.submit_lookahead(l, q[l, -1], step=0, req_idx=row)
+                    self.ref_coord.submit_lookahead(l, q[l, -1], step=max(self.coord.step, 1), req_idx=row)
                     object.__setattr__(self.ref.cfg, "transfer_cap_c", orig_cap)
         return [torch.cat(o) for o in outs], q, k, v
 
@@ -3922,3 +3922,128 @@ def test_host_slab_cap_aligns_allocator_size_for_hybrid_ssm_state_check(monkeypa
         pool_kw={"max_host_slabs": 0, "slabs_per_superblock": 4},
     )
     assert h0.alloc.size == h0.alloc.size_full == h0.alloc.available_size() == h0.alloc.conserve_available_size() == 0
+
+
+def test_prefill_priming_clock_eviction_order_and_cross_row_safety(tmp_path):
+    """Natural 65-sparse-slot priming leaves slot 65 at LRS=0 and slots 1..64 at LRS=1 so first decode
+    evicts slot 65 before slot 1; priming & session restore never race `step_buf` against lookahead."""
+    from oasiskv.prefix_cache import OasisPrefixCache, PrefixCacheConfig
+
+    # 1) Natural 65-sparse-slot fixture (c_prime=64 < sparse_slots=65): ZERO manual LRS writes!
+    #    W = 69 (1 sink + 65 sparse slots [1..65] + 3 local), n_blks = 136 (S = 544, eligible = [1..132]).
+    #    Tail seeds occupy slots [1..65] with blocks [68..132] at LRS=0.
+    #    Strong prefill query matches 64 misses (blocks [1..64]), so priming fills slots [1..64] at LRS=1
+    #    and naturally leaves slot 65 holding unprimed tail seed blk 132 at LRS=0.
+    W_big = 69
+    max_ctx_big = 144 * B
+    S_big = 136 * B
+    cfg_big = OasisConfig(
+        num_layers=1, num_q_heads=HQ, num_kv_heads=H, head_dim=D, block_size=B,
+        max_seq_len=max_ctx_big, resident_tokens=W_big * B, sink_blocks=1, local_blocks=3,
+        transfer_cap_c=1, kv_dtype=torch.float32, pcie_quant="none", batch_size=2,
+    )
+    pool_big = OasisMHATokenToKVPool(cfg_big, num_pages=260)
+    alloc_big = OasisTokenToKVPoolAllocator(logical_size=2 * max_ctx_big * 2, kvcache=pool_big)
+    r2t_big = torch.zeros((2, max_ctx_big), dtype=torch.int64)
+    coord_big = OasisKVCoordinator(pool_big, alloc_big, r2t_big, max_bs=4, max_draft_tokens=1)
+    runner_big = SimpleNamespace(
+        token_to_kv_pool=pool_big, oasiskv_coordinator=coord_big,
+        req_to_token_pool=SimpleNamespace(req_to_token=r2t_big),
+    )
+    backend_big = OasisKVAttnBackend(runner_big)
+    assert coord_big.step == 1 and int(coord_big.step_buf.item()) == 1
+
+    q_big = torch.zeros(S_big, HQ, D)
+    k_big = torch.zeros(S_big, H, D)
+    v_big = torch.zeros(S_big, H, D)
+    q_big[-1, :, 0] = 10.0
+    # Blocks 1..64 match dim 0 strongly -> 64 misses primed into slots 1..64 (LRS=1), leaving slot 65 at LRS=0.
+    k_big[1 * B : 65 * B, :, 0] = 10.0
+    # Blocks 65..129 (all non-resident after priming!) match dim 1 strongly for decode step 1.
+    k_big[65 * B : 130 * B, :, 1] = 10.0
+
+    req_big = SimpleNamespace(
+        rid="r_big", req_pool_idx=0, extend_end=S_big,
+        kv=SimpleNamespace(req_pool_idx=0, kv_allocated_len=S_big),
+    )
+    locs_big = alloc_big.alloc_extend(
+        torch.tensor([0]), torch.tensor([0]), torch.tensor([S_big]), torch.tensor([S_big]),
+        torch.tensor([-1]), S_big,
+    )
+    assert locs_big is not None
+    r2t_big[0, :S_big] = locs_big
+    fb_big = SimpleNamespace(
+        forward_mode=Mode("extend"), batch_size=1, real_batch_size=1,
+        req_pool_indices=torch.tensor([0]), seq_lens_cpu=torch.tensor([S_big]),
+        extend_seq_lens_cpu=[S_big], extend_prefix_lens_cpu=[0], out_cache_loc=locs_big,
+    )
+    backend_big.init_forward_metadata(fb_big)
+    backend_big.forward_extend(q_big, k_big, v_big, layer_obj(0), fb_big)
+    coord_big.admit_request_into_staging(req_big)
+    assert coord_big.move_ready_reqs() == [req_big]
+    assert coord_big.step == 1 and int(coord_big.step_buf.item()) == 1
+
+    hs0 = pool_big._hs(0)
+    # Naturally primed slots 1..64 have LRS == 1; naturally unprimed tail seed in slot 65 has LRS == 0!
+    assert (pool_big.last_selected_step[0, hs0, 1:65] == 1).all()
+    assert (pool_big.last_selected_step[0, hs0, 65] == 0).all()
+    assert (pool_big.gpu_to_cpu[0, hs0, 65] == 132).all()
+    saved_slot1 = pool_big.gpu_to_cpu[0, hs0, 1].clone()
+
+    # First real decode step queries dim 1 (blocks 65..129, all non-resident -> all 65 sparse slots unprotected).
+    # With transfer_cap_c=1, slot 65 (unprimed LRS=0) MUST be evicted while slot 1 (primed LRS=1) survives!
+    q_d = torch.zeros(1, HQ, D)
+    q_d[:, :, 1] = 10.0
+    k_d = torch.zeros(1, H, D)
+    v_d = torch.zeros(1, H, D)
+    s_new = pool_big.seq_lens[0] + 1
+    loc_d = alloc_big.alloc_decode(
+        torch.tensor([s_new]), torch.tensor([s_new]), r2t_big[0, s_new - 2 : s_new - 1]
+    )
+    r2t_big[0, s_new - 1] = loc_d[0]
+    fb_d = SimpleNamespace(
+        forward_mode=Mode("decode"), batch_size=1, real_batch_size=1,
+        req_pool_indices=torch.tensor([0]), seq_lens_cpu=torch.tensor([s_new]),
+    )
+    backend_big.init_forward_metadata(fb_d)
+    backend_big.forward_decode(q_d, k_d, v_d, layer_obj(0), fb_d)
+
+    assert coord_big.step == 2 and int(coord_big.step_buf.item()) == 2
+    assert torch.equal(pool_big.gpu_to_cpu[0, hs0, 1], saved_slot1)
+    assert (pool_big.gpu_to_cpu[0, hs0, 65] != 132).all()
+    assert (pool_big.last_selected_step[0, hs0, 65] == 2).all()
+
+    # 2) Cross-row ordering: after row 1 advances clock to 4, priming row 2 leaves coord.step and step_buf
+    #    untouched and stamps row 2's primed blocks with 4.
+    h = Harness(pcie_quant="none", reference=False)
+    gen = torch.Generator().manual_seed(321)
+    S = 90
+    h.prefill(1, S, gen=gen)
+    h.decode_step([1], gen=gen)
+    h.decode_step([1], gen=gen)
+    h.decode_step([1], gen=gen)
+    assert h.coord.step == 4 and int(h.coord.step_buf.item()) == 4
+    h.prefill(2, S, gen=gen)
+    assert h.coord.step == 4 and int(h.coord.step_buf.item()) == 4
+    hs2 = h.pool._hs(2)
+    assert int(h.pool.last_selected_step[:, hs2, 1:5].max().item()) == 4
+
+    # 3) Exact session restore advances ONLY host coord.step (zero race on step_buf with background lookahead);
+    #    the next decode step publishes step + 1 to step_buf after wait_all().
+    pc = OasisPrefixCache(PrefixCacheConfig(cache_mode="ram", ram_budget_bytes=64 << 20, nvme_dir=str(tmp_path)))
+    h.coord.prefix_cache = pc
+    h.coord.prefix_cache_model_id = "test-clock-model"
+    h.coord.spill_session("sess-clock", 1)
+    h_fresh = Harness(pcie_quant="none", reference=False)
+    h_fresh.coord.prefix_cache = pc
+    h_fresh.coord.prefix_cache_model_id = "test-clock-model"
+    assert h_fresh.coord.step == 1 and int(h_fresh.coord.step_buf.item()) == 1
+    restored = h_fresh.coord.restore_session("sess-clock", row=0, delete_after_restore=True)
+    assert restored is not None
+    assert h_fresh.coord.step >= 4
+    assert int(h_fresh.coord.step_buf.item()) == 1, "restore_session must not race step_buf before decode wait_all()"
+    # Next decode step publishes strictly larger clock to both host and device step_buf.
+    h_fresh.truth_k[0] = [torch.zeros(restored[0], H, D) for _ in range(L)]
+    h_fresh.truth_v[0] = [torch.zeros(restored[0], H, D) for _ in range(L)]
+    h_fresh.decode_step([0], gen=gen)
+    assert h_fresh.coord.step >= 5 and int(h_fresh.coord.step_buf.item()) == h_fresh.coord.step

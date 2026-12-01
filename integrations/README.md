@@ -8,7 +8,7 @@ This directory houses OasisKV's three serving engine integrations, all sharing t
 
 | Capability | `integrations/llamacpp/` | `integrations/sglang/` | `integrations/vllm/` Mode 1 (`OasisKVConnector`) | `integrations/vllm/` Mode 2 (`OasisVllmAttentionBackend`) |
 |---|---|---|---|---|
-| **Upstream fork / patch required?** | Yes — pinned `llamacpp_wiring.patch` (`ca123ba76`) | Yes — `sglang_wiring.diff` (`a3f0bff5`) | **None (zero-fork plugin, vLLM v0.8–v0.11+)** | Minimal 3-hook V1 patch (documented in `vllm/README.md`) |
+| **Upstream fork / patch required?** | Yes — pinned `llamacpp_wiring.patch` (`ca123ba76`) | Yes — `apply_wiring.py` (`a3f0bff5`; legacy ref: `sglang_wiring.diff`) | **None (zero-fork plugin, vLLM v0.8–v0.11+)** | Minimal 3-hook V1 patch (documented in `vllm/README.md`) |
 | **O(1) GPU KV VRAM (`W`-page cap)** | Yes (contiguous hot slab, unmodified `ggml_flash_attn_ext`) | Yes (`OasisMHATokenToKVPool`, FlashInfer HND TC) | No (uses vLLM GPU pool; offloads prefix cache to RAM/NVMe) | Yes (reuses `OasisMHATokenToKVPool` + FlashInfer HND) |
 | **`cache_mode` (`off \| ram \| nvme \| mixed`)** | All 4 (`OKVS1` prompt cache + O(1) fast-save) | All 4 (`OKVP1` + block sub-prefix + session spill) | All 4 (`OKVP1` + TP/PP per-rank dirs + cross-process rescan) | All 4 (`OKVP1` + Tier-3 `spill_session` / `restore_session`) |
 | **`pcie_quant` (`none \| int8 \| wht_int4`)** | `int8`, `wht_int4` (`--oasiskv-kv-quant`) | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` |
@@ -80,15 +80,13 @@ Detailed file-by-file hook notes: [`integrations/sglang/WIRING_PATCH.md`](sglang
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
 git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
 
-# Option A: apply the pre-generated unified diff
-git -C /tmp/sglang apply --check "$(pwd)/integrations/sglang/sglang_wiring.diff"
-git -C /tmp/sglang apply "$(pwd)/integrations/sglang/sglang_wiring.diff"
-
-# Option B: retarget a newer SHA using exact-anchor script (fails loudly on drift)
+# Recommended: wire the latest BasinKV SGLang modules via exact-anchor script (fails loudly on drift)
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
 
 # Install core `oasiskv` package in editable mode so SGLang can import `oasiskv.*`
 pip install -e .
+
+# (Optional legacy reference snapshot: `integrations/sglang/sglang_wiring.diff`)
 ```
 
 ### CLI Flags & `--oasiskv-config` JSON Keys
