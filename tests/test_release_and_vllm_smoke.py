@@ -108,7 +108,7 @@ def test_readmes_exist_and_reference_figures() -> None:
     top_txt = top_readme.read_text(encoding="utf-8")
     for filename in EXPECTED_SVGS:
         assert f"docs/figures/{filename}" in top_txt, f"Top-level README.md must embed docs/figures/{filename}"
-    for required_term in ("SphereIndex", "WHT-INT4", "581.4", "llama.cpp", "SGLang", "vLLM", "cwe"):
+    for required_term in ("SphereIndex", "WHT-INT4", "581.4", "llama.cpp", "SGLang", "vLLM", "OKVP1"):
         assert required_term in top_txt, f"Top-level README.md missing required topic/metric: {required_term!r}"
 
     int_txt = int_readme.read_text(encoding="utf-8")
