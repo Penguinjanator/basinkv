@@ -2,20 +2,41 @@
 
 **Drop-in sparse KV offloading to RAM and NVMe for `llama.cpp`, `SGLang`, and `vLLM V1`: no retraining, no new weights, and unmodified FlashAttention/FlashInfer decode kernels inside CUDA graphs.**
 
-BasinKV keeps a fixed-size working set of KV blocks per full-attention head in GPU memory (`W = 2,048` tokens by default), offloads the full KV history to pinned host RAM or NVMe (`INT8` by default, uncompressed `BF16` when RAM is abundant, or rotated 4-bit `WHT-INT4` for maximum compression), scores evicted blocks on GPU (Shrunk-Box Quest `INT8` with `alpha = 0.25` by default, or 136-byte `SphereIndex` for minimal VRAM), and prefetches needed blocks asynchronously over PCIe UVA behind layer compute.
+Long-context serving hits a hard memory wall because KV cache grows linearly with context length. BasinKV bounds each full-attention head to a fixed GPU working set (`W = 2,048` tokens by default), offloads the full KV history to pinned host RAM or NVMe, scores evicted blocks on GPU, and prefetches needed blocks asynchronously over PCIe UVA behind layer compute. Because the resident GPU buffers have static shapes, native FlashAttention, FlashInfer, and full-model CUDA graphs run without modification.
 
-- **Launch overview:** [zellige.ai/research/basinkv-launch](https://zellige.ai/research/basinkv-launch) ([markdown](docs/paper/basinkv_launch_post.md))
-- **Technical paper:** [zellige.ai/research/basinkv](https://zellige.ai/research/basinkv) ([markdown](docs/paper/oasiskv_v2_paper.md))
+- **Launch overview:** [zellige.ai/research/basinkv-launch](https://zellige.ai/research/basinkv-launch) ([local markdown](docs/paper/basinkv_launch_post.md))
+- **Technical paper:** [zellige.ai/research/basinkv](https://zellige.ai/research/basinkv) ([local markdown](docs/paper/oasiskv_v2_paper.md))
+- **Documentation hub:** [`docs/README.md`](docs/README.md)
 - **Tuning & flag reference:** [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md)
+- **Engine integration guides:** [`integrations/README.md`](integrations/README.md)
 - **Benchmark log:** [`docs/summaries/benchmark-track-a-oasiskv.md`](docs/summaries/benchmark-track-a-oasiskv.md)
 
 > **Attribution.** BasinKV is [Zellige](https://zellige.ai)'s open-source implementation and extension of the **OasisKV** lookahead-prefetch architecture by Can Xiao, Sukmin Cho, and colleagues ([arXiv:2608.08097](https://arxiv.org/abs/2608.08097), 2026). All measurements here come from our `llama.cpp`, SGLang, and vLLM V1 implementations. For v0.1 compatibility, Python modules and CLI flags retain the `oasiskv` namespace.
 
 ---
 
+## Which Engine and Preset Should I Pick?
+
+| Goal | Engine | Integration | Recommended starting preset | Guide |
+|---|---|---|---|---|
+| **Local or single-user long context (64K to 256K+)** on 24 GB to 80 GB GPUs | `llama.cpp` | Pinned wiring patch (`ca123ba76`) | `--oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8 --oasiskv-cap 8` | [`integrations/llamacpp/README.md`](integrations/llamacpp/README.md) |
+| **Multi-user high-concurrency serving** (optional `NEXTN` MTP & cold sparse prefill) | `SGLang` | Anchor installer (`apply_wiring.py`) | `"pcie_quant": "int8"`, `"index_quant": "int8"`, `"quest_alpha": 0.25`, `"successor_cofetch": true` | [`integrations/sglang/README.md`](integrations/sglang/README.md) |
+| **Zero-fork RAM/NVMe prefix caching** on unmodified `vllm serve` | `vLLM V1` | Out-of-tree `KVConnectorBase_V1` plugin | `"cache_mode": "mixed"`, `"pcie_quant": "int8"` (no block index needed) | [`integrations/vllm/README.md`](integrations/vllm/README.md) |
+
+**Choosing precision:**
+
+- **Quality default (`int8` + Quest `alpha = 0.25`):** Recommended starting point for sparse decode in `llama.cpp` and SGLang. In our SGLang H100 logit ablation, `int8` matched uncompressed BF16 runner-up margins (`+13.00` vs `+12.50` nats under matched `SphereIndex` + MTP; `+12.75` exact / `+12.88` clean with `int8` + Quest `alpha = 0.25` + MTP) while halving host RAM and PCIe traffic. Zero-fork vLLM V1 persists host KV formats only (`none`, `int8`, or `wht_int4`) with no Quest or `SphereIndex` block index.
+- **High-compression tier (`wht_int4` + `sphere_int4`, `beta = 0.10`):** Use when host RAM, NVMe capacity, GPU index VRAM (for example 256K on a 24 GB card), or extreme concurrency is the bottleneck. Cuts host KV another `1.97x` (`1.94x` on disk at `D = 128`) and shrinks the GPU index `3.82x` to `136 B/blk`.
+- **Lossless host KV (`none` / BF16):** Available in SGLang and vLLM V1 (`"pcie_quant": "none"`) when host RAM is abundant.
+- **Pure full-attention models (`Qwen3-8B`, Llama-3, 32+ attention layers):** Set `resident_tokens` / `--oasiskv-resident` to `4096` instead of `2048`. See [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md) for full tuning recipes.
+
+---
+
 ## Quickstart
 
 ### `llama.cpp`
+
+Full guide and flag reference: [`integrations/llamacpp/README.md`](integrations/llamacpp/README.md).
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
@@ -33,6 +54,8 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-bench llama-
 ```
 
 ### SGLang
+
+Full guide and wiring details: [`integrations/sglang/README.md`](integrations/sglang/README.md) and [`integrations/sglang/WIRING_PATCH.md`](integrations/sglang/WIRING_PATCH.md).
 
 ```bash
 pip install -e .
@@ -52,10 +75,12 @@ python3 -m sglang.launch_server \
 
 ### vLLM V1 (zero-fork `OKVP1` prefix cache)
 
+Full Mode 1 (zero-fork) and Mode 2 (sparse decode) guide: [`integrations/vllm/README.md`](integrations/vllm/README.md).
+
 ```bash
 pip install -e .
 
-vllm serve Qwen/Qwen3-8B --kv-transfer-config '{
+vllm serve Qwen/Qwen3-8B --no-enable-prefix-caching --kv-transfer-config '{
   "kv_connector": "OasisKVConnector",
   "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
   "kv_role": "kv_both",
@@ -68,8 +93,6 @@ vllm serve Qwen/Qwen3-8B --kv-transfer-config '{
   }
 }'
 ```
-
-*(**Choosing precision:** `int8` host KV + `quest` `alpha = 0.25` is the recommended quality default for sparse decode in `llama.cpp` and SGLang: in our SGLang H100 logit ablation, `int8` matched uncompressed BF16 runner-up margins (`+13.00` vs `+12.50` nats under matched `SphereIndex` + MTP; `+12.75` exact / `+12.88` clean with `int8` + Quest `alpha = 0.25` + MTP) while halving host RAM and PCIe traffic. The zero-fork vLLM V1 plugin persists host KV formats only (`none`, `int8`, or `wht_int4`), with no Quest or SphereIndex block index. In SGLang and vLLM with abundant host RAM, `"pcie_quant": "none"` keeps uncompressed BF16. When host RAM, NVMe, or extreme concurrency is the bottleneck, switch to the high-compression tier (`wht_int4` + `sphere_int4`, `beta = 0.10` for sparse decode, or `"pcie_quant": "wht_int4"` in vLLM), which cuts host KV another `1.97x` and shrinks the GPU index `3.82x` to `136 B/blk`. For deep pure-attention models like `Qwen3-8B`, set `resident_tokens` / `--oasiskv-resident` to `4096`. See [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md) for all flags and tuning recipes.)*
 
 ---
 
@@ -107,20 +130,42 @@ vllm serve Qwen/Qwen3-8B --kv-transfer-config '{
 
 ## Core Components
 
-- **Fixed GPU working set (`W = 2,048` tokens/head default):** Sinks, retrieved sparse blocks, and a local ring sit inside static physical pages so native FlashAttention, FlashInfer, and CUDA graphs run unmodified.
-- **Partial-RoPE radius weight (`alpha = 0.25`):** On native BF16 `Qwen/Qwen3.8-27B` (`D = 256`, 64 RoPE + 192 NoPE), non-rotary box radius averages `2.70x` the midpoint magnitude (`1.898` vs `0.704`). Lowering `alpha` to `0.25` raises per-step Top-8 recall from `29.9%` (unweighted Quest) and `82.5%` (`alpha = 0.50` Eq. 3 sum) to `95.5%` (`93.2%` GQA max) and restores 128K RULER from `0/5` to `5/5`.
-- **`SphereIndex` (`src/oasiskv/sphere_index_cuda.py`):** Randomized Walsh-Hadamard rotated INT4 centroid + FP32 scale + two FP16 subspace radii (`r_rope`, `r_nope`) packed in `136 B/blk` at `D = 256` (`7.53x` smaller than BF16 min/max).
-- **`WHT-INT4` host KV (`src/oasiskv/wht_int4_kv.py`):** Per-vector orthonormal WHT + symmetric 4-bit quantization (`D/2 + 4` bytes per K or V vector), `1.97x` smaller than INT8 (`3.88x` smaller than BF16) at `D = 256` with `<0.5%` decode speed difference.
-- **Best-effort 1-hop successor (`b + 1`) co-fetch (`src/oasiskv/selector.py`):** Propagates each finite eligible block's score one hop forward (`score'[b + 1] = max(score[b + 1], nextafter(score[b], -inf))`) before top-k selection at zero VRAM cost, promoting boundary-straddling induction pairs (`0/30` observed live boundary failures on H100).
-- **Persistent RAM/NVMe prefix caches (`OKVP1` / `OKVS1`) & fused Triton sparse prefill:** Content-addressed SHA-256 block-chained snapshots (including hybrid recurrent state) plus an optional fused Triton block-sparse prefill kernel (`-10.50 s` cold TTFT at 240K on H100).
+- **Fixed GPU working set (`W = 2,048` tokens/head default, [`src/oasiskv/pool.py`](src/oasiskv/pool.py)):** Sinks, retrieved sparse blocks, and a local ring sit inside static physical pages so native FlashAttention, FlashInfer, and CUDA graphs run unmodified.
+- **Partial-RoPE radius weight (`alpha = 0.25`, [`src/oasiskv/selector.py`](src/oasiskv/selector.py)):** On native BF16 `Qwen/Qwen3.8-27B` (`D = 256`, 64 RoPE + 192 NoPE), non-rotary box radius averages `2.70x` the midpoint magnitude (`1.898` vs `0.704`). Lowering `alpha` to `0.25` raises per-step Top-8 recall from `29.9%` (unweighted Quest) and `82.5%` (`alpha = 0.50` Eq. 3 sum) to `95.5%` (`93.2%` GQA max) and restores 128K RULER from `0/5` to `5/5`.
+- **`SphereIndex` ([`src/oasiskv/sphere_index_cuda.py`](src/oasiskv/sphere_index_cuda.py)):** Randomized Walsh-Hadamard rotated INT4 centroid + FP32 scale + two FP16 subspace radii (`r_rope`, `r_nope`) packed in `136 B/blk` at `D = 256` (`7.53x` smaller than BF16 min/max).
+- **`WHT-INT4` host KV ([`src/oasiskv/wht_int4_kv.py`](src/oasiskv/wht_int4_kv.py)):** Per-vector orthonormal WHT + symmetric 4-bit quantization (`D/2 + 4` bytes per K or V vector), `1.97x` smaller than INT8 (`3.88x` smaller than BF16) at `D = 256` with `<0.5%` decode speed difference.
+- **Best-effort 1-hop successor (`b + 1`) co-fetch ([`src/oasiskv/selector.py`](src/oasiskv/selector.py)):** Propagates each finite eligible block's score one hop forward (`score'[b + 1] = max(score[b + 1], nextafter(score[b], -inf))`) before top-k selection at zero VRAM cost, promoting boundary-straddling induction pairs (`0/30` observed live boundary failures on H100).
+- **Persistent RAM/NVMe prefix caches (`OKVP1` / `OKVS1`, [`src/oasiskv/prefix_cache.py`](src/oasiskv/prefix_cache.py)) & fused Triton sparse prefill ([`src/oasiskv/sparse_prefill.py`](src/oasiskv/sparse_prefill.py)):** Content-addressed SHA-256 block-chained snapshots (including hybrid recurrent state) plus an optional fused Triton block-sparse prefill kernel (`-10.50 s` cold TTFT at 240K on H100).
+
+---
+
+## Repository Layout
+
+| Path | What lives here |
+|---|---|
+| [`src/oasiskv/`](src/oasiskv/) | Core Python/CUDA library: config, tiered pool, Quest & `SphereIndex` scorers, `WHT-INT4`, UVA gather, Triton sparse prefill, and `OKVP1` prefix/NVMe cache. |
+| [`integrations/`](integrations/README.md) | Unified engine matrix plus setup guides and wiring scripts for all three engines. |
+| [`integrations/llamacpp/`](integrations/llamacpp/README.md) | Zero-dependency C++17/CUDA core (`oasiskv_ggml.h`, `oasiskv_ggml_cuda.cu`), pinned upstream patch, installer, and standalone CUDA test suite. |
+| [`integrations/sglang/`](integrations/sglang/README.md) | SGLang paged KV pool, coordinator, attention backend, MTP draft ring, exact-anchor `apply_wiring.py`, and hook reference ([`WIRING_PATCH.md`](integrations/sglang/WIRING_PATCH.md)). |
+| [`integrations/vllm/`](integrations/vllm/README.md) | Zero-fork vLLM V1 `OasisKVConnector` (Mode 1) and O(1)-VRAM `OasisVllmAttentionBackend` (Mode 2). |
+| [`docs/`](docs/README.md) | Launch post, technical paper, tuning guide, raw benchmark log, and generated figures. |
+| [`benchmarks/oasiskv/`](benchmarks/oasiskv/README.md) | Live serving benchmarks (`bench_sglang_gpu.py`, `bench_vllm_live.py`, `bench_sparse_prefill.py`), paper evaluation harness (`paper/`), and kernel microbenchmarks. |
+| [`scripts/`](scripts/) | Deterministic figure generators (`generate_oasiskv_charts.py`, `generate_zellige_charts.py`). |
+| [`tests/`](tests/) | CPU and CUDA unit, regression, parity, and release smoke tests. |
 
 ---
 
 ## Tests
 
 ```bash
+# Fast CPU test suite (core, integrations, regressions, release SVGs & vLLM mock)
 pytest tests/ -q
+
+# Standalone llama.cpp C++17 header contract check (no nvcc required)
+make -C integrations/llamacpp host-check
 ```
+
+GPU kernel tests and live serving smoke commands are listed in [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md#4-testing--verification-commands).
 
 ## License
 

@@ -270,7 +270,7 @@ def collect_environment(
     if wiring_diff_path is not None:
         candidate_paths.append(Path(wiring_diff_path))
     else:
-        candidate_paths.extend([Path("integrations/sglang/sglang_wiring.diff"), Path("sglang_wiring.diff")])
+        candidate_paths.extend([Path("integrations/sglang/apply_wiring.py"), Path("apply_wiring.py")])
     for cp in candidate_paths:
         if cp.exists():
             wiring_sha = hashlib.sha256(cp.read_bytes()).hexdigest()

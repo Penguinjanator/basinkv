@@ -327,8 +327,8 @@ struct OasisGgmlLayerState {
 // ============================================================================
 // Intended integration with llama.cpp:
 //   - Allocate one `OasisGgmlPool` covering ONLY the full-attention layers
-//     (`n_full_layers = 10` on Qwen3.6-35B-A3B, `16` on Qwen3.8-27B, `8` on
-//     Inkling-2-Mini). Map model `il -> oasis_layer_idx` via a small lookup table.
+//     (`n_full_layers = 10` on Qwen3.6-35B-A3B, `16` on Qwen3.8-27B, `4` on
+//     Granite-4.0-H-Small). Map model `il -> oasis_layer_idx` via a small lookup table.
 //   - Linear / GDN / Short-Conv / SWA layers stay untouched in `llama_memory_hybrid`.
 //   - Decode loop per full-attention layer `l` (llama.cpp F32 activations):
 //       1) `pool.wait_layer_ready(l, main_stream)`

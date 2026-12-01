@@ -1,6 +1,10 @@
-# OasisKV Tinkering, Testing & Tuning Guide
+# BasinKV Tinkering, Testing & Tuning Guide
 
-Practical guide for running, benchmarking, and tuning our **SGLang**, **vLLM V1**, and **llama.cpp** implementations and extensions of OasisKV (original design: Xiao, Cho, et al., [arXiv:2608.08097](https://arxiv.org/abs/2608.08097)). Every default and tradeoff below is grounded in bare-metal A100-80GB and H100-80GB measurements in [`docs/summaries/benchmark-track-a-oasiskv.md`](summaries/benchmark-track-a-oasiskv.md).
+Practical guide for running, benchmarking, and tuning BasinKV's **SGLang**, **vLLM V1**, and **llama.cpp** implementations and extensions of OasisKV (original design: Xiao, Cho, et al., [arXiv:2608.08097](https://arxiv.org/abs/2608.08097); CLI flags and Python modules keep the `oasiskv` namespace for v0.1 compatibility). Every default and tradeoff below is grounded in bare-metal A100-80GB and H100-80GB measurements in [`docs/summaries/benchmark-track-a-oasiskv.md`](summaries/benchmark-track-a-oasiskv.md).
+
+- **Documentation hub:** [`docs/README.md`](README.md)
+- **Engine integration guides:** [`integrations/README.md`](../integrations/README.md)
+- **Repository overview:** [`README.md`](../README.md)
 
 ---
 

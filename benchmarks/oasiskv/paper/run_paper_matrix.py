@@ -141,7 +141,7 @@ class MatrixConfig:
     mem_fraction_static: float = 0.85
     max_running_requests: int = 16
     # Cell B
-    cross_family_model: str = "Inkling-2-Mini"
+    cross_family_model: str = "ibm-granite/granite-4.0-h-small"
     # Cell C
     longbench_model: str = "Qwen3.6-35B-A3B-UD-Q4_K_M"
     longbench_gguf: str = ""
@@ -856,8 +856,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cell-a-arms", default=",".join(CELL_A_ARMS))
     ap.add_argument("--s2-batch-sizes", default="1,4,8,16")
     ap.add_argument("--s2-context", type=int, default=65_536)
-    ap.add_argument("--cross-family-model", default="Inkling-2-Mini",
-                    help="Exact HF id or local path of the cross-family hybrid (Inkling-2-Mini / Jamba / Nemotron-H)")
+    ap.add_argument("--cross-family-model", default="ibm-granite/granite-4.0-h-small",
+                    help="Exact HF id or local path of the cross-family hybrid (Granite-4.0-H / Jamba / Nemotron-H)")
     ap.add_argument("--longbench-model", default="Qwen3.6-35B-A3B-UD-Q4_K_M")
     ap.add_argument("--longbench-gguf", default="")
     ap.add_argument("--longbench-tokenizer", default="Qwen/Qwen3.6-35B-A3B")

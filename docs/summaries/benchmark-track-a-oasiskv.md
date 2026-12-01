@@ -1,7 +1,7 @@
 # Track A Benchmark Report: Open `OasisKV` + Fused CUDA UVA Gather (`INT8-over-PCIe`)
 
 **Date:** 2026-11-24  
-**Hardware:** Colab **Tesla T4 (14.6 GB VRAM, `sm_75`, 11.51 GB/s PCIe)**, **NVIDIA L4 (22.0 GB VRAM, `sm_89`, 53.0 GB RAM, 11.50 GB/s PCIe)**, and **A100-SXM4-80GB** (`sm_80`, 79.3 GB VRAM, 167.1 GB RAM, 11.49 GB/s PCIe; runner ready for `Qwen3.8-27B` when Colab A100 capacity clears).  
+**Hardware (Stage 1 initial bring-up; see Sections 8.x below for A100-80GB, H100-80GB, and 24 GB L4 serving runs):** **Tesla T4 (14.6 GB VRAM, `sm_75`, 11.51 GB/s PCIe)**, **NVIDIA L4 (22.0 GB VRAM, `sm_89`, 53.0 GB RAM, 11.50 GB/s PCIe)**, and **A100-SXM4-80GB** (`sm_80`, 79.3 GB VRAM, 167.1 GB RAM, 11.49 GB/s PCIe).
 **Implementation:** `src/oasiskv/` (`config.py`, `selector.py`, `pool.py`, `pipeline.py`, `uva_gather.py`) — native FP16/BF16/FP32 CUDA UVA kernels with FP32 INT8 per-token scales, 100% GPU-resident page tables, pre-mapped UVA device pointers, fused single-launch CUDA Delta Selection + Capped LRS Eviction + 128-bit UVA PCIe gather/store, CUDA-graph-safe `append_token_inplace_kernel`, batched ragged multi-request support, and full multi-stream CUDA Graph capture.  
 **Verification:** `tests/test_oasiskv.py` (`14/14` local unit & invariant tests passing, including BF16 `>8.32e6` INT8 scale non-overflow, partial-block flush -> eviction -> CPU re-fetch parity, batched ragged requests, and speculative verification) + `benchmarks/oasiskv/verify_cuda_kernels.py` live on **NVIDIA L4 (`sm_89`)** and **Tesla T4 (`sm_75`)**, cross-vendor audited by Codex Sol (`gpt-6.2-sol`) and Grok 4.7.
 
@@ -209,7 +209,7 @@ All three isolated worktree lanes were merged cleanly into `main`, audited read-
      - Sequential prefill write (1 GiB): **`2,599 MB/s`** (`0.394 s`).
      - `Qwen3.8-27B` random 8 KB reads (`C=4`, 256/step): **`p50 = 5.25 ms`**, `p99 = 13.96 ms` (`43.7K IOPS`, `341 MB/s`).
      - End-to-end 3-tier (`HBM L1 -> DRAM L2 -> NVMe L3`, `split_scales`): 95% DRAM L2 hit rate cut L3->L2 staging p50 **9.1x** (`19.73 -> 2.16 ms`, `p99 = 3.79 ms`) and E2E p99 **13.1x** (`139.68 -> 10.69 ms`).
-3. **Lane 4a — Quest Index Compression, WHT Falsification & Lazy Host Pool (`src/oasiskv/`, `docs/summaries/analysis-oasiskv-index-compression.md`):**
+3. **Lane 4a — Quest Index Compression, WHT Falsification & Lazy Host Pool (`src/oasiskv/`):**
    - `index_quant="int8"` (floor `k_min`, ceil `k_max`, FP32 pre-scaled scoring) cuts 256K Quest index VRAM **~2x** (`1,024 MB -> 520 MB` on `Qwen3.8-27B`) with zero recall loss (`0.977` vs `0.977` on 8B; `0.833` vs `0.828` on 27B).
    - `block_size=32` cuts another 2x (`260 MB`) at a 5–11 point recall cost (`0.828 -> 0.714`).
    - **Theory T2 (WHT before Quest indexing) falsified:** WHT smears sparse channel energy across all dims, loosening Quest's axis-aligned bounding box and collapsing needle recall from `0.97 -> 0.33`.

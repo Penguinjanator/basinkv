@@ -1,19 +1,29 @@
+# Python / bytecode / packaging
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-*.o
-*.a
+*.egg-info/
+.eggs/
 build/
 dist/
-*.egg-info/
 .venv/
+venv/
+
+# Test & lint caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+
+# C/C++ / CUDA build artifacts
+*.o
+*.so
+*.a
+*.out
+integrations/llamacpp/test_oasiskv_ggml
+
+# Local benchmark / cache scratch outputs
+*.okvp1
+*.okvs1
 .DS_Store
-*.log
-*.tmp
-*.bak
-.env
-.env.*

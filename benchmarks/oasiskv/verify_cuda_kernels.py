@@ -1,6 +1,6 @@
 """Direct CUDA kernel & multi-stream CUDA Graph verification suite for OasisKV.
 
-Runs on any NVIDIA GPU (e.g. via `python scripts/run_on_colab.py benchmarks/oasiskv/verify_cuda_kernels.py --gpu T4`).
+Runs directly on any NVIDIA GPU (`python3 benchmarks/oasiskv/verify_cuda_kernels.py`).
 Verifies:
   1. `uva_store_block_raw` & `uva_store_block_int8_fp16` (including near-zero scale non-underflow)
      + eviction + `uva_gather` round-trip parity
