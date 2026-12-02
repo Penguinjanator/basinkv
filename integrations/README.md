@@ -19,18 +19,19 @@ This directory houses BasinKV's three serving engine integrations, all sharing t
 
 | Capability | [`integrations/llamacpp/`](llamacpp/README.md) | [`integrations/sglang/`](sglang/README.md) | [`integrations/vllm/`](vllm/README.md) Mode 1 (`OasisKVConnector`) | [`integrations/vllm/`](vllm/README.md) Mode 2 (`OasisVllmAttentionBackend`) |
 |---|---|---|---|---|
-| **Upstream fork / patch required?** | Yes: pinned `llamacpp_wiring.patch` (`ca123ba76`) | Yes: exact-anchor `apply_wiring.py` (`a3f0bff5`) | **None (zero-fork plugin, vLLM V1 v0.8+, verified v0.19.1)** | Minimal 3-hook V1 patch (documented in `vllm/README.md`) |
+| **Upstream fork / patch required?** | Yes: pinned `llamacpp_wiring.patch` (`ca123ba76`) | Yes: exact-anchor `apply_wiring.py` (`a3f0bff5`) | **None (zero-fork plugin, vLLM V1 v0.8+, verified v0.19.1 & v0.34.0)** | Minimal 3-hook V1 patch (documented in `vllm/README.md`) |
 | **O(1) GPU KV VRAM (`W`-page cap)** | Yes (contiguous hot slab, unmodified `ggml_flash_attn_ext`) | Yes (`OasisMHATokenToKVPool`, FlashInfer HND TC) | No (uses vLLM GPU pool; offloads prefix cache to RAM/NVMe) | Yes (reuses `OasisMHATokenToKVPool` + FlashInfer HND) |
-| **`cache_mode` (`off \| ram \| nvme \| mixed`)** | All 4 (`OKVS1` prompt cache + O(1) fast-save) | All 4 (`OKVP1` + block sub-prefix + session spill) | All 4 (`OKVP1` + TP/PP per-rank dirs + cross-process rescan) | All 4 (`OKVP1` + Tier-3 `spill_session` / `restore_session`) |
+| **`cache_mode` (`off \| ram \| nvme \| mixed`)** | All 4 (`OKVS1` v3 prompt cache + O(1) fast-save) | All 4 (`OKVP1` + block sub-prefix + session spill) | All 4 (`OKVP1` + HMA `g0..gN` + TP/PP read-only observer rescan) | All 4 (`OKVP1` + Tier-3 `spill_session` / `restore_session`) |
 | **`pcie_quant` (`none \| int8 \| wht_int4`)** | `int8`, `wht_int4` (`--oasiskv-kv-quant`) | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` |
 | **Block index (`quest` / `sphere`)** | Native CUDA (`--oasiskv-index quest` default, or `sphere --oasiskv-beta 0.10`) | Fused CUDA (`index_quant="int8"` + `quest_alpha=0.25`, or `"sphere_int4"`) | N/A (dense GPU decode; host KV format only) | Fused CUDA (`index_quant="int8"` or `"sphere_int4"`) |
-| **Hybrid GDN/Mamba + Full-Attn** | Yes (`llama_memory_hybrid` untouched `mem_recr`) | Yes (`HybridLinearKVPool` + `HybridLinearAttnBackend`) | Single KV group only (rejects multi-group HMA explicitly) | Single KV group (extensible via `HybridLinear` router) |
-| **SWA Hybrids & `D = 512` (Gemma 4 31B/26B-A4B, Gemma 2/3, gpt-oss)** | Yes (`llama_kv_cache_iswa`, shared `ne[2]=1` mask, `D = 512` Quest/Sphere/WHT-INT4) | Yes (`SWAKVPool`, `OasisSWATokenToKVPoolAllocator`, `scaling=1.0`, `logit_cap`, `sinks`, `D = 512`) | Planned (vLLM HMA multi-group support) | Planned (vLLM HMA multi-group support) |
-| **Looped ShortConv + SWA + Rel-Bias (Inkling 2 Mini)** | Yes (`llama_memory_hybrid_iswa_rel`, `hot_rel_pos`, auto `local_blocks >= 65`) | Yes (`InklingShortConvHybridAttnBackend` + `rel_bias`, auto `local_blocks >= 65`) | N/A | N/A |
+| **Hybrid GDN/Mamba + Full-Attn** | Yes (`llama_memory_hybrid` untouched `mem_recr`) | Yes (`HybridLinearKVPool` + `HybridLinearAttnBackend`) | Planned (Recurrent HMA rejected cleanly at init) | Single KV group (extensible via `HybridLinear` router) |
+| **SWA Hybrids & `D = 512` (Gemma 4 31B/26B-A4B, Gemma 2/3, gpt-oss)** | Yes (Live-Verified; `llama_kv_cache_iswa`, shared `ne[2]=1` mask, `D = 512` Quest/Sphere/WHT-INT4) | Yes (Live-Verified; `SWAKVPool`, `OasisSWATokenToKVPoolAllocator`, `scaling=1.0`, `logit_cap`, `sinks`, `D = 512`) | Yes (Live-Verified `SupportsHMA` on `v0.34.0`: `Gemma 3 4B`, `Gemma 4 26B-A4B`, 4D `[B, H, N, C]` views) | Yes (SWA, `sinks`, `logits_soft_cap`, `D = 512`, `scaling = 1.0`, `layer_id_map`, 4D SWA unpacking) |
+| **Shared-KV Tail Layers (`Gemma 4 E4B/E2B`)** | Yes (Live-Verified on `E4B`; `layer_kv_source` aliasing + `OKVS1` v3) | Yes (Live-Verified on `E4B`; deduplicated `layer_kv_source` aliasing) | Architecturally Supported (`SupportsHMA`) | Planned |
+| **Looped ShortConv + SWA + Rel-Bias (Inkling 2 Mini)** | Yes (Live-Verified; `llama_memory_hybrid_iswa_rel`, `hot_rel_pos`, auto `local_blocks >= 65`) | Wired & Kernel-Tested (`InklingShortConvHybridAttnBackend` + `rel_bias`, auto `local_blocks >= 65`) | N/A | N/A |
 | **MTP / Speculative Decoding** | Rejected explicitly (`--oasiskv`) | Yes: Hybrid `NEXTN` MTP + Static Draft Ring + FlashInfer verify | Supported by upstream vLLM | Planned (follows SGLang verify path) |
-| **CUDA Graphs** | Full decode CUDA graphs (`use_uva_ == true`, 0 invalidations) | Full decode + verify CUDA graphs | `PIECEWISE` (`requires_piecewise_for_cudagraph() == True`) | `UNIFORM_SINGLE_TOKEN_DECODE` (static metadata buffers) |
+| **CUDA Graphs** | Full decode CUDA graphs (`use_uva_ == true`, 0 invalidations) | Full decode + verify CUDA graphs | `PIECEWISE` (`requires_piecewise_for_cudagraph() == True`) | `UNIFORM_SINGLE_TOKEN_DECODE` (full layers; `NEVER` on SWA) |
 | **Multi-User Concurrency** | Single-sequence (`-np 1`) | Full batched ragged serving (`B = 16 x 64K = 1.024M` verified) | Full vLLM V1 continuous batching + TP/PP | Full vLLM V1 continuous batching |
-| **Verified Test Coverage** | 18/18 CUDA tests (`test_oasiskv_ggml.cu`) + live `llama-server` (L4 & A100) | Full A100/H100 CUDA suite + live `sglang.Engine` | 44/44 unit tests + **6/6 live A100 `vllm serve`** (`bench_vllm_live.py`, see [benchmark log](../docs/summaries/benchmark-track-a-oasiskv.md)) | Included in `test_vllm_oasiskv.py` + `bench_vllm_live.py --mock` |
+| **Verified Test Coverage** | 19/19 CUDA tests (`test_oasiskv_ggml.cu`) + live `llama-server` (L4 & A100) | Full A100/H100 CUDA suite + live `sglang.Engine` | 105/105 unit tests + live A100 `vllm serve` (`v0.19.1` & `v0.34.0` HMA) | Included in `test_vllm_oasiskv.py` + `bench_vllm_live.py --mock` |
 
 ---
 
@@ -76,7 +77,7 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-cli llama-bench llama-ser
 ### Upstream PR Packaging Checklist (`ggml-org/llama.cpp`)
 
 1. **Zero external deps & zero warnings:** `oasiskv_ggml.h` + `oasiskv_ggml_cuda.cu` have zero PyTorch/CUB/Thrust/cuBLAS dependencies and compile with `-Wall -Wextra` at 0 warnings on CUDA and `-DGGML_CUDA=OFF` CPU builds.
-2. **Default-OFF isolation:** Keep `--oasiskv` default OFF so unmodified `llama.cpp` paths have zero overhead; all unsupported topologies (multi-seq `n_seq_max > 1`, shared-KV layers such as Gemma 4 E2B/E4B, MLA, DSA, MTP) fail loudly at init.
+2. **Default-OFF isolation:** Keep `--oasiskv` default OFF so unmodified `llama.cpp` paths have zero overhead; unsupported topologies (multi-seq `n_seq_max > 1`, MLA, DSA, MTP) fail loudly at init.
 3. **Standalone verification artifact:** Include `make ARCH=sm_80 test` (`integrations/llamacpp/test_oasiskv_ggml.cu`) and `llama-bench` parity commands in the PR description.
 4. **Refresh patch on rebase:** After rebasing `/tmp/llama.cpp` to a newer upstream commit, regenerate `integrations/llamacpp/llamacpp_wiring.patch` (excluding `oasiskv_ggml.*`) and update `PINNED_COMMIT` in `apply_llamacpp_wiring.py`.
 

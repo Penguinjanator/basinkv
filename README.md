@@ -104,10 +104,10 @@ Full architectural compatibility matrix and live-verified checkpoints across all
 | Model family | Examples | `llama.cpp` | `SGLang` | `vLLM V1` |
 |---|---|---|---|---|
 | **Dense GQA / MHA** (`D in {64..512}`) | `Qwen3-8B`, `Llama-3.1/3.3`, `Mistral`, `Phi-4` | Yes | Yes | Yes |
-| **Recurrent + Full-Attn Hybrids** | `Qwen3.5/3.6/3.8` (GDN), `Granite-4.0-H`, `Nemotron-H`, `Jamba`, `Falcon-H1` | Yes | Yes | Planned (HMA) |
-| **SWA + Full-Attn Hybrids (`D <= 512`)** | `Gemma 4 31B / 26B-A4B` (`D = 512`, `scaling = 1.0`), `Gemma 2/3` (`logit_cap`), `gpt-oss 20B/120B` (`sinks`) | Yes | Yes (`cache_mode = "off"`) | Planned (HMA) |
-| **Shared-KV Tail Layers (`num_kv_shared_layers > 0`)** | `Gemma 4 E4B / E2B`, `Gemma 3n` | Yes (Live-Verified on `E4B`) | Planned | Planned |
-| **Looped ShortConv + SWA + Rel-Bias** | `Inkling 2 Mini` (`D = 128`, `rel_extent = 1024`, auto `local_blocks >= 65`) | Yes | Yes (`cache_mode = "off"`) | Planned |
+| **Recurrent + Full-Attn Hybrids** | `Qwen3.5/3.6/3.8` (GDN), `Granite-4.0-H`, `Nemotron-H`, `Jamba`, `Falcon-H1` | Yes | Yes | Planned (Recurrent HMA) |
+| **SWA + Full-Attn Hybrids (`D <= 512`)** | `Gemma 4 31B / 26B-A4B` (`D = 512`, `scaling = 1.0`), `Gemma 2/3` (`logit_cap`), `gpt-oss 20B/120B` (`sinks`) | Yes (Live-Verified) | Yes (Live-Verified, `cache_mode = "off"`) | Yes (Live-Verified `SupportsHMA` on `v0.34.0`) |
+| **Shared-KV Tail Layers (`num_kv_shared_layers > 0`)** | `Gemma 4 E4B / E2B`, `Gemma 3n` | Yes (Live-Verified on `E4B`) | Yes (Live-Verified on `E4B`) | Architecturally Supported (`SupportsHMA`) |
+| **Looped ShortConv + SWA + Rel-Bias** | `Inkling 2 Mini` (`D = 128`, `rel_extent = 1024`, auto `local_blocks >= 65`) | Yes (Live-Verified) | Wired & Kernel-Tested (`cache_mode = "off"`) | Planned |
 | **Multi-Head Latent Attention (MLA)** | `DeepSeek-V3/R1`, `GLM-5`, `Kimi K2` | Rejected cleanly | Rejected cleanly | Rejected cleanly |
 
 ---
@@ -127,8 +127,10 @@ Full architectural compatibility matrix and live-verified checkpoints across all
 | **llama.cpp** `Inkling 2 Mini` Q4_K_M (looped + SWA) @ 64K / 128K | A100-SXM4-80GB | 59.39 tok/s @ 64K | **64.36 tok/s (1.08x)** @ 64K; **1.07x** @ 128K | 100% short parity; 35K passkey: **PASS** (both tiers) |
 | **SGLang** `Qwen3.8-27B` BF16, `B = 16 x 64K` (1.02M tok) | 1x A100-80GB | OOM w/ MTP (~97 no-MTP cap) | **581.4 tok/s** w/ native MTP, `18.13 GB` free | **16/16** unique passkeys |
 | **SGLang** `Qwen3.8-27B-FP8`, `B = 16 x 64K` (1.02M tok) | 1x H100-80GB | 358.0 tok/s FP8 KV (`264.8 s`) / 33.9 BF16 KV | **470.4 tok/s (1.31x)**, `130.3 s` wall (**2.03x** vs FP8 KV) | **16/16** passkeys; 5/5 64K RULER |
-| **SGLang** cold block-sparse prefill @ 240K | 1x H100-80GB | 43.88 s dense streaming TTFT | **33.38 s (-10.50 s)** via fused Triton + UVA gather | **40/40** RULER fields (64K to 240K) |
-| **vLLM V1** zero-fork `OKVP1` prefix cache (`Qwen3-8B`) | A100-80GB PCIe | 961.4 ms repeated request | **456.5 ms** RAM / **702.4 ms** NVMe (`728.4 ms` post-restart) | `1.94x` smaller on disk vs INT8 |
+| **SGLang** cold block-sparse prefill @ 240K | 1x H100-80GB | 43.88 s dense streaming TTFT | **33.38 s (-10.50 s)** via fused Triton + UVA gather (`D = 64..512`) | **40/40** RULER fields (64K to 240K) |
+| **SGLang** SWA + Shared-KV hybrids (`Gemma 4 26B-A4B`, `Gemma 4 E4B`, `Gemma 3 27B`, `gpt-oss 20B`) | 1x A100-80GB | Stock baseline | **`82.95 t/s`** (`26B-A4B`), **`72.22 t/s`** (`E4B` Shared-KV), **`24.75 t/s`** (`Gemma 3 27B`) | 100% exact short parity & 28K passkeys: **PASS** (4/4 models) |
+| **vLLM V1** zero-fork `OKVP1` prefix cache (`Qwen3-8B`, `v0.19.1`) | A100-80GB PCIe | 961.4 ms repeated request | **456.5 ms** RAM / **702.4 ms** NVMe (`728.4 ms` post-restart) | `1.94x` smaller on disk vs INT8 |
+| **vLLM V1** zero-fork `SupportsHMA` (`Gemma 4 26B-A4B`, `Gemma 3 4B`, `v0.34.0`) | A100-SXM4-80GB | `3.26 s` (`26B-A4B`) / `2.52 s` (`3-4B`) cold | **`0.85 s` warm (`3.84x`)** / **`0.69 s` restart (`wht_int4`, `736 MB`)**; **`0.61 s` (`4.14x`)** on `3-4B` | 4/4 passkeys **PASS** per tier; `1.97x` smaller on disk (`wht_int4` vs `int8`) |
 
 ### Single-user decode (`llama.cpp`)
 
