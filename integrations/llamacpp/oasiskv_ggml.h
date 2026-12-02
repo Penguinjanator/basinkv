@@ -182,7 +182,40 @@ struct OasisGgmlConfig {
     std::vector<uint64_t> layer_retrieval_head_masks;
     int32_t               local_only_window = 0;
 
+    // Optional shared-KV tail layer mapping (e.g. Gemma 4 E2B/E4B, Gemma 3n):
+    // - Empty => every layer owns its host KV cold pool and GPU block index.
+    // - Non-empty => length must equal `n_full_layers`.
+    //   * `layer_kv_source[l] == l`: layer `l` owns its host cold pool & block index.
+    //   * `0 <= layer_kv_source[l] < l` (pointing to an owner): layer `l` aliases
+    //     the owner's host cold pool & block index while maintaining its own GPU hot slab
+    //     and independent sparse top-k selection driven by its own query tensor.
+    // - Stream ordering contract: within each forward step, the owner layer (`src`) and its
+    //   dependent shared layers (`l > src`) must execute on the same CUDA `main_stream` (with
+    //   owner before dependents), or be externally synchronized between owner and dependent calls.
+    std::vector<int32_t>  layer_kv_source;
+
     // Derived geometry helpers
+    int32_t kv_source_layer(int32_t l) const noexcept {
+        if (layer_kv_source.empty()) {
+            return l;
+        }
+        return (l >= 0 && l < static_cast<int32_t>(layer_kv_source.size())) ? layer_kv_source[static_cast<size_t>(l)] : l;
+    }
+    bool is_shared_layer(int32_t l) const noexcept {
+        return kv_source_layer(l) != l;
+    }
+    int32_t n_kv_owner_layers() const noexcept {
+        if (layer_kv_source.empty()) {
+            return n_full_layers;
+        }
+        int32_t cnt = 0;
+        for (int32_t l = 0; l < n_full_layers && l < static_cast<int32_t>(layer_kv_source.size()); ++l) {
+            if (layer_kv_source[static_cast<size_t>(l)] == l) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
     bool has_per_head_mask() const noexcept {
         return !layer_retrieval_head_masks.empty();
     }
@@ -340,6 +373,7 @@ struct OasisGgmlLayerState {
     int32_t  seq_len             = 0;
     int32_t  flushed_blks        = 0;  // Count of full blocks [0, flushed_blks) already flushed & indexed
     int64_t  step                = 0;
+    int32_t  kv_source_layer     = -1; // == layer index if owning host/index; else owner layer index (< layer)
     uint64_t retrieval_head_mask = ~0ULL;  // Per-layer 2-group bitmask (bit h = 1 retrieval, 0 local-only)
     bool     lookahead_pending   = false;
     bool     device_state_dirty  = false;
@@ -614,6 +648,8 @@ public:
     }
     const float* wht_signs_dev() const noexcept { return d_wht_signs_; }
     const OasisGgmlConfig& config() const noexcept { return cfg_; }
+    bool is_shared_layer(int32_t layer) const noexcept { return cfg_.is_shared_layer(layer); }
+    int32_t kv_source_layer(int32_t layer) const noexcept { return cfg_.kv_source_layer(layer); }
     const OasisGgmlLayerState& layer_state(int32_t layer) const { return layers_[static_cast<size_t>(layer)]; }
     cudaStream_t background_stream() const noexcept { return bg_stream_; }
     OasisGgmlMemoryFootprint memory_footprint() const noexcept;

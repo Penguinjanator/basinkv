@@ -2944,6 +2944,224 @@ __global__ void append_decode_token_dynamic_kernel(
 }
 
 // ----------------------------------------------------------------------------
+// 5b. Shared-KV Tail Layer Kernels (Gemma 4 E2B/E4B, Gemma 3n):
+//     Shared layers alias the owner's host cold pool & block index while
+//     maintaining their own GPU hot slab and independent sparse selection.
+// ----------------------------------------------------------------------------
+// Grid: (H_kv), Block: 256 — Ring rotate + zero new_slot + page-table rebind
+// WITHOUT flushing to host or sealing index (already done by owner layer).
+template <typename F>
+__global__ void rotate_zero_rebind_shared_kernel(
+    F* __restrict__ hot_k,
+    F* __restrict__ hot_v,
+    int32_t* __restrict__ gpu_to_cpu,         // [H_kv, W]
+    int32_t* __restrict__ cpu_to_gpu,         // [H_kv, M]
+    int64_t* __restrict__ last_selected_step, // [H_kv, W]
+    int32_t H_kv,
+    int32_t W,
+    int32_t M,
+    int32_t B,
+    int32_t D,
+    int32_t max_seq_len,
+    int32_t sink_blocks,
+    int32_t local_blocks,
+    int32_t lstart,
+    int64_t hot_head_stride,
+    int64_t hot_slot_stride,
+    int64_t hot_tok_stride,
+    int32_t prev_slot,
+    int32_t prev_blk,
+    int32_t ring_slot,
+    int32_t new_slot,
+    int32_t new_blk,
+    int64_t step,
+    const int32_t* __restrict__ d_seq_len_ptr,
+    const int64_t* __restrict__ d_step_ptr,
+    uint64_t retrieval_head_mask,
+    int32_t local_only_blocks
+) {
+    int32_t h = static_cast<int32_t>(blockIdx.x);
+    if (h >= H_kv) return;
+
+    const bool is_ret = is_retrieval_head(retrieval_head_mask, h);
+    const int32_t head_local_blocks = is_ret ? local_blocks : local_only_blocks;
+    const int32_t head_lstart = is_ret ? lstart : (W - head_local_blocks);
+
+    if (d_seq_len_ptr != nullptr) {
+        int32_t pos = *d_seq_len_ptr;
+        if (pos <= 0 || pos >= max_seq_len) return;
+        int32_t dyn_blk = pos / B;
+        if (pos != dyn_blk * B) return;
+        new_blk = dyn_blk;
+        prev_blk = dyn_blk - 1;
+        new_slot = (new_blk < sink_blocks) ? new_blk : (W - 1);
+        if (prev_blk < sink_blocks) {
+            prev_slot = prev_blk;
+            ring_slot = -1;
+        } else {
+            prev_slot = W - 1;
+            ring_slot = (head_local_blocks > 1)
+                ? (head_lstart + ((prev_blk - sink_blocks) % (head_local_blocks - 1)))
+                : -1;
+        }
+        if (d_step_ptr != nullptr) step = *d_step_ptr;
+    } else if (!is_ret && ring_slot >= 0 && prev_blk >= sink_blocks) {
+        ring_slot = (head_local_blocks > 1)
+            ? (head_lstart + ((prev_blk - sink_blocks) % (head_local_blocks - 1)))
+            : -1;
+    }
+
+    int tid = threadIdx.x;
+    int64_t block_elems = static_cast<int64_t>(B) * D;
+    int64_t head_base = static_cast<int64_t>(h) * hot_head_stride;
+
+    // Copy prev_slot -> ring_slot (if rotating into local ring)
+    if (ring_slot >= 0 && ring_slot < W &&
+        prev_slot >= 0 && prev_slot < W &&
+        ring_slot != prev_slot) {
+        int64_t src_base = head_base + static_cast<int64_t>(prev_slot) * hot_slot_stride;
+        int64_t dst_base = head_base + static_cast<int64_t>(ring_slot) * hot_slot_stride;
+        for (int64_t idx = tid; idx < block_elems; idx += 256) {
+            int64_t t = idx / D;
+            int64_t d = idx - t * D;
+            int64_t off = t * hot_tok_stride + d;
+            hot_k[dst_base + off] = hot_k[src_base + off];
+            hot_v[dst_base + off] = hot_v[src_base + off];
+        }
+    }
+
+    __syncthreads();
+
+    // Zero new_slot
+    if (new_slot >= 0 && new_slot < W) {
+        int64_t dst_base = head_base + static_cast<int64_t>(new_slot) * hot_slot_stride;
+        F zf = from_f32<F>(0.0f);
+        for (int64_t idx = tid; idx < block_elems; idx += 256) {
+            int64_t t = idx / D;
+            int64_t d = idx - t * D;
+            int64_t off = t * hot_tok_stride + d;
+            hot_k[dst_base + off] = zf;
+            hot_v[dst_base + off] = zf;
+        }
+    }
+
+    // In-place page-table rebind
+    if (tid == 0) {
+        int32_t* g2c = gpu_to_cpu + static_cast<int64_t>(h) * W;
+        int32_t* c2g = cpu_to_gpu + static_cast<int64_t>(h) * M;
+        int64_t* lrs = last_selected_step + static_cast<int64_t>(h) * W;
+        if (ring_slot >= 0 && ring_slot < W && prev_blk >= 0 && prev_blk < M) {
+            rebind_slot_one_head(g2c, c2g, W, M, ring_slot, prev_blk);
+            lrs[ring_slot] = step;
+        }
+        if (new_slot >= 0 && new_slot < W && new_blk >= 0 && new_blk < M) {
+            rebind_slot_one_head(g2c, c2g, W, M, new_slot, new_blk);
+            lrs[new_slot] = step;
+        }
+    }
+}
+
+// Copy single newly appended decode token from owner's hot_k/hot_v into shared layer's hot_k/hot_v.
+template <typename HOT_T>
+__global__ void append_decode_token_shared_kernel(
+    HOT_T* __restrict__ hot_k,
+    HOT_T* __restrict__ hot_v,
+    const HOT_T* __restrict__ src_hot_k,
+    const HOT_T* __restrict__ src_hot_v,
+    int32_t* __restrict__ gpu_to_cpu,
+    int32_t* __restrict__ cpu_to_gpu,
+    int64_t* __restrict__ last_selected_step,
+    int32_t H_kv,
+    int32_t W,
+    int32_t M,
+    int32_t D,
+    int64_t hot_head_stride,
+    int64_t hot_slot_stride,
+    int64_t hot_tok_stride,
+    int32_t blk,
+    int32_t off,
+    int32_t dst_slot,
+    int64_t step
+) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(H_kv) * D;
+    if (idx >= total) return;
+
+    int32_t h = static_cast<int32_t>(idx / D);
+    int32_t d = static_cast<int32_t>(idx - static_cast<int64_t>(h) * D);
+
+    int64_t elem_off = static_cast<int64_t>(h) * hot_head_stride +
+                       static_cast<int64_t>(dst_slot) * hot_slot_stride +
+                       static_cast<int64_t>(off) * hot_tok_stride + d;
+    hot_k[elem_off] = src_hot_k[elem_off];
+    hot_v[elem_off] = src_hot_v[elem_off];
+
+    if (off == 0 && d == 0) {
+        int32_t* g2c = gpu_to_cpu + static_cast<int64_t>(h) * W;
+        int32_t* c2g = cpu_to_gpu + static_cast<int64_t>(h) * M;
+        rebind_slot_one_head(g2c, c2g, W, M, dst_slot, blk);
+        last_selected_step[static_cast<int64_t>(h) * W + dst_slot] = step;
+    }
+}
+
+// Single-CTA CUDA-graph-safe shared-layer decode append: mirrors owner's token at `dst_slot, off`
+// and advances `*d_seq_len = pos + 1` after __syncthreads().
+template <typename HOT_T>
+__global__ void append_decode_token_shared_dynamic_kernel(
+    HOT_T* __restrict__ hot_k,
+    HOT_T* __restrict__ hot_v,
+    const HOT_T* __restrict__ src_hot_k,
+    const HOT_T* __restrict__ src_hot_v,
+    int32_t* __restrict__ gpu_to_cpu,
+    int32_t* __restrict__ cpu_to_gpu,
+    int64_t* __restrict__ last_selected_step,
+    int32_t* __restrict__ d_seq_len,
+    const int64_t* __restrict__ d_step,
+    int32_t H_kv,
+    int32_t W,
+    int32_t M,
+    int32_t B,
+    int32_t D,
+    int32_t max_seq_len,
+    int32_t sink_blocks,
+    int64_t hot_head_stride,
+    int64_t hot_slot_stride,
+    int64_t hot_tok_stride
+) {
+    int32_t pos = *d_seq_len;
+    if (pos < 0 || pos >= max_seq_len) return;
+    int64_t step = (d_step != nullptr) ? (*d_step) : 0;
+
+    int32_t blk = pos / B;
+    int32_t off = pos - blk * B;
+    int32_t dst_slot = (blk < sink_blocks) ? blk : (W - 1);
+    int64_t total = static_cast<int64_t>(H_kv) * D;
+
+    for (int64_t idx = static_cast<int64_t>(threadIdx.x); idx < total; idx += static_cast<int64_t>(blockDim.x)) {
+        int32_t h = static_cast<int32_t>(idx / D);
+        int32_t d = static_cast<int32_t>(idx - static_cast<int64_t>(h) * D);
+
+        int64_t elem_off = static_cast<int64_t>(h) * hot_head_stride +
+                           static_cast<int64_t>(dst_slot) * hot_slot_stride +
+                           static_cast<int64_t>(off) * hot_tok_stride + d;
+        hot_k[elem_off] = src_hot_k[elem_off];
+        hot_v[elem_off] = src_hot_v[elem_off];
+
+        if (off == 0 && d == 0) {
+            int32_t* g2c = gpu_to_cpu + static_cast<int64_t>(h) * W;
+            int32_t* c2g = cpu_to_gpu + static_cast<int64_t>(h) * M;
+            rebind_slot_one_head(g2c, c2g, W, M, dst_slot, blk);
+            last_selected_step[static_cast<int64_t>(h) * W + dst_slot] = step;
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *d_seq_len = pos + 1;
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 6. Prefill Helpers: Partial Block Append, Full Block Quant+Index, Hot-Slab Sync
 //    All support IN_T in {HOT_T, float} (native llama.cpp F32 prefill tensors).
 // ----------------------------------------------------------------------------
@@ -5151,6 +5369,29 @@ inline bool validate_config(const OasisGgmlConfig& cfg, std::string& err) {
         err = "local_only_window must be >= 0";
         return false;
     }
+    if (!cfg.layer_kv_source.empty()) {
+        if (static_cast<int32_t>(cfg.layer_kv_source.size()) != cfg.n_full_layers) {
+            err = "layer_kv_source must be empty or have length n_full_layers";
+            return false;
+        }
+        for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+            const int32_t src = cfg.layer_kv_source[static_cast<size_t>(l)];
+            if (src < 0 || src > l) {
+                err = "layer_kv_source[l] must satisfy 0 <= src <= l";
+                return false;
+            }
+            if (cfg.layer_kv_source[static_cast<size_t>(src)] != src) {
+                err = "layer_kv_source cannot chain shared layers (source must own its KV)";
+                return false;
+            }
+            if (!cfg.layer_retrieval_head_masks.empty() && src != l &&
+                cfg.layer_retrieval_head_masks[static_cast<size_t>(l)] !=
+                    cfg.layer_retrieval_head_masks[static_cast<size_t>(src)]) {
+                err = "shared KV layer must share its source layer's retrieval_head_mask";
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -5195,6 +5436,7 @@ void OasisGgmlPool::generate_wht_signs(int32_t head_dim, uint64_t seed, std::vec
 OasisGgmlMemoryFootprint OasisGgmlPool::estimate_memory_footprint(const OasisGgmlConfig& cfg) noexcept {
     OasisGgmlMemoryFootprint fp{};
     const size_t L = static_cast<size_t>(std::max<int32_t>(0, cfg.n_full_layers));
+    const size_t L_own = static_cast<size_t>(std::max<int32_t>(0, cfg.n_kv_owner_layers()));
     const size_t H_q = static_cast<size_t>(std::max<int32_t>(0, cfg.n_head_q));
     const size_t H_kv = static_cast<size_t>(std::max<int32_t>(0, cfg.n_head_kv));
     const size_t D = static_cast<size_t>(std::max<int32_t>(0, cfg.head_dim));
@@ -5209,24 +5451,23 @@ OasisGgmlMemoryFootprint OasisGgmlPool::estimate_memory_footprint(const OasisGgm
     const bool need_wht_signs = is_sphere || is_wht4;
     const size_t host_kv_dim = static_cast<size_t>(std::max<int32_t>(0, cfg.host_kv_dim()));
 
-    // GPU hot KV slab: K + V in F16/BF16 (2 bytes)
+    // GPU hot KV slab: K + V in F16/BF16 (2 bytes) — allocated per logical layer (including shared layers)
     fp.gpu_hot_kv_bytes = L * 2u * H_kv * W * B * D * 2u;
 
-    // GPU index:
+    // GPU index: allocated only for KV-owning layers (shared layers alias their owner's index)
     //   - Quest INT8   : k_min + k_max (int8) + 2x FP32 scales  = (2*D + 8) B/block
     //   - SphereIndex  : packed INT4 (D/2) + FP32 scale + 2x FP16 radii = (D/2 + 8) B/block
     if (is_sphere) {
-        fp.gpu_index_bytes = L * H_kv * M * ((D / 2u) * sizeof(uint8_t) +
-                                             sizeof(float) +
-                                             2u * sizeof(uint16_t));
+        fp.gpu_index_bytes = L_own * H_kv * M * ((D / 2u) * sizeof(uint8_t) +
+                                                 sizeof(float) +
+                                                 2u * sizeof(uint16_t));
     } else {
-        fp.gpu_index_bytes = L * (2u * H_kv * M * D * sizeof(int8_t) +
-                                  2u * H_kv * M * sizeof(float));
+        fp.gpu_index_bytes = L_own * (2u * H_kv * M * D * sizeof(int8_t) +
+                                      2u * H_kv * M * sizeof(float));
     }
 
-    // GPU metadata per layer + shared score scratch (+ shared WHT signs for SphereIndex or WHT-INT4)
+    // GPU metadata per layer + owner-only open-tail extrema + shared score scratch
     size_t per_layer_meta =
-        (is_sphere ? 0u : (2u * H_kv * D * sizeof(float))) + // tail_k_min, tail_k_max (Quest only)
         sizeof(int32_t) + sizeof(int64_t) +             // d_seq_len, d_step
         H_kv * W * sizeof(int32_t) +                    // gpu_to_cpu
         H_kv * M * sizeof(int32_t) +                    // cpu_to_gpu
@@ -5243,13 +5484,14 @@ OasisGgmlMemoryFootprint OasisGgmlPool::estimate_memory_footprint(const OasisGgm
     if (cfg.n_relative_extent > 0) {
         per_layer_meta += W * B * sizeof(int32_t);
     }
-    fp.gpu_metadata_bytes = L * per_layer_meta + H_kv * M * sizeof(float) +
+    const size_t tail_extrema_bytes = is_sphere ? 0u : (L_own * 2u * H_kv * D * sizeof(float));
+    fp.gpu_metadata_bytes = L * per_layer_meta + tail_extrema_bytes + H_kv * M * sizeof(float) +
                             (need_wht_signs ? (D * sizeof(float)) : 0u);
     fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_metadata_bytes;
 
-    // Pinned host KV tier: K + V (host_kv_dim bytes/tok) + per-token FP32 scales
-    fp.host_pinned_kv_bytes = L * (2u * H_kv * M * B * host_kv_dim * sizeof(int8_t) +
-                                   2u * H_kv * M * B * sizeof(float));
+    // Pinned host KV tier: allocated only for KV-owning layers (shared layers alias their owner's host tier)
+    fp.host_pinned_kv_bytes = L_own * (2u * H_kv * M * B * host_kv_dim * sizeof(int8_t) +
+                                       2u * H_kv * M * B * sizeof(float));
     return fp;
 }
 
@@ -5367,12 +5609,24 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
         return true;
     };
 
+    // Populate kv_source_layer before any allocations so cleanup/fallback always knows ownership.
+    for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
+        layers_[static_cast<size_t>(l)].kv_source_layer = cfg_.kv_source_layer(l);
+    }
+
     auto free_all_layer_host_tiers = [&]() {
-        for (auto& st : layers_) {
-            if (st.host_k_i8)    { cudaFreeHost(st.host_k_i8);    st.host_k_i8 = nullptr; }
-            if (st.host_v_i8)    { cudaFreeHost(st.host_v_i8);    st.host_v_i8 = nullptr; }
-            if (st.host_k_scale) { cudaFreeHost(st.host_k_scale); st.host_k_scale = nullptr; }
-            if (st.host_v_scale) { cudaFreeHost(st.host_v_scale); st.host_v_scale = nullptr; }
+        for (int32_t l = 0; l < static_cast<int32_t>(layers_.size()); ++l) {
+            auto& st = layers_[static_cast<size_t>(l)];
+            if (st.kv_source_layer == l) {
+                if (st.host_k_i8)    { cudaFreeHost(st.host_k_i8); }
+                if (st.host_v_i8)    { cudaFreeHost(st.host_v_i8); }
+                if (st.host_k_scale) { cudaFreeHost(st.host_k_scale); }
+                if (st.host_v_scale) { cudaFreeHost(st.host_v_scale); }
+            }
+            st.host_k_i8 = nullptr;
+            st.host_v_i8 = nullptr;
+            st.host_k_scale = nullptr;
+            st.host_v_scale = nullptr;
             st.dev_host_k_i8 = nullptr;
             st.dev_host_v_i8 = nullptr;
             st.dev_host_k_scale = nullptr;
@@ -5380,7 +5634,7 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
         }
     };
 
-    // Step 1: Allocate pinned host INT8 KV tier across all layers.
+    // Step 1: Allocate pinned host INT8 KV tier for owning layers; shared layers alias their owner.
     // Try zero-copy UVA (cudaHostAllocMapped) first; if any layer fails (e.g. vGPU/haishare 256 MB
     // DEVICEMAP cap), release partial mapped allocations and transparently fall back to cudaHostAllocDefault.
     if (use_uva_) {
@@ -5401,6 +5655,18 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
         };
         for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
             auto& st = layers_[static_cast<size_t>(l)];
+            if (st.kv_source_layer != l) {
+                const auto& src = layers_[static_cast<size_t>(st.kv_source_layer)];
+                st.host_k_i8        = src.host_k_i8;
+                st.host_v_i8        = src.host_v_i8;
+                st.host_k_scale     = src.host_k_scale;
+                st.host_v_scale     = src.host_v_scale;
+                st.dev_host_k_i8    = src.dev_host_k_i8;
+                st.dev_host_v_i8    = src.dev_host_v_i8;
+                st.dev_host_k_scale = src.dev_host_k_scale;
+                st.dev_host_v_scale = src.dev_host_v_scale;
+                continue;
+            }
             if (!try_uva(reinterpret_cast<void**>(&st.host_k_i8),
                          reinterpret_cast<void**>(&st.dev_host_k_i8), host_kv_bytes) ||
                 !try_uva(reinterpret_cast<void**>(&st.host_v_i8),
@@ -5426,6 +5692,14 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
     if (!use_uva_) {
         for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
             auto& st = layers_[static_cast<size_t>(l)];
+            if (st.kv_source_layer != l) {
+                const auto& src = layers_[static_cast<size_t>(st.kv_source_layer)];
+                st.host_k_i8    = src.host_k_i8;
+                st.host_v_i8    = src.host_v_i8;
+                st.host_k_scale = src.host_k_scale;
+                st.host_v_scale = src.host_v_scale;
+                continue;
+            }
             if (!alloc_pinned_default(reinterpret_cast<void**>(&st.host_k_i8), host_kv_bytes, "cudaHostAlloc(host_k_i8)") ||
                 !alloc_pinned_default(reinterpret_cast<void**>(&st.host_v_i8), host_kv_bytes, "cudaHostAlloc(host_v_i8)") ||
                 !alloc_pinned_default(reinterpret_cast<void**>(&st.host_k_scale), host_scale_bytes, "cudaHostAlloc(host_k_scale)") ||
@@ -5505,14 +5779,27 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
         }
     }
 
-    // Step 2: Allocate GPU hot slabs, Quest or SphereIndex indices, page tables, and sync events per layer
+    // Step 2: Allocate GPU hot slabs, page tables, and sync events per layer.
+    // Quest / SphereIndex indices are allocated only for KV-owning layers; shared layers alias their owner.
     for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
         auto& st = layers_[static_cast<size_t>(l)];
         st.retrieval_head_mask = cfg_.layer_retrieval_head_masks.empty()
             ? ~0ULL
             : cfg_.layer_retrieval_head_masks[static_cast<size_t>(l)];
         bool idx_ok = false;
-        if (is_sphere) {
+        if (st.kv_source_layer != l) {
+            const auto& src = layers_[static_cast<size_t>(st.kv_source_layer)];
+            st.sphere_packed   = src.sphere_packed;
+            st.sphere_scale    = src.sphere_scale;
+            st.sphere_radii    = src.sphere_radii;
+            st.idx_k_min       = src.idx_k_min;
+            st.idx_k_max       = src.idx_k_max;
+            st.idx_k_min_scale = src.idx_k_min_scale;
+            st.idx_k_max_scale = src.idx_k_max_scale;
+            st.tail_k_min      = src.tail_k_min;
+            st.tail_k_max      = src.tail_k_max;
+            idx_ok = true;
+        } else if (is_sphere) {
             idx_ok =
                 alloc_gpu(reinterpret_cast<void**>(&st.sphere_packed), sphere_packed_bytes, "cudaMalloc(sphere_packed)") &&
                 alloc_gpu(reinterpret_cast<void**>(&st.sphere_scale), sphere_scale_bytes, "cudaMalloc(sphere_scale)") &&
@@ -5595,26 +5882,30 @@ void OasisGgmlPool::destroy() {
         prefill_scratch_v_ = nullptr;
     }
     prefill_scratch_cap_tokens_ = 0;
-    for (auto& st : layers_) {
+    for (int32_t l = 0; l < static_cast<int32_t>(layers_.size()); ++l) {
+        auto& st = layers_[static_cast<size_t>(l)];
+        const bool owns_backing = (st.kv_source_layer < 0 || st.kv_source_layer == l);
         if (st.q_ready_event) cudaEventDestroy(st.q_ready_event);
         if (st.ready_event) cudaEventDestroy(st.ready_event);
         if (st.hot_k) cudaFree(st.hot_k);
         if (st.hot_v) cudaFree(st.hot_v);
         if (st.attn_mask_f16) cudaFree(st.attn_mask_f16);
         if (st.hot_rel_pos) cudaFree(st.hot_rel_pos);
-        if (st.host_k_i8) cudaFreeHost(st.host_k_i8);
-        if (st.host_v_i8) cudaFreeHost(st.host_v_i8);
-        if (st.host_k_scale) cudaFreeHost(st.host_k_scale);
-        if (st.host_v_scale) cudaFreeHost(st.host_v_scale);
-        if (st.idx_k_min) cudaFree(st.idx_k_min);
-        if (st.idx_k_max) cudaFree(st.idx_k_max);
-        if (st.idx_k_min_scale) cudaFree(st.idx_k_min_scale);
-        if (st.idx_k_max_scale) cudaFree(st.idx_k_max_scale);
-        if (st.tail_k_min) cudaFree(st.tail_k_min);
-        if (st.tail_k_max) cudaFree(st.tail_k_max);
-        if (st.sphere_packed) cudaFree(st.sphere_packed);
-        if (st.sphere_scale) cudaFree(st.sphere_scale);
-        if (st.sphere_radii) cudaFree(st.sphere_radii);
+        if (owns_backing) {
+            if (st.host_k_i8) cudaFreeHost(st.host_k_i8);
+            if (st.host_v_i8) cudaFreeHost(st.host_v_i8);
+            if (st.host_k_scale) cudaFreeHost(st.host_k_scale);
+            if (st.host_v_scale) cudaFreeHost(st.host_v_scale);
+            if (st.idx_k_min) cudaFree(st.idx_k_min);
+            if (st.idx_k_max) cudaFree(st.idx_k_max);
+            if (st.idx_k_min_scale) cudaFree(st.idx_k_min_scale);
+            if (st.idx_k_max_scale) cudaFree(st.idx_k_max_scale);
+            if (st.tail_k_min) cudaFree(st.tail_k_min);
+            if (st.tail_k_max) cudaFree(st.tail_k_max);
+            if (st.sphere_packed) cudaFree(st.sphere_packed);
+            if (st.sphere_scale) cudaFree(st.sphere_scale);
+            if (st.sphere_radii) cudaFree(st.sphere_radii);
+        }
         if (st.d_seq_len) cudaFree(st.d_seq_len);
         if (st.d_step) cudaFree(st.d_step);
         if (st.gpu_to_cpu) cudaFree(st.gpu_to_cpu);
@@ -5734,7 +6025,26 @@ OasisGgmlStatus OasisGgmlPool::set_layer_retrieval_head_mask(int32_t layer, uint
         last_error_ = "set_layer_retrieval_head_mask: layer already populated (call reset_layer first)";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
+    if (st.kv_source_layer != layer) {
+        last_error_ = "set_layer_retrieval_head_mask: shared KV layer inherits its source layer's retrieval_head_mask";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    for (int32_t dl = layer + 1; dl < cfg_.n_full_layers; ++dl) {
+        vs = sync_layer_host_state_if_dirty(dl, nullptr);
+        if (vs != OasisGgmlStatus::OK) return vs;
+        const auto& dep = layers_[static_cast<size_t>(dl)];
+        if (dep.kv_source_layer == layer && dep.seq_len > 0) {
+            last_error_ = "set_layer_retrieval_head_mask: dependent shared layer already populated (call reset_all first)";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    }
     st.retrieval_head_mask = mask;
+    for (int32_t dl = layer + 1; dl < cfg_.n_full_layers; ++dl) {
+        auto& dep = layers_[static_cast<size_t>(dl)];
+        if (dep.kv_source_layer == layer) {
+            dep.retrieval_head_mask = mask;
+        }
+    }
     return OasisGgmlStatus::OK;
 }
 
@@ -5898,11 +6208,20 @@ OasisGgmlStatus OasisGgmlPool::reset_layer(int32_t layer, cudaStream_t main_stre
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(reset_layer)");
 
-    // Ensure no background lookahead is in flight on this layer before zeroing
+    // Ensure no background lookahead is in flight on this layer (or any dependent shared layer
+    // reading this owner's aliased index/host backing) before zeroing.
     vs = wait_layer_ready(layer, main_stream);
     if (vs != OasisGgmlStatus::OK) return vs;
 
     auto& st = layers_[static_cast<size_t>(layer)];
+    if (st.kv_source_layer == layer) {
+        for (int32_t dl = layer + 1; dl < cfg_.n_full_layers; ++dl) {
+            if (layers_[static_cast<size_t>(dl)].kv_source_layer == layer) {
+                vs = wait_layer_ready(dl, main_stream);
+                if (vs != OasisGgmlStatus::OK) return vs;
+            }
+        }
+    }
     const int64_t H_kv = cfg_.n_head_kv;
     const int64_t W = cfg_.resident_blocks();
     const int64_t M = cfg_.max_blocks();
@@ -5918,7 +6237,7 @@ OasisGgmlStatus OasisGgmlPool::reset_layer(int32_t layer, cudaStream_t main_stre
     if (err != cudaSuccess) return set_cuda_error(err, "cudaMemsetAsync(admit_valid)");
     err = cudaMemsetAsync(st.admitted_counter, 0, sizeof(uint64_t), main_stream);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaMemsetAsync(admitted_counter)");
-    if (st.tail_k_min != nullptr) {
+    if (st.tail_k_min != nullptr && st.kv_source_layer == layer) {
         err = cudaMemsetAsync(st.tail_k_min, 0, static_cast<size_t>(H_kv * cfg_.head_dim) * sizeof(float), main_stream);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaMemsetAsync(tail_k_min)");
         err = cudaMemsetAsync(st.tail_k_max, 0, static_cast<size_t>(H_kv * cfg_.head_dim) * sizeof(float), main_stream);
@@ -5986,13 +6305,22 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(truncate_layer)");
 
-    // Ensure no background lookahead is in flight and sync device scalars if CUDA graphs ran
+    // Ensure no background lookahead is in flight on this layer (or any dependent shared layer
+    // reading this owner's aliased index/host backing) and sync device scalars if CUDA graphs ran.
     vs = wait_layer_ready(layer, main_stream);
     if (vs != OasisGgmlStatus::OK) return vs;
     vs = sync_layer_host_state_if_dirty(layer, main_stream);
     if (vs != OasisGgmlStatus::OK) return vs;
 
     auto& st = layers_[static_cast<size_t>(layer)];
+    if (st.kv_source_layer == layer) {
+        for (int32_t dl = layer + 1; dl < cfg_.n_full_layers; ++dl) {
+            if (layers_[static_cast<size_t>(dl)].kv_source_layer == layer) {
+                vs = wait_layer_ready(dl, main_stream);
+                if (vs != OasisGgmlStatus::OK) return vs;
+            }
+        }
+    }
     if (new_seq_len >= st.seq_len) {
         return OasisGgmlStatus::OK;
     }
@@ -6010,8 +6338,15 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
     const int32_t open_valid = new_seq_len - new_last_blk * B;  // in [1, B]
     const int32_t open_slot = (new_last_blk < cfg_.sink_blocks) ? new_last_blk : cfg_.tail_slot();
 
-    // Zero stale GPU index entries for blocks >= new_n_full (up through old_open_blk)
-    if (old_open_blk >= new_n_full) {
+    const bool owns_backing = (st.kv_source_layer == layer);
+    OasisGgmlLayerState st_trunc = st;
+    if (!owns_backing) {
+        st_trunc.tail_k_min = nullptr;
+        st_trunc.tail_k_max = nullptr;
+    }
+
+    // Zero stale GPU index entries for blocks >= new_n_full (up through old_open_blk) on owning layers only
+    if (owns_backing && old_open_blk >= new_n_full) {
         const int32_t zero_blks = old_open_blk - new_n_full + 1;
         dim3 zgrid(static_cast<unsigned int>(zero_blks), static_cast<unsigned int>(H_kv));
         if (cfg_.index_mode == OasisIndexMode::SPHERE_INT4) {
@@ -6034,11 +6369,11 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
     if (new_last_blk == old_open_blk) {
         // Case 1: Truncating within the SAME active open block (not yet flushed to host INT8).
         // Tokens [0 .. open_valid) are already in hot_k/hot_v at `open_slot` and all other resident
-        // slots remain valid (< new_last_blk). Zero [open_valid .. B) and recompute tail extrema (Quest).
+        // slots remain valid (< new_last_blk). Zero [open_valid .. B) and recompute tail extrema (Quest, owner only).
         if (cfg_.kv_dtype == OasisGgmlDType::F16) {
-            dispatch_truncate_open_slot<__half>(cfg_, st, open_slot, open_valid, main_stream);
+            dispatch_truncate_open_slot<__half>(cfg_, st_trunc, open_slot, open_valid, main_stream);
         } else {
-            dispatch_truncate_open_slot<__nv_bfloat16>(cfg_, st, open_slot, open_valid, main_stream);
+            dispatch_truncate_open_slot<__nv_bfloat16>(cfg_, st_trunc, open_slot, open_valid, main_stream);
         }
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return set_cuda_error(err, "truncate_open_slot_and_recompute_tail_kernel");
@@ -6198,11 +6533,11 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
         }
     }
 
-    // Zero tokens [open_valid .. B) in open_slot and recompute exact FP32 tail_k_min/tail_k_max
+    // Zero tokens [open_valid .. B) in open_slot and recompute exact FP32 tail_k_min/tail_k_max (owner only)
     if (cfg_.kv_dtype == OasisGgmlDType::F16) {
-        dispatch_truncate_open_slot<__half>(cfg_, st, open_slot, open_valid, main_stream);
+        dispatch_truncate_open_slot<__half>(cfg_, st_trunc, open_slot, open_valid, main_stream);
     } else {
-        dispatch_truncate_open_slot<__nv_bfloat16>(cfg_, st, open_slot, open_valid, main_stream);
+        dispatch_truncate_open_slot<__nv_bfloat16>(cfg_, st_trunc, open_slot, open_valid, main_stream);
     }
     err = cudaGetLastError();
     if (err != cudaSuccess) return set_cuda_error(err, "truncate_open_slot_and_recompute_tail_kernel");
@@ -6312,9 +6647,20 @@ inline uint32_t okvs1_crc32(const uint8_t* data, size_t len) noexcept {
     return crc ^ 0xFFFFFFFFu;
 }
 
+inline bool okvs1_has_shared_layers(const OasisGgmlConfig& cfg) noexcept {
+    return cfg.n_kv_owner_layers() < cfg.n_full_layers;
+}
+
+inline uint64_t okvs1_sharing_map_bytes(const OasisGgmlConfig& cfg) noexcept {
+    return okvs1_has_shared_layers(cfg)
+        ? (static_cast<uint64_t>(cfg.n_full_layers) * sizeof(int32_t))
+        : 0u;
+}
+
 inline uint64_t okvs1_expected_payload_bytes(const OasisGgmlConfig& cfg, int32_t seq_len) noexcept {
-    if (seq_len <= 0) return 0u;
-    const uint64_t L = static_cast<uint64_t>(cfg.n_full_layers);
+    const uint64_t map_bytes = okvs1_sharing_map_bytes(cfg);
+    if (seq_len <= 0) return map_bytes;
+    const uint64_t L = static_cast<uint64_t>(cfg.n_kv_owner_layers());
     const uint64_t H_kv = static_cast<uint64_t>(cfg.n_head_kv);
     const uint64_t D = static_cast<uint64_t>(cfg.head_dim);
     const uint64_t B = static_cast<uint64_t>(cfg.block_size);
@@ -6346,7 +6692,7 @@ inline uint64_t okvs1_expected_payload_bytes(const OasisGgmlConfig& cfg, int32_t
         // Exact F16/BF16 open tail K, V ([H_kv, rem, D] * 2 bytes)
         per_layer += 2u * H_kv * rem * D * 2u;
     }
-    return L * per_layer;
+    return map_bytes + L * per_layer;
 }
 
 }  // namespace
@@ -6440,6 +6786,10 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
         bool flushed_any = false;
         for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
             auto& st = layers_[static_cast<size_t>(l)];
+            if (st.kv_source_layer != l) {
+                st.flushed_blks = n_full;
+                continue;
+            }
             if (st.flushed_blks >= n_full) continue;
             flushed_any = true;
             int8_t* flush_k = use_uva_ ? st.dev_host_k_i8 : stage_flush_k_i8_;
@@ -6500,6 +6850,17 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
     uint8_t* ptr = out_buf + sizeof(Okvs1Header);
+    const bool has_shared = okvs1_has_shared_layers(cfg_);
+    if (has_shared) {
+        for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
+            const uint32_t src = static_cast<uint32_t>(cfg_.kv_source_layer(l));
+            ptr[0] = static_cast<uint8_t>(src & 0xFFu);
+            ptr[1] = static_cast<uint8_t>((src >> 8) & 0xFFu);
+            ptr[2] = static_cast<uint8_t>((src >> 16) & 0xFFu);
+            ptr[3] = static_cast<uint8_t>((src >> 24) & 0xFFu);
+            ptr += 4;
+        }
+    }
 
     auto write_host_2d = [&](const void* src_base, size_t src_pitch, size_t row_bytes, size_t rows) {
         const uint8_t* src = reinterpret_cast<const uint8_t*>(src_base);
@@ -6532,6 +6893,7 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
 
         for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
             const auto& st = layers_[static_cast<size_t>(l)];
+            if (st.kv_source_layer != l) continue;
 
             if (n_full > 0) {
                 write_host_2d(st.host_k_i8, host_kv_pitch, full_kv_row, static_cast<size_t>(H_kv));
@@ -6611,7 +6973,7 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
 
     Okvs1Header hdr{};
     std::memcpy(hdr.magic, "OKVS1\0\0\0", 8);
-    hdr.version = 2u;
+    hdr.version = has_shared ? 3u : 2u;
     hdr.n_full_layers = cfg_.n_full_layers;
     hdr.n_head_kv = cfg_.n_head_kv;
     hdr.head_dim = cfg_.head_dim;
@@ -6650,8 +7012,10 @@ OasisGgmlStatus OasisGgmlPool::import_state(
         last_error_ = "import_state: invalid OKVS1 magic";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
-    if (hdr.version != 2u) {
-        last_error_ = "import_state: unsupported OKVS1 version";
+    const bool has_shared = okvs1_has_shared_layers(cfg_);
+    const uint32_t expected_version = has_shared ? 3u : 2u;
+    if (hdr.version != expected_version) {
+        last_error_ = "import_state: unsupported or mismatched OKVS1 version";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
     if (hdr.n_full_layers != cfg_.n_full_layers ||
@@ -6662,7 +7026,8 @@ OasisGgmlStatus OasisGgmlPool::import_state(
         hdr.host_quant != static_cast<int32_t>(cfg_.host_quant) ||
         hdr.kv_dtype != static_cast<int32_t>(cfg_.kv_dtype) ||
         hdr.wht_seed != cfg_.wht_seed ||
-        hdr.rope_dim != cfg_.rope_dim) {
+        hdr.rope_dim != cfg_.rope_dim ||
+        hdr.reserved != 0) {
         last_error_ = "import_state: geometry, WHT seed, rope_dim, or quantization signature mismatch";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -6682,6 +7047,21 @@ OasisGgmlStatus OasisGgmlPool::import_state(
         last_error_ = "import_state: CRC32 mismatch (corrupted OKVS1 payload)";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
+    const uint64_t map_bytes = okvs1_sharing_map_bytes(cfg_);
+    if (has_shared) {
+        for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
+            const size_t off = static_cast<size_t>(l) * 4u;
+            const uint32_t got_src =
+                static_cast<uint32_t>(payload[off + 0u]) |
+                (static_cast<uint32_t>(payload[off + 1u]) << 8) |
+                (static_cast<uint32_t>(payload[off + 2u]) << 16) |
+                (static_cast<uint32_t>(payload[off + 3u]) << 24);
+            if (got_src != static_cast<uint32_t>(cfg_.kv_source_layer(l))) {
+                last_error_ = "import_state: shared-KV layer map mismatch";
+                return OasisGgmlStatus::INVALID_ARGUMENT;
+            }
+        }
+    }
 
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(import_state)");
@@ -6699,10 +7079,10 @@ OasisGgmlStatus OasisGgmlPool::import_state(
             cudaError_t err = cudaGetLastError();
             if (err != cudaSuccess) return set_cuda_error(err, "set_i64_scalar_kernel(import_empty)");
         }
-        if (main_stream == nullptr) {
-            cudaError_t err = cudaDeviceSynchronize();
-            if (err != cudaSuccess) return set_cuda_error(err, "cudaDeviceSynchronize(import_empty)");
-        }
+        cudaError_t err = (main_stream != nullptr)
+            ? cudaStreamSynchronize(main_stream)
+            : cudaDeviceSynchronize();
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaSync(import_empty)");
         return OasisGgmlStatus::OK;
     }
 
@@ -6750,7 +7130,7 @@ OasisGgmlStatus OasisGgmlPool::import_state(
         }
     }
 
-    const uint8_t* ptr = payload;
+    const uint8_t* ptr = payload + map_bytes;
     auto read_host_2d = [&](void* dst_base, size_t dst_pitch, size_t row_bytes, size_t rows) {
         uint8_t* dst = reinterpret_cast<uint8_t*>(dst_base);
         for (size_t r = 0; r < rows; ++r) {
@@ -6781,6 +7161,45 @@ OasisGgmlStatus OasisGgmlPool::import_state(
 
     for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
         auto& st = layers_[static_cast<size_t>(l)];
+
+        if (st.kv_source_layer != l) {
+            // Shared-KV tail layer: owner `src` (< l) was already imported & synchronized above.
+            // Mirror owner's hot slab & page tables directly (zero duplicate payload bytes).
+            const auto& src = layers_[static_cast<size_t>(st.kv_source_layer)];
+            cudaError_t err = cudaMemcpyAsync(st.hot_k, src.hot_k, static_cast<size_t>(cfg_.hot_slab_bytes()),
+                                              cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "import_shared(hot_k)");
+            err = cudaMemcpyAsync(st.hot_v, src.hot_v, static_cast<size_t>(cfg_.hot_slab_bytes()),
+                                  cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "import_shared(hot_v)");
+            err = cudaMemcpyAsync(st.gpu_to_cpu, src.gpu_to_cpu, static_cast<size_t>(H_kv * W) * sizeof(int32_t),
+                                  cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "import_shared(gpu_to_cpu)");
+            err = cudaMemcpyAsync(st.cpu_to_gpu, src.cpu_to_gpu, static_cast<size_t>(H_kv * M) * sizeof(int32_t),
+                                  cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "import_shared(cpu_to_gpu)");
+            err = cudaMemcpyAsync(st.last_selected_step, src.last_selected_step,
+                                  static_cast<size_t>(H_kv * W) * sizeof(int64_t),
+                                  cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "import_shared(lrs)");
+
+            st.seq_len = hdr.seq_len;
+            st.flushed_blks = n_full;
+            st.step = hdr.step;
+            st.lookahead_pending = false;
+            st.device_state_dirty = false;
+            set_i32_scalar_kernel<<<1, 1, 0, main_stream>>>(st.d_seq_len, hdr.seq_len);
+            set_i64_scalar_kernel<<<1, 1, 0, main_stream>>>(st.d_step, hdr.step);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) return set_cuda_error(err, "set_scalar_kernels(import_shared)");
+
+            vs = refresh_mask(l, main_stream);
+            if (vs != OasisGgmlStatus::OK) return vs;
+
+            err = cudaStreamSynchronize(main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamSynchronize(import_shared)");
+            continue;
+        }
 
         if (n_full > 0) {
             read_host_2d(st.host_k_i8, host_kv_pitch, full_kv_row, static_cast<size_t>(H_kv));
@@ -7017,6 +7436,36 @@ OasisGgmlStatus OasisGgmlPool::begin_new_block(
         }
     }
 
+    if (st.kv_source_layer != layer) {
+        if (cfg_.kv_dtype == OasisGgmlDType::F16) {
+            rotate_zero_rebind_shared_kernel<__half><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
+                reinterpret_cast<__half*>(st.hot_k),
+                reinterpret_cast<__half*>(st.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
+                cfg_.max_seq_len, cfg_.sink_blocks, cfg_.local_blocks, cfg_.local_slot_start(),
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
+                prev_slot, prev_blk, ring_slot, new_slot, new_blk, st.step,
+                nullptr, nullptr, st.retrieval_head_mask, cfg_.effective_local_only_blocks());
+        } else {
+            rotate_zero_rebind_shared_kernel<__nv_bfloat16><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
+                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
+                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
+                cfg_.max_seq_len, cfg_.sink_blocks, cfg_.local_blocks, cfg_.local_slot_start(),
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
+                prev_slot, prev_blk, ring_slot, new_slot, new_blk, st.step,
+                nullptr, nullptr, st.retrieval_head_mask, cfg_.effective_local_only_blocks());
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "rotate_zero_rebind_shared_kernel");
+        if (prev_blk >= 0) {
+            st.flushed_blks = std::max(st.flushed_blks, prev_blk + 1);
+        }
+        return OasisGgmlStatus::OK;
+    }
+
     int8_t* flush_k = use_uva_ ? st.dev_host_k_i8 : stage_flush_k_i8_;
     int8_t* flush_v = use_uva_ ? st.dev_host_v_i8 : stage_flush_v_i8_;
     float*  flush_ks = use_uva_ ? st.dev_host_k_scale : stage_flush_k_scale_;
@@ -7080,7 +7529,13 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_impl(
 ) {
     OasisGgmlStatus vs = validate_layer(layer);
     if (vs != OasisGgmlStatus::OK) return vs;
-    if (k_new_dev == nullptr || v_new_dev == nullptr) {
+    const bool is_shared = cfg_.is_shared_layer(layer);
+    if (is_shared) {
+        if (k_new_dev != nullptr || v_new_dev != nullptr) {
+            last_error_ = "append_decode_token: shared layer expects null k_new_dev and v_new_dev";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    } else if (k_new_dev == nullptr || v_new_dev == nullptr) {
         last_error_ = "append_decode_token: null k_new_dev or v_new_dev";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -7100,6 +7555,17 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_impl(
         return OasisGgmlStatus::OUT_OF_RANGE;
     }
 
+    if (is_shared) {
+        const int32_t src_l = st.kv_source_layer;
+        vs = sync_layer_host_state_if_dirty(src_l, main_stream);
+        if (vs != OasisGgmlStatus::OK) return vs;
+        const auto& src = layers_[static_cast<size_t>(src_l)];
+        if (src.seq_len != pos + 1) {
+            last_error_ = "append_decode_token: shared layer source must append token before shared layer";
+            return OasisGgmlStatus::OUT_OF_RANGE;
+        }
+    }
+
     const int32_t B = cfg_.block_size;
     const int32_t blk = pos / B;
     const int32_t off = pos - blk * B;
@@ -7113,6 +7579,39 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_impl(
     const int64_t total = static_cast<int64_t>(cfg_.n_head_kv) * cfg_.head_dim;
     const unsigned int threads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+
+    if (is_shared) {
+        const auto& src = layers_[static_cast<size_t>(st.kv_source_layer)];
+        if (cfg_.kv_dtype == OasisGgmlDType::F16) {
+            append_decode_token_shared_kernel<__half><<<blocks, threads, 0, main_stream>>>(
+                reinterpret_cast<__half*>(st.hot_k),
+                reinterpret_cast<__half*>(st.hot_v),
+                reinterpret_cast<const __half*>(src.hot_k),
+                reinterpret_cast<const __half*>(src.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.head_dim,
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
+                blk, off, dst_slot, st.step);
+        } else {
+            append_decode_token_shared_kernel<__nv_bfloat16><<<blocks, threads, 0, main_stream>>>(
+                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
+                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
+                reinterpret_cast<const __nv_bfloat16*>(src.hot_k),
+                reinterpret_cast<const __nv_bfloat16*>(src.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.head_dim,
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
+                blk, off, dst_slot, st.step);
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "append_decode_token_shared_kernel");
+
+        st.seq_len = pos + 1;
+        set_i32_scalar_kernel<<<1, 1, 0, main_stream>>>(st.d_seq_len, st.seq_len);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "set_i32_scalar_kernel(append_decode_shared)");
+        return refresh_mask(layer, main_stream);
+    }
 
     if (cfg_.kv_dtype == OasisGgmlDType::F16) {
         if (input_dtype == OasisGgmlDType::F32) {
@@ -7155,7 +7654,13 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_graph_impl(
         last_error_ = "append_decode_token_graph: CUDA graph decode requires UVA (use_uva_ == true)";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
-    if (k_new_dev == nullptr || v_new_dev == nullptr) {
+    const bool is_shared = cfg_.is_shared_layer(layer);
+    if (is_shared) {
+        if (k_new_dev != nullptr || v_new_dev != nullptr) {
+            last_error_ = "append_decode_token_graph: shared layer expects null k_new_dev and v_new_dev";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    } else if (k_new_dev == nullptr || v_new_dev == nullptr) {
         last_error_ = "append_decode_token_graph: null k_new_dev or v_new_dev";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -7164,6 +7669,62 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_graph_impl(
     if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(append_decode_graph)");
 
     auto& st = layers_[static_cast<size_t>(layer)];
+
+    if (is_shared) {
+        const auto& src = layers_[static_cast<size_t>(st.kv_source_layer)];
+        if (cfg_.kv_dtype == OasisGgmlDType::F16) {
+            rotate_zero_rebind_shared_kernel<__half><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
+                reinterpret_cast<__half*>(st.hot_k),
+                reinterpret_cast<__half*>(st.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
+                cfg_.max_seq_len, cfg_.sink_blocks, cfg_.local_blocks, cfg_.local_slot_start(),
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
+                -1, -1, -1, -1, -1, 0,
+                st.d_seq_len, st.d_step, st.retrieval_head_mask, cfg_.effective_local_only_blocks());
+        } else {
+            rotate_zero_rebind_shared_kernel<__nv_bfloat16><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
+                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
+                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
+                cfg_.max_seq_len, cfg_.sink_blocks, cfg_.local_blocks, cfg_.local_slot_start(),
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
+                -1, -1, -1, -1, -1, 0,
+                st.d_seq_len, st.d_step, st.retrieval_head_mask, cfg_.effective_local_only_blocks());
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "rotate_zero_rebind_shared_kernel(graph)");
+
+        if (cfg_.kv_dtype == OasisGgmlDType::F16) {
+            append_decode_token_shared_dynamic_kernel<__half><<<1, 256, 0, main_stream>>>(
+                reinterpret_cast<__half*>(st.hot_k),
+                reinterpret_cast<__half*>(st.hot_v),
+                reinterpret_cast<const __half*>(src.hot_k),
+                reinterpret_cast<const __half*>(src.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                st.d_seq_len, st.d_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
+                cfg_.max_seq_len, cfg_.sink_blocks,
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride());
+        } else {
+            append_decode_token_shared_dynamic_kernel<__nv_bfloat16><<<1, 256, 0, main_stream>>>(
+                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
+                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
+                reinterpret_cast<const __nv_bfloat16*>(src.hot_k),
+                reinterpret_cast<const __nv_bfloat16*>(src.hot_v),
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                st.d_seq_len, st.d_step,
+                cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
+                cfg_.max_seq_len, cfg_.sink_blocks,
+                cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride());
+        }
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "append_decode_token_shared_dynamic_kernel");
+
+        st.device_state_dirty = true;
+        return refresh_mask_dynamic(layer, main_stream);
+    }
 
     // 1) Fixed-topology boundary flush + ring rotate + index seal + zero + rebind
     //    (early-exits on device in ~10 ns whenever *d_seq_len == 0 or *d_seq_len % B != 0)
@@ -7315,7 +7876,13 @@ OasisGgmlStatus OasisGgmlPool::append_prefill_chunk_impl(
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
     if (n_tokens == 0) return OasisGgmlStatus::OK;
-    if (k_dev == nullptr || v_dev == nullptr) {
+    const bool is_shared = cfg_.is_shared_layer(layer);
+    if (is_shared) {
+        if (k_dev != nullptr || v_dev != nullptr) {
+            last_error_ = "append_prefill_chunk: shared layer expects null k_dev and v_dev";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    } else if (k_dev == nullptr || v_dev == nullptr) {
         last_error_ = "append_prefill_chunk: null k_dev or v_dev";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -7332,6 +7899,45 @@ OasisGgmlStatus OasisGgmlPool::append_prefill_chunk_impl(
     if (start_pos != st.seq_len || start_pos + n_tokens > cfg_.max_seq_len) {
         last_error_ = "append_prefill_chunk: start_pos != seq_len or exceeds max_seq_len";
         return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+
+    if (is_shared) {
+        const int32_t src_l = st.kv_source_layer;
+        vs = wait_layer_ready(src_l, main_stream);
+        if (vs != OasisGgmlStatus::OK) return vs;
+        vs = sync_layer_host_state_if_dirty(src_l, main_stream);
+        if (vs != OasisGgmlStatus::OK) return vs;
+        const auto& src = layers_[static_cast<size_t>(src_l)];
+        if (src.seq_len != start_pos + n_tokens) {
+            last_error_ = "append_prefill_chunk: shared layer source must commit prefill chunk before shared layer";
+            return OasisGgmlStatus::OUT_OF_RANGE;
+        }
+        const int32_t H_kv = cfg_.n_head_kv;
+        const int32_t W = cfg_.resident_blocks();
+        const int32_t M = cfg_.max_blocks();
+        cudaError_t err = cudaMemcpyAsync(st.hot_k, src.hot_k, static_cast<size_t>(cfg_.hot_slab_bytes()),
+                                          cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "prefill_shared(hot_k)");
+        err = cudaMemcpyAsync(st.hot_v, src.hot_v, static_cast<size_t>(cfg_.hot_slab_bytes()),
+                              cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "prefill_shared(hot_v)");
+        err = cudaMemcpyAsync(st.gpu_to_cpu, src.gpu_to_cpu, static_cast<size_t>(H_kv * W) * sizeof(int32_t),
+                              cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "prefill_shared(gpu_to_cpu)");
+        err = cudaMemcpyAsync(st.cpu_to_gpu, src.cpu_to_gpu, static_cast<size_t>(H_kv * M) * sizeof(int32_t),
+                              cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "prefill_shared(cpu_to_gpu)");
+        err = cudaMemcpyAsync(st.last_selected_step, src.last_selected_step,
+                              static_cast<size_t>(H_kv * W) * sizeof(int64_t),
+                              cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "prefill_shared(lrs)");
+
+        st.seq_len = src.seq_len;
+        st.flushed_blks = src.flushed_blks;
+        set_i32_scalar_kernel<<<1, 1, 0, main_stream>>>(st.d_seq_len, st.seq_len);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "set_i32_scalar_kernel(append_prefill_shared)");
+        return refresh_mask(layer, main_stream);
     }
 
     const int32_t H_kv = cfg_.n_head_kv;
@@ -7656,7 +8262,17 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
 ) {
     OasisGgmlStatus vs = validate_layer(layer);
     if (vs != OasisGgmlStatus::OK) return vs;
-    if (k_cur_dev == nullptr || v_cur_dev == nullptr || dst_k_dev == nullptr || dst_v_dev == nullptr) {
+    const bool is_shared = cfg_.is_shared_layer(layer);
+    if (dst_k_dev == nullptr || dst_v_dev == nullptr) {
+        last_error_ = "prefill_materialize_layer_f32: null dst pointer";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (is_shared) {
+        if (k_cur_dev != nullptr || v_cur_dev != nullptr) {
+            last_error_ = "prefill_materialize_layer_f32: shared layer expects null k_cur_dev and v_cur_dev";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    } else if (k_cur_dev == nullptr || v_cur_dev == nullptr) {
         last_error_ = "prefill_materialize_layer_f32: null pointer";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -7679,9 +8295,36 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
         return OasisGgmlStatus::OUT_OF_RANGE;
     }
 
+    const OasisGgmlLayerState* read_st = &st;
+    int32_t mat_start_pos = start_pos;
+    int32_t mat_n_tokens  = n_tokens;
+    if (is_shared) {
+        // Owner layer already committed [0 .. start_pos + n_tokens) into host_* + owner open tail.
+        const int32_t src_l = st.kv_source_layer;
+        vs = sync_layer_host_state_if_dirty(src_l, main_stream);
+        if (vs != OasisGgmlStatus::OK) return vs;
+        const auto& src = layers_[static_cast<size_t>(src_l)];
+        if (src.seq_len != start_pos + n_tokens) {
+            last_error_ = "prefill_materialize_layer_f32: shared layer source must commit chunk before shared layer";
+            return OasisGgmlStatus::OUT_OF_RANGE;
+        }
+        read_st = &src;
+        mat_start_pos = start_pos + n_tokens;
+        mat_n_tokens = 0;
+    }
+
     const int32_t B = cfg_.block_size;
-    const int32_t full_blks = start_pos / B;
+    // Bound shared-layer cold prefix reads strictly by the owner's `flushed_blks`: when an owner
+    // completes an exact block boundary at the end of a prefill chunk (e.g. 13 + 3 = 16 tokens),
+    // that completed block remains in the owner's hot open slot until the next token/chunk flushes it.
+    const int32_t full_blks = is_shared
+        ? std::min(mat_start_pos / B, read_st->flushed_blks)
+        : (mat_start_pos / B);
     const int32_t full_prefix_tokens = full_blks * B;
+    if (mat_start_pos - full_prefix_tokens > B) {
+        last_error_ = "prefill_materialize_layer_f32: owner flushed_blks lagged more than one block behind seq_len";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
     const int32_t open_slot = (full_blks < cfg_.sink_blocks) ? full_blks : cfg_.tail_slot();
 
     const int64_t in_head_stride = (input_layout == OasisGgmlLayout::GGML_HND)
@@ -7694,15 +8337,15 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
     if (use_uva_) {
         if (cfg_.kv_dtype == OasisGgmlDType::F16) {
             dispatch_prefill_materialize<__half, float>(
-                cfg_, st, d_wht_signs_, k_cur_dev, v_cur_dev,
-                start_pos, n_tokens, total_kv_len,
+                cfg_, *read_st, d_wht_signs_, k_cur_dev, v_cur_dev,
+                mat_start_pos, mat_n_tokens, total_kv_len,
                 full_prefix_tokens, open_slot,
                 in_head_stride, in_tok_stride,
                 dst_k_dev, dst_v_dev, main_stream);
         } else {
             dispatch_prefill_materialize<__nv_bfloat16, float>(
-                cfg_, st, d_wht_signs_, k_cur_dev, v_cur_dev,
-                start_pos, n_tokens, total_kv_len,
+                cfg_, *read_st, d_wht_signs_, k_cur_dev, v_cur_dev,
+                mat_start_pos, mat_n_tokens, total_kv_len,
                 full_prefix_tokens, open_slot,
                 in_head_stride, in_tok_stride,
                 dst_k_dev, dst_v_dev, main_stream);
@@ -7728,21 +8371,21 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
         const size_t src_sc_off = static_cast<size_t>(tb) * blk_sc_bytes;
 
         cudaError_t err = cudaMemcpy2DAsync(
-            stage_tile_k_i8_, tile_kv_w, st.host_k_i8 + src_kv_off, host_kv_pitch,
+            stage_tile_k_i8_, tile_kv_w, read_st->host_k_i8 + src_kv_off, host_kv_pitch,
             tile_kv_w, H_kv, cudaMemcpyHostToDevice, main_stream);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpy2DAsync(mat_k_i8)");
         err = cudaMemcpy2DAsync(
-            stage_tile_v_i8_, tile_kv_w, st.host_v_i8 + src_kv_off, host_kv_pitch,
+            stage_tile_v_i8_, tile_kv_w, read_st->host_v_i8 + src_kv_off, host_kv_pitch,
             tile_kv_w, H_kv, cudaMemcpyHostToDevice, main_stream);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpy2DAsync(mat_v_i8)");
         err = cudaMemcpy2DAsync(
             stage_tile_k_scale_, tile_sc_w,
-            reinterpret_cast<const uint8_t*>(st.host_k_scale) + src_sc_off, host_sc_pitch,
+            reinterpret_cast<const uint8_t*>(read_st->host_k_scale) + src_sc_off, host_sc_pitch,
             tile_sc_w, H_kv, cudaMemcpyHostToDevice, main_stream);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpy2DAsync(mat_k_scale)");
         err = cudaMemcpy2DAsync(
             stage_tile_v_scale_, tile_sc_w,
-            reinterpret_cast<const uint8_t*>(st.host_v_scale) + src_sc_off, host_sc_pitch,
+            reinterpret_cast<const uint8_t*>(read_st->host_v_scale) + src_sc_off, host_sc_pitch,
             tile_sc_w, H_kv, cudaMemcpyHostToDevice, main_stream);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpy2DAsync(mat_v_scale)");
 
@@ -7761,13 +8404,13 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
 
     if (cfg_.kv_dtype == OasisGgmlDType::F16) {
         dispatch_materialize_tail_and_cur<__half, float>(
-            cfg_, st, k_cur_dev, v_cur_dev,
-            full_prefix_tokens, start_pos, n_tokens, total_kv_len, open_slot,
+            cfg_, *read_st, k_cur_dev, v_cur_dev,
+            full_prefix_tokens, mat_start_pos, mat_n_tokens, total_kv_len, open_slot,
             in_head_stride, in_tok_stride, dst_k_dev, dst_v_dev, main_stream);
     } else {
         dispatch_materialize_tail_and_cur<__nv_bfloat16, float>(
-            cfg_, st, k_cur_dev, v_cur_dev,
-            full_prefix_tokens, start_pos, n_tokens, total_kv_len, open_slot,
+            cfg_, *read_st, k_cur_dev, v_cur_dev,
+            full_prefix_tokens, mat_start_pos, mat_n_tokens, total_kv_len, open_slot,
             in_head_stride, in_tok_stride, dst_k_dev, dst_v_dev, main_stream);
     }
 

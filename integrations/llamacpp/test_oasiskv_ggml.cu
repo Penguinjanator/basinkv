@@ -3657,6 +3657,410 @@ void run_microbenchmark(
     pool.destroy();
 }
 
+// ============================================================================
+// TEST 5b: Shared-KV Tail Layers (Gemma 4 E2B / E4B / Gemma 3n, D=512)
+// ============================================================================
+void test_shared_kv_layers() {
+    std::printf("[TEST 5b] Shared-KV tail layers (D=512, Quest+INT8 & Sphere+WHT4, graph replay, truncate, OKVS1) ... ");
+    std::fflush(stdout);
+
+    // 1) Validation guards
+    {
+        OasisGgmlConfig bad{};
+        bad.n_full_layers = 4;
+        bad.n_head_q = 8;
+        bad.n_head_kv = 2;
+        bad.head_dim = 512;
+        bad.block_size = 16;
+        bad.sink_blocks = 2;
+        bad.sparse_blocks = 4;
+        bad.local_blocks = 4;
+        bad.max_seq_len = 512;
+        bad.transfer_cap_c = 4;
+        bad.layer_kv_source = {0, 1, 2};  // wrong length
+        OasisGgmlPool p;
+        REQUIRE(p.init(bad) == OasisGgmlStatus::INVALID_ARGUMENT, "wrong layer_kv_source length must fail");
+
+        bad.layer_kv_source = {0, 1, 1, 2};  // chained 3 -> 2 -> 1
+        REQUIRE(p.init(bad) == OasisGgmlStatus::INVALID_ARGUMENT, "chained layer_kv_source must fail");
+
+        bad.layer_kv_source = {0, 2, 2, 2};  // forward reference 1 -> 2
+        REQUIRE(p.init(bad) == OasisGgmlStatus::INVALID_ARGUMENT, "forward layer_kv_source must fail");
+    }
+
+    // 2) End-to-end Quest+INT8 and Sphere+WHT4 with layer_kv_source = {0, 1, 1, 1}
+    struct SharedCase {
+        OasisIndexMode index_mode;
+        OasisHostQuantMode host_quant;
+        OasisGgmlDType dtype;
+    };
+    const SharedCase cases[] = {
+        {OasisIndexMode::QUEST_INT8,  OasisHostQuantMode::INT8,     OasisGgmlDType::F16},
+        {OasisIndexMode::SPHERE_INT4, OasisHostQuantMode::WHT_INT4, OasisGgmlDType::BF16},
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto& tc = cases[ci];
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers  = 4;
+        cfg.n_head_q       = 8;
+        cfg.n_head_kv      = 2;
+        cfg.head_dim       = 512;
+        cfg.block_size     = 16;
+        cfg.sink_blocks    = 2;
+        cfg.sparse_blocks  = 4;
+        cfg.local_blocks   = 4;  // W = 10, hot_kv_len = 160
+        cfg.max_seq_len    = 512;
+        cfg.transfer_cap_c = 4;
+        cfg.quest_alpha    = 0.25f;
+        cfg.index_mode     = tc.index_mode;
+        cfg.host_quant     = tc.host_quant;
+        cfg.sphere_beta    = 0.10f;
+        cfg.rope_dim       = 128;
+        cfg.kv_dtype       = tc.dtype;
+        cfg.layout         = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask    = true;
+        cfg.mask_n_q_pad   = 1;
+        cfg.layer_kv_source = {0, 1, 1, 1};  // layers 2 and 3 share layer 1's KV
+
+        // Verify memory footprint scales host & index by 2 owners, not 4 layers
+        OasisGgmlConfig cfg_unshared = cfg;
+        cfg_unshared.layer_kv_source.clear();
+        const auto fp_shared = OasisGgmlPool::estimate_memory_footprint(cfg);
+        const auto fp_unshared = OasisGgmlPool::estimate_memory_footprint(cfg_unshared);
+        REQUIRE(fp_shared.gpu_hot_kv_bytes == fp_unshared.gpu_hot_kv_bytes, "shared hot_kv must match 4 layers");
+        REQUIRE(fp_shared.host_pinned_kv_bytes * 2u == fp_unshared.host_pinned_kv_bytes, "shared host KV must be 2x smaller");
+        REQUIRE(fp_shared.gpu_index_bytes * 2u == fp_unshared.gpu_index_bytes, "shared index VRAM must be 2x smaller");
+
+        OasisGgmlPool pool;
+        CHECK_OK(pool.init(cfg));
+        REQUIRE(!pool.is_shared_layer(0) && !pool.is_shared_layer(1), "owners must not be shared");
+        REQUIRE(pool.is_shared_layer(2) && pool.is_shared_layer(3), "tail layers must be shared");
+        REQUIRE(pool.layer_state(2).host_k_i8 == pool.layer_state(1).host_k_i8, "shared layer must alias owner host_k");
+        REQUIRE(pool.layer_state(3).hot_k != pool.layer_state(1).hot_k, "shared layer must own private hot_k");
+
+        const int32_t H_q  = cfg.n_head_q;
+        const int32_t H_kv = cfg.n_head_kv;
+        const int32_t D    = cfg.head_dim;
+        const int32_t W    = cfg.resident_blocks();
+        const int32_t prefill_len = 213;  // > W*B (160) and unaligned (rem = 5)
+        const int32_t decode_eager = 19;  // crosses block boundary
+        const int32_t decode_graph = 18;  // crosses block boundary inside CUDA graph!
+        const int32_t total_len = prefill_len + decode_eager + decode_graph;
+
+        std::mt19937 rng(static_cast<uint32_t>(9400 + ci * 53));
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> hk0(static_cast<size_t>(total_len) * H_kv * D);
+        std::vector<float> hv0(static_cast<size_t>(total_len) * H_kv * D);
+        std::vector<float> hk1(static_cast<size_t>(total_len) * H_kv * D);
+        std::vector<float> hv1(static_cast<size_t>(total_len) * H_kv * D);
+        for (size_t i = 0; i < hk0.size(); ++i) {
+            hk0[i] = dist(rng); hv0[i] = dist(rng);
+            hk1[i] = dist(rng); hv1[i] = dist(rng);
+        }
+
+        float *d_k0 = nullptr, *d_v0 = nullptr, *d_k1 = nullptr, *d_v1 = nullptr;
+        float *d_q1 = nullptr, *d_q2 = nullptr, *d_q3 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k0, hk0.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v0, hv0.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_k1, hk1.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v1, hv1.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q1, static_cast<size_t>(H_q) * D * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q2, static_cast<size_t>(H_q) * D * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q3, static_cast<size_t>(H_q) * D * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k0, hk0.data(), hk0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v0, hv0.data(), hv0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_k1, hk1.data(), hk1.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v1, hv1.data(), hv1.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // 2a) Regression test: exact block-boundary chunked prefill (13 + 3 = 16 tokens) where owner
+        //     completes block 0 in its hot slab with flushed_blks == 0. Verify shared layer materializes
+        //     all 16 tokens accurately from owner hot slot (never stale cold block 0).
+        void *sk = nullptr, *sv = nullptr;
+        int32_t cap = 0;
+        CHECK_OK(pool.ensure_prefill_scratch(256, &sk, &sv, &cap));
+        {
+            const int32_t bnd_chunks[2][2] = {{0, 13}, {13, 3}};
+            for (int c = 0; c < 2; ++c) {
+                const int32_t sp = bnd_chunks[c][0];
+                const int32_t nt = bnd_chunks[c][1];
+                const int32_t tot = 256;
+                const float* ck0 = d_k0 + static_cast<size_t>(sp) * H_kv * D;
+                const float* cv0 = d_v0 + static_cast<size_t>(sp) * H_kv * D;
+                const float* ck1 = d_k1 + static_cast<size_t>(sp) * H_kv * D;
+                const float* cv1 = d_v1 + static_cast<size_t>(sp) * H_kv * D;
+
+                CHECK_OK(pool.prefill_materialize_layer_f32(0, ck0, cv0, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+                CHECK_OK(pool.append_prefill_chunk_f32(0, ck0, cv0, sp, nt, OasisGgmlLayout::GGML_NHD));
+                CHECK_OK(pool.prefill_materialize_layer_f32(1, ck1, cv1, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+                CHECK_OK(pool.append_prefill_chunk_f32(1, ck1, cv1, sp, nt, OasisGgmlLayout::GGML_NHD));
+                CHECK_OK(pool.prefill_materialize_layer_f32(2, nullptr, nullptr, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+                if (c == 1) {
+                    REQUIRE(pool.layer_state(1).seq_len == 16 && pool.layer_state(1).flushed_blks == 0,
+                            "13+3 owner boundary should keep block 0 unflushed in hot open slot");
+                    CHECK_CUDA(cudaDeviceSynchronize());
+                    std::vector<uint16_t> mat_k(static_cast<size_t>(H_kv) * tot * D);
+                    std::vector<uint16_t> mat_v(static_cast<size_t>(H_kv) * tot * D);
+                    CHECK_CUDA(cudaMemcpy(mat_k.data(), sk, mat_k.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(mat_v.data(), sv, mat_v.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    double dot_k = 0.0, na_k = 0.0, nb_k = 0.0, dot_v = 0.0, na_v = 0.0, nb_v = 0.0;
+                    for (int32_t h = 0; h < H_kv; ++h) {
+                        for (int32_t t = 0; t < 16; ++t) {
+                            for (int32_t d = 0; d < D; ++d) {
+                                const size_t moff = (static_cast<size_t>(h) * tot + t) * D + d;
+                                const size_t roff = (static_cast<size_t>(t) * H_kv + h) * D + d;
+                                float gk = 0.0f, gv = 0.0f;
+                                if (tc.dtype == OasisGgmlDType::F16) {
+                                    __half hh;
+                                    std::memcpy(&hh, &mat_k[moff], 2); gk = __half2float(hh);
+                                    std::memcpy(&hh, &mat_v[moff], 2); gv = __half2float(hh);
+                                } else {
+                                    __nv_bfloat16 bb;
+                                    std::memcpy(&bb, &mat_k[moff], 2); gk = __bfloat162float(bb);
+                                    std::memcpy(&bb, &mat_v[moff], 2); gv = __bfloat162float(bb);
+                                }
+                                double rk = hk1[roff], rv = hv1[roff];
+                                dot_k += rk * gk; na_k += rk * rk; nb_k += static_cast<double>(gk) * gk;
+                                dot_v += rv * gv; na_v += rv * rv; nb_v += static_cast<double>(gv) * gv;
+                            }
+                        }
+                    }
+                    const double ck = dot_k / std::sqrt(na_k * nb_k);
+                    const double cv = dot_v / std::sqrt(na_v * nb_v);
+                    REQUIRE(ck > 0.999 && cv > 0.999, "13+3 exact-boundary shared prefill materialization mismatch");
+                }
+                CHECK_OK(pool.append_prefill_chunk_f32(2, nullptr, nullptr, sp, nt, OasisGgmlLayout::GGML_NHD));
+                CHECK_OK(pool.prefill_materialize_layer_f32(3, nullptr, nullptr, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+                CHECK_OK(pool.append_prefill_chunk_f32(3, nullptr, nullptr, sp, nt, OasisGgmlLayout::GGML_NHD));
+            }
+            CHECK_OK(pool.reset_all());
+            // reset_all() releases prefill scratch; reacquire before chunked prefill below
+            CHECK_OK(pool.ensure_prefill_scratch(256, &sk, &sv, &cap));
+        }
+
+        // Chunked prefill (2 chunks: 128 + 85 = 213) including prefill_materialize on shared layers
+        const int32_t chunks[2][2] = {{0, 128}, {128, 85}};
+        for (int c = 0; c < 2; ++c) {
+            const int32_t sp = chunks[c][0];
+            const int32_t nt = chunks[c][1];
+            const int32_t tot = ((sp + nt + 255) / 256) * 256;
+            const float* ck0 = d_k0 + static_cast<size_t>(sp) * H_kv * D;
+            const float* cv0 = d_v0 + static_cast<size_t>(sp) * H_kv * D;
+            const float* ck1 = d_k1 + static_cast<size_t>(sp) * H_kv * D;
+            const float* cv1 = d_v1 + static_cast<size_t>(sp) * H_kv * D;
+
+            CHECK_OK(pool.prefill_materialize_layer_f32(0, ck0, cv0, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+            CHECK_OK(pool.append_prefill_chunk_f32(0, ck0, cv0, sp, nt, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(pool.prefill_materialize_layer_f32(1, ck1, cv1, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+            CHECK_OK(pool.append_prefill_chunk_f32(1, ck1, cv1, sp, nt, OasisGgmlLayout::GGML_NHD));
+
+            // Shared layers reject non-null k/v and materialize from owner layer 1
+            REQUIRE(pool.prefill_materialize_layer_f32(2, ck1, cv1, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv)
+                    == OasisGgmlStatus::INVALID_ARGUMENT, "shared materialize must reject non-null k/v");
+            CHECK_OK(pool.prefill_materialize_layer_f32(2, nullptr, nullptr, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+            CHECK_OK(pool.append_prefill_chunk_f32(2, nullptr, nullptr, sp, nt, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(pool.prefill_materialize_layer_f32(3, nullptr, nullptr, sp, nt, tot, OasisGgmlLayout::GGML_NHD, sk, sv));
+            CHECK_OK(pool.append_prefill_chunk_f32(3, nullptr, nullptr, sp, nt, OasisGgmlLayout::GGML_NHD));
+        }
+
+        // Eager decode steps crossing block boundaries with distinct Q vectors per shared layer
+        std::vector<float> hq(static_cast<size_t>(H_q) * D);
+        for (int32_t s = 0; s < decode_eager; ++s) {
+            const int32_t pos = prefill_len + s;
+            const float* tk0 = d_k0 + static_cast<size_t>(pos) * H_kv * D;
+            const float* tv0 = d_v0 + static_cast<size_t>(pos) * H_kv * D;
+            const float* tk1 = d_k1 + static_cast<size_t>(pos) * H_kv * D;
+            const float* tv1 = d_v1 + static_cast<size_t>(pos) * H_kv * D;
+
+            for (auto& x : hq) x = dist(rng);
+            CHECK_CUDA(cudaMemcpy(d_q1, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (auto& x : hq) x = dist(rng);
+            CHECK_CUDA(cudaMemcpy(d_q2, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (auto& x : hq) x = dist(rng);
+            CHECK_CUDA(cudaMemcpy(d_q3, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            CHECK_OK(pool.append_decode_token_f32(0, tk0, tv0, pos));
+            CHECK_OK(pool.submit_lookahead_f32(0, d_q1));
+            CHECK_OK(pool.append_decode_token_f32(1, tk1, tv1, pos));
+            CHECK_OK(pool.submit_lookahead_f32(1, d_q1));
+            CHECK_OK(pool.append_decode_token_f32(2, nullptr, nullptr, pos));
+            CHECK_OK(pool.submit_lookahead_f32(2, d_q2));
+            CHECK_OK(pool.append_decode_token_f32(3, nullptr, nullptr, pos));
+            CHECK_OK(pool.submit_lookahead_f32(3, d_q3));
+        }
+        CHECK_OK(pool.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // CUDA Graph capture & multi-step replay across block boundaries (if UVA available)
+        if (pool.is_using_uva()) {
+            cudaStream_t cap_stream = nullptr;
+            CHECK_CUDA(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+            float *d_step_k0 = nullptr, *d_step_v0 = nullptr, *d_step_k1 = nullptr, *d_step_v1 = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_step_k0, static_cast<size_t>(H_kv) * D * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_step_v0, static_cast<size_t>(H_kv) * D * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_step_k1, static_cast<size_t>(H_kv) * D * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_step_v1, static_cast<size_t>(H_kv) * D * sizeof(float)));
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeRelaxed));
+            CHECK_OK(pool.append_decode_token_graph_f32(0, d_step_k0, d_step_v0, cap_stream));
+            CHECK_OK(pool.submit_lookahead_graph_f32(0, d_q1, cap_stream));
+            CHECK_OK(pool.append_decode_token_graph_f32(1, d_step_k1, d_step_v1, cap_stream));
+            CHECK_OK(pool.submit_lookahead_graph_f32(1, d_q1, cap_stream));
+            CHECK_OK(pool.append_decode_token_graph_f32(2, nullptr, nullptr, cap_stream));
+            CHECK_OK(pool.submit_lookahead_graph_f32(2, d_q2, cap_stream));
+            CHECK_OK(pool.append_decode_token_graph_f32(3, nullptr, nullptr, cap_stream));
+            CHECK_OK(pool.submit_lookahead_graph_f32(3, d_q3, cap_stream));
+            CHECK_OK(pool.join_bg_in_capture(cap_stream));
+            CHECK_CUDA(cudaStreamEndCapture(cap_stream, &graph));
+            CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+            for (int32_t s = 0; s < decode_graph; ++s) {
+                const int32_t pos = prefill_len + decode_eager + s;
+                CHECK_CUDA(cudaMemcpyAsync(d_step_k0, d_k0 + static_cast<size_t>(pos) * H_kv * D,
+                                           static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyDeviceToDevice, cap_stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_step_v0, d_v0 + static_cast<size_t>(pos) * H_kv * D,
+                                           static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyDeviceToDevice, cap_stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_step_k1, d_k1 + static_cast<size_t>(pos) * H_kv * D,
+                                           static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyDeviceToDevice, cap_stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_step_v1, d_v1 + static_cast<size_t>(pos) * H_kv * D,
+                                           static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyDeviceToDevice, cap_stream));
+                CHECK_CUDA(cudaGraphLaunch(exec, cap_stream));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(cap_stream));
+            CHECK_OK(pool.sync_host_state(cap_stream));
+            CHECK_CUDA(cudaGraphExecDestroy(exec));
+            CHECK_CUDA(cudaGraphDestroy(graph));
+            CHECK_CUDA(cudaStreamDestroy(cap_stream));
+            CHECK_CUDA(cudaFree(d_step_k0));
+            CHECK_CUDA(cudaFree(d_step_v0));
+            CHECK_CUDA(cudaFree(d_step_k1));
+            CHECK_CUDA(cudaFree(d_step_v1));
+        }
+
+        const int32_t expected_len = pool.is_using_uva() ? total_len : (prefill_len + decode_eager);
+        for (int32_t l = 0; l < 4; ++l) {
+            REQUIRE(pool.layer_state(l).seq_len == expected_len, "shared-KV seq_len mismatch");
+            verify_table_invariants(pool, l, "shared-kv-post-decode");
+        }
+
+        // Verify shared layers' hot slabs match layer 1's reference KV with >0.99 cosine
+        auto raw_to_f32 = [&](uint16_t raw) -> float {
+            if (tc.dtype == OasisGgmlDType::F16) {
+                __half h; std::memcpy(&h, &raw, 2); return __half2float(h);
+            }
+            __nv_bfloat16 b; std::memcpy(&b, &raw, 2); return __bfloat162float(b);
+        };
+        auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                dot += static_cast<double>(a[i]) * b[i];
+                na += static_cast<double>(a[i]) * a[i];
+                nb += static_cast<double>(b[i]) * b[i];
+            }
+            return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+        };
+        for (int32_t l = 2; l <= 3; ++l) {
+            const auto& st = pool.layer_state(l);
+            std::vector<int32_t> g2c(static_cast<size_t>(H_kv) * W);
+            std::vector<uint16_t> hk_raw(static_cast<size_t>(cfg.hot_slab_elems()));
+            std::vector<uint16_t> hv_raw(static_cast<size_t>(cfg.hot_slab_elems()));
+            CHECK_CUDA(cudaMemcpy(g2c.data(), st.gpu_to_cpu, g2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hk_raw.data(), st.hot_k, hk_raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hv_raw.data(), st.hot_v, hv_raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            std::vector<float> ref_k, got_k, ref_v, got_v;
+            for (int32_t h = 0; h < H_kv; ++h) {
+                for (int32_t slot = 0; slot < W; ++slot) {
+                    int32_t blk = g2c[static_cast<size_t>(h) * W + slot];
+                    if (blk < 0) continue;
+                    int32_t valid_toks = std::min(cfg.block_size, expected_len - blk * cfg.block_size);
+                    for (int32_t t = 0; t < valid_toks; ++t) {
+                        int32_t pos = blk * cfg.block_size + t;
+                        for (int32_t d = 0; d < D; ++d) {
+                            size_t hot_off = static_cast<size_t>(h) * cfg.hot_head_stride() +
+                                             static_cast<size_t>(slot) * cfg.hot_slot_stride() +
+                                             static_cast<size_t>(t) * cfg.hot_tok_stride() + d;
+                            size_t ref_off = (static_cast<size_t>(pos) * H_kv + h) * D + d;
+                            ref_k.push_back(hk1[ref_off]); got_k.push_back(raw_to_f32(hk_raw[hot_off]));
+                            ref_v.push_back(hv1[ref_off]); got_v.push_back(raw_to_f32(hv_raw[hot_off]));
+                        }
+                    }
+                }
+            }
+            REQUIRE(cosine_sim(ref_k, got_k) > 0.99 && cosine_sim(ref_v, got_v) > 0.99,
+                    "shared-KV hot slab cosine parity failed");
+        }
+
+        // Regression test: truncate_all(..., explicit_stream) joins pending lookahead on dependent
+        // shared layers before zeroing owner's aliased index (cutoff=149 overlaps blocks read by lookahead).
+        cudaStream_t tr_stream = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&tr_stream, cudaStreamNonBlocking));
+        const int32_t trunc_len = 149;
+        CHECK_OK(pool.submit_lookahead_f32(2, d_q2, tr_stream));
+        CHECK_OK(pool.submit_lookahead_f32(3, d_q3, tr_stream));
+        CHECK_OK(pool.truncate_all(trunc_len, tr_stream));
+        CHECK_CUDA(cudaStreamSynchronize(tr_stream));
+        for (int32_t l = 0; l < 4; ++l) {
+            REQUIRE(pool.layer_state(l).seq_len == trunc_len, "shared-KV truncate seq_len mismatch");
+            verify_table_invariants(pool, l, "shared-kv-truncate");
+        }
+
+        std::vector<uint8_t> blob;
+        CHECK_OK(pool.export_state(blob));
+
+        // Regression test: set_layer_retrieval_head_mask(owner) must reject while any dependent is populated.
+        CHECK_OK(pool.reset_layer(1));
+        REQUIRE(pool.set_layer_retrieval_head_mask(1, 0ULL) == OasisGgmlStatus::INVALID_ARGUMENT,
+                "set_layer_retrieval_head_mask(owner) must fail while dependent layer is populated");
+        OasisGgmlPool pool2;
+        CHECK_OK(pool2.init(cfg));
+        CHECK_OK(pool2.import_state(blob.data(), blob.size(), tr_stream));
+        for (int32_t l = 0; l < 4; ++l) {
+            REQUIRE(pool2.layer_state(l).seq_len == trunc_len, "shared-KV import seq_len mismatch");
+            verify_table_invariants(pool2, l, "shared-kv-import");
+        }
+
+        // Regression test: OKVS1 v3 serializes exact canonical sharing map so ANY differing map
+        // (including same owner count {0,1,1,1} vs {0,0,2,2} and empty snapshots on explicit stream) is rejected.
+        {
+            OasisGgmlConfig cfg_alt = cfg;
+            cfg_alt.layer_kv_source = {0, 0, 2, 2};  // also 2 owners, different map!
+            OasisGgmlPool pool_alt;
+            CHECK_OK(pool_alt.init(cfg_alt));
+            REQUIRE(pool_alt.import_state(blob.data(), blob.size(), tr_stream) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "OKVS1 v3 must reject {0,1,1,1} snapshot imported into {0,0,2,2}");
+
+            // Empty snapshot from {0,1,1,1} must succeed on matching pool (explicit stream) and fail on mismatched pools
+            CHECK_OK(pool2.reset_all());
+            std::vector<uint8_t> empty_blob;
+            CHECK_OK(pool2.export_state(empty_blob));
+            CHECK_OK(pool2.import_state(empty_blob.data(), empty_blob.size(), tr_stream));
+            REQUIRE(pool_alt.import_state(empty_blob.data(), empty_blob.size(), tr_stream) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "OKVS1 v3 must reject empty {0,1,1,1} snapshot into {0,0,2,2}");
+            OasisGgmlPool pool_unshared;
+            CHECK_OK(pool_unshared.init(cfg_unshared));
+            REQUIRE(pool_unshared.import_state(empty_blob.data(), empty_blob.size(), tr_stream) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "OKVS1 v3 must reject empty {0,1,1,1} snapshot into unshared v2 pool");
+            pool_unshared.destroy();
+            pool_alt.destroy();
+        }
+        CHECK_CUDA(cudaStreamDestroy(tr_stream));
+
+        CHECK_CUDA(cudaFree(d_k0));
+        CHECK_CUDA(cudaFree(d_v0));
+        CHECK_CUDA(cudaFree(d_k1));
+        CHECK_CUDA(cudaFree(d_v1));
+        CHECK_CUDA(cudaFree(d_q1));
+        CHECK_CUDA(cudaFree(d_q2));
+        CHECK_CUDA(cudaFree(d_q3));
+        pool2.destroy();
+        pool.destroy();
+    }
+
+    std::printf("PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3686,6 +4090,7 @@ int main() {
     test_async_double_buffered_non_uva_parity();
     test_two_group_head_aware_ring_skip();
     test_broad_model_support_d512_and_rel_pos();
+    test_shared_kv_layers();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

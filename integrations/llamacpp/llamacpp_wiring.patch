@@ -160,10 +160,10 @@ index 22724e8..e339546 100644
      bool display_prompt    = true;  // print prompt before generation
 diff --git a/ggml/include/ggml-oasiskv.h b/ggml/include/ggml-oasiskv.h
 new file mode 100644
-index 0000000..813cd02
+index 0000000..607ac49
 --- /dev/null
 +++ b/ggml/include/ggml-oasiskv.h
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,158 @@
 +#pragma once
 +
 +// ============================================================================
@@ -244,6 +244,8 @@ index 0000000..813cd02
 +    int32_t n_relative_extent;  // Optional indexed relative-position extent (e.g. 1024 for Inkling 2; 0 = disabled)
 +    enum ggml_type kv_type;  // GGML_TYPE_F16 or GGML_TYPE_BF16
 +    int32_t device_id;
++    const int32_t * layer_kv_source;  // Optional length n_full_layers (NULL => all layers own their KV)
++    int32_t         n_layer_kv_source;
 +};
 +
 +struct ggml_oasiskv_hot_view {
@@ -495,10 +497,10 @@ index f2b3740..9015dd9 100644
  
 diff --git a/ggml/src/ggml-cuda/oasiskv.cu b/ggml/src/ggml-cuda/oasiskv.cu
 new file mode 100644
-index 0000000..635564e
+index 0000000..280b525
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/oasiskv.cu
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,682 @@
 +#include "oasiskv.cuh"
 +#include "oasiskv_ggml.h"
 +#include "ggml-impl.h"
@@ -621,6 +623,9 @@ index 0000000..635564e
 +    cfg.device_id      = ggml_cuda_oasiskv_get_physical_device(c.device_id);
 +    cfg.enable_mask    = true;
 +    cfg.mask_n_q_pad   = 1;
++    if (c.layer_kv_source != nullptr && c.n_layer_kv_source > 0) {
++        cfg.layer_kv_source.assign(c.layer_kv_source, c.layer_kv_source + c.n_layer_kv_source);
++    }
 +    return cfg;
 +}
 +
@@ -985,21 +990,30 @@ index 0000000..635564e
 +        }
 +    };
 +
++    const bool is_shared = pool->is_shared_layer(layer);
++
 +    switch (desc->op_kind) {
 +        case GGML_OASISKV_OP_DECODE_APPEND: {
-+            // dst aliases hot_mask; src[1] = k_cur (F32 [D, H_kv, 1]), src[2] = v_cur (F32 [D, H_kv, 1])
-+            const ggml_tensor * k_cur = dst->src[1];
-+            const ggml_tensor * v_cur = dst->src[2];
-+            GGML_ASSERT(k_cur && v_cur);
-+            GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && v_cur->type == GGML_TYPE_F32);
-+            GGML_ASSERT(ggml_is_contiguous(k_cur) && ggml_is_contiguous(v_cur));
++            // Owning layer: src[1] = k_cur (F32 [D, H_kv, 1]), src[2] = v_cur (F32 [D, H_kv, 1])
++            // Shared layer: src[1] = q_cur, src[2] = src_hot_k (dependency edges; k_ptr = v_ptr = nullptr)
++            const float * k_ptr = nullptr;
++            const float * v_ptr = nullptr;
++            if (!is_shared) {
++                const ggml_tensor * k_cur = dst->src[1];
++                const ggml_tensor * v_cur = dst->src[2];
++                GGML_ASSERT(k_cur && v_cur);
++                GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && v_cur->type == GGML_TYPE_F32);
++                GGML_ASSERT(ggml_is_contiguous(k_cur) && ggml_is_contiguous(v_cur));
++                k_ptr = static_cast<const float *>(k_cur->data);
++                v_ptr = static_cast<const float *>(v_cur->data);
++            }
 +            GGML_ASSERT(n_tokens == 1 && n_tokens <= cfg.mask_n_q_pad);
 +
 +            if (is_capturing) {
 +                check_status(pool->append_decode_token_graph_f32(
 +                    layer,
-+                    static_cast<const float *>(k_cur->data),
-+                    static_cast<const float *>(v_cur->data),
++                    k_ptr,
++                    v_ptr,
 +                    stream), "append_decode_token_graph_f32");
 +            } else {
 +                // Reclaim shared 1-layer prefill scratch once when transitioning from prefill to decode
@@ -1009,8 +1023,8 @@ index 0000000..635564e
 +                check_status(pool->wait_layer_ready(layer, stream), "wait_layer_ready");
 +                check_status(pool->append_decode_token_f32(
 +                    layer,
-+                    static_cast<const float *>(k_cur->data),
-+                    static_cast<const float *>(v_cur->data),
++                    k_ptr,
++                    v_ptr,
 +                    start_pos,
 +                    stream), "append_decode_token_f32");
 +            }
@@ -1036,22 +1050,29 @@ index 0000000..635564e
 +
 +        case GGML_OASISKV_OP_PREFILL_MATERIALIZE: {
 +            // dst aliases scratch_k ([D, total_kv_len, H_kv, 1]);
-+            // src[1] = scratch_v ([D, total_kv_len, H_kv, 1]),
-+            // src[2] = k_cur (F32 [D, H_kv, n_tokens]),
-+            // src[3] = v_cur (F32 [D, H_kv, n_tokens])
++            // src[1] = scratch_v ([D, total_kv_len, H_kv, 1])
++            // Owning layer: src[2] = k_cur, src[3] = v_cur (F32 [D, H_kv, n_tokens])
++            // Shared layer: src[2] = q_cur, src[3] = src_hot_k (dependency edges; k_ptr = v_ptr = nullptr)
 +            const ggml_tensor * scratch_v = dst->src[1];
-+            const ggml_tensor * k_cur     = dst->src[2];
-+            const ggml_tensor * v_cur     = dst->src[3];
-+            GGML_ASSERT(scratch_v && k_cur && v_cur);
-+            GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && v_cur->type == GGML_TYPE_F32);
-+            GGML_ASSERT(ggml_is_contiguous(k_cur) && ggml_is_contiguous(v_cur));
++            GGML_ASSERT(scratch_v != nullptr);
 +            GGML_ASSERT(scratch_v->type == dst->type && scratch_v->ne[1] == dst->ne[1]);
++            const float * k_ptr = nullptr;
++            const float * v_ptr = nullptr;
++            if (!is_shared) {
++                const ggml_tensor * k_cur = dst->src[2];
++                const ggml_tensor * v_cur = dst->src[3];
++                GGML_ASSERT(k_cur && v_cur);
++                GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && v_cur->type == GGML_TYPE_F32);
++                GGML_ASSERT(ggml_is_contiguous(k_cur) && ggml_is_contiguous(v_cur));
++                k_ptr = static_cast<const float *>(k_cur->data);
++                v_ptr = static_cast<const float *>(v_cur->data);
++            }
 +
 +            const int32_t total_kv_len = static_cast<int32_t>(dst->ne[1]);
 +            check_status(pool->prefill_materialize_layer_f32(
 +                layer,
-+                static_cast<const float *>(k_cur->data),
-+                static_cast<const float *>(v_cur->data),
++                k_ptr,
++                v_ptr,
 +                start_pos,
 +                n_tokens,
 +                total_kv_len,
@@ -1097,20 +1118,29 @@ index 0000000..635564e
 +        } break;
 +
 +        case GGML_OASISKV_OP_PREFILL_COMMIT: {
-+            // dst aliases attn_out; src[1] = q_cur, src[2] = k_cur, src[3] = v_cur (all F32 contiguous)
++            // dst aliases attn_out; src[1] = q_cur
++            // Owning layer: src[2] = k_cur, src[3] = v_cur (all F32 contiguous)
++            // Shared layer: k_ptr = v_ptr = nullptr
 +            const ggml_tensor * q_cur = dst->src[1];
-+            const ggml_tensor * k_cur = dst->src[2];
-+            const ggml_tensor * v_cur = dst->src[3];
-+            GGML_ASSERT(q_cur && k_cur && v_cur);
++            GGML_ASSERT(q_cur != nullptr);
 +            GGML_ASSERT(q_cur->type == GGML_TYPE_F32 && ggml_is_contiguous(q_cur));
-+            GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && ggml_is_contiguous(k_cur));
-+            GGML_ASSERT(v_cur->type == GGML_TYPE_F32 && ggml_is_contiguous(v_cur));
++            const float * k_ptr = nullptr;
++            const float * v_ptr = nullptr;
++            if (!is_shared) {
++                const ggml_tensor * k_cur = dst->src[2];
++                const ggml_tensor * v_cur = dst->src[3];
++                GGML_ASSERT(k_cur && v_cur);
++                GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && ggml_is_contiguous(k_cur));
++                GGML_ASSERT(v_cur->type == GGML_TYPE_F32 && ggml_is_contiguous(v_cur));
++                k_ptr = static_cast<const float *>(k_cur->data);
++                v_ptr = static_cast<const float *>(v_cur->data);
++            }
 +            GGML_ASSERT(n_tokens > 0);
 +
 +            check_status(pool->append_prefill_chunk_f32(
 +                layer,
-+                static_cast<const float *>(k_cur->data),
-+                static_cast<const float *>(v_cur->data),
++                k_ptr,
++                v_ptr,
 +                start_pos,
 +                n_tokens,
 +                oasiskv::OasisGgmlLayout::GGML_NHD,
@@ -1133,7 +1163,7 @@ index 0000000..635564e
 +
 +const struct ggml_oasiskv_api * ggml_cuda_oasiskv_get_api(void) {
 +    static const ggml_oasiskv_api api = {
-+        /*.version                      =*/ 4u,
++        /*.version                      =*/ 5u,
 +        /*.dev_get_cuda_index           =*/ api_dev_get_cuda_index,
 +        /*.estimate_footprint           =*/ api_estimate_footprint,
 +        /*.pool_create                  =*/ api_pool_create,
@@ -1342,7 +1372,7 @@ index c71582a..c2add8d 100644
 +    llama_oasiskv_params oasiskv;
  };
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a96577f..a770eb2 100644
+index a96577f..d52e271 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -704,7 +704,9 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
@@ -1539,7 +1569,7 @@ index a96577f..a770eb2 100644
          res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
      }
  
-@@ -3469,6 +3512,122 @@ static ggml_tensor * build_attn_scale_kv_output(
+@@ -3469,6 +3512,128 @@ static ggml_tensor * build_attn_scale_kv_output(
      return cur;
  }
  
@@ -1567,24 +1597,30 @@ index a96577f..a770eb2 100644
 +    const auto & ubatch   = gctx.ubatch;
 +    const int64_t n_tokens = gctx.n_tokens;
 +
++    const bool is_shared_kv = mctx_cur->is_oasis_shared_layer(il);
 +    GGML_ASSERT(kq_b == nullptr && "OasisKV does not support dense KQ bias");
 +    GGML_ASSERT(cparams.flash_attn && "OasisKV requires Flash Attention");
-+    GGML_ASSERT(k_cur != nullptr && v_cur != nullptr && "OasisKV requires non-null K/V tensors");
++    if (is_shared_kv) {
++        GGML_ASSERT(k_cur == nullptr && v_cur == nullptr && "OasisKV shared-KV layer expects null K/V tensors");
++    } else {
++        GGML_ASSERT(k_cur != nullptr && v_cur != nullptr && "OasisKV requires non-null K/V tensors");
++    }
 +
 +    // Ensure contiguous F32 inputs for OasisKV CUDA kernels
 +    if (!ggml_is_contiguous(q_cur)) {
 +        q_cur = ggml_cont(ctx0, q_cur);
 +    }
-+    if (!ggml_is_contiguous(k_cur)) {
-+        k_cur = ggml_cont(ctx0, k_cur);
-+    }
-+    if (!ggml_is_contiguous(v_cur)) {
-+        v_cur = ggml_cont(ctx0, v_cur);
-+    }
-+
 +    ggml_build_forward_expand(gf, q_cur);
-+    ggml_build_forward_expand(gf, v_cur);
-+    ggml_build_forward_expand(gf, k_cur);
++    if (!is_shared_kv) {
++        if (!ggml_is_contiguous(k_cur)) {
++            k_cur = ggml_cont(ctx0, k_cur);
++        }
++        if (!ggml_is_contiguous(v_cur)) {
++            v_cur = ggml_cont(ctx0, v_cur);
++        }
++        ggml_build_forward_expand(gf, v_cur);
++        ggml_build_forward_expand(gf, k_cur);
++    }
 +
 +    ggml_tensor * q_fa       = ggml_permute(ctx0, q_cur, 0, 2, 1, 3); // [D, n_tokens, H_q, 1]
 +    ggml_tensor * k_fa       = nullptr;
@@ -1594,7 +1630,7 @@ index a96577f..a770eb2 100644
 +
 +    if (n_tokens == 1) {
 +        // Single-token decode fast path: wait + append + mask/rel_pos refresh in-place, zero-copy hot slab FA
-+        mask_fa = mctx_cur->build_oasis_decode_append(ctx0, il, k_cur, v_cur);
++        mask_fa = mctx_cur->build_oasis_decode_append(ctx0, il, q_cur, k_cur, v_cur);
 +        k_fa    = mctx_cur->get_oasis_hot_k(il);
 +        v_fa    = mctx_cur->get_oasis_hot_v(il);
 +        if (bias_table) {
@@ -1607,7 +1643,7 @@ index a96577f..a770eb2 100644
 +        const int64_t start_pos    = (ubatch.pos && ubatch.n_tokens > 0) ? ubatch.pos[0] : 0;
 +        const int64_t total_kv_len = GGML_PAD(start_pos + n_tokens, 256);
 +
-+        mctx_cur->build_oasis_prefill_materialize(ctx0, il, k_cur, v_cur, total_kv_len, &k_fa, &v_fa);
++        mctx_cur->build_oasis_prefill_materialize(ctx0, il, q_cur, k_cur, v_cur, total_kv_len, &k_fa, &v_fa);
 +        mask_fa = mctx_cur->build_oasis_prefill_mask(ctx0, il, k_fa, n_tokens, total_kv_len);
 +        if (bias_table) {
 +            rel_pos_fa = mctx_cur->build_oasis_prefill_rel_pos(ctx0, il, k_fa, n_tokens, total_kv_len);
@@ -1662,7 +1698,7 @@ index a96577f..a770eb2 100644
  ggml_tensor * llm_graph_context::build_attn(
          llm_graph_input_attn_kv * inp,
          ggml_tensor * wo,
-@@ -3497,6 +3656,12 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3497,6 +3662,12 @@ ggml_tensor * llm_graph_context::build_attn(
  
      build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
  
@@ -1675,7 +1711,7 @@ index a96577f..a770eb2 100644
      // these nodes are added to the graph together so that they are not reordered
      // by doing so, the number of splits in the graph is reduced
      // expand k later to enable rope fusion which directly writes into k-v cache
-@@ -3787,6 +3952,13 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -3787,6 +3958,13 @@ static ggml_tensor * build_attn_iswa_impl(
  
      build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
  
@@ -1784,7 +1820,7 @@ index 65aba2a..63141be 100644
      void clear(bool data) override;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c744431..f6a48b1 100644
+index c744431..77139fc 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
@@ -1797,7 +1833,7 @@ index c744431..f6a48b1 100644
      model(model), hparams(hparams), v_trans(v_trans),
      n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
      attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
-@@ -162,6 +163,348 @@ llama_kv_cache::llama_kv_cache(
+@@ -162,6 +163,398 @@ llama_kv_cache::llama_kv_cache(
  
      const bool is_mla = hparams.is_mla();
  
@@ -1822,6 +1858,8 @@ index c744431..f6a48b1 100644
 +            ggml_backend_buffer_type_t buft      = nullptr;
 +            const ggml_oasiskv_api   * api       = nullptr;
 +            std::vector<uint32_t>      layer_ids;
++            std::vector<int32_t>       layer_kv_source;      // local pool index (self if owner, < self if shared)
++            std::vector<int32_t>       layer_kv_source_il;   // -1 if owner, else model layer id of source
 +            int32_t                    n_head_q  = 0;
 +            int32_t                    n_head_kv = 0;
 +            int32_t                    head_dim  = 0;
@@ -1829,13 +1867,19 @@ index c744431..f6a48b1 100644
 +        };
 +
 +        std::map<int32_t, dev_group> groups;
++        std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> model_il_to_dev_local;
 +        for (uint32_t il = 0; il < n_layer; ++il) {
 +            if (filter && !filter(il)) {
 +                continue;
 +            }
-+            if (!hparams.has_kv(il) || (reuse && reuse(il) >= 0)) {
-+                throw std::runtime_error(format(
-+                    "OasisKV (--oasiskv) does not support shared/reused KV layers (layer %u)", il));
++            const int32_t il_reuse = reuse ? reuse(il) : -1;
++            const bool is_shared_il = (!hparams.has_kv(il) || il_reuse >= 0);
++            if (is_shared_il) {
++                if (hparams.has_kv(il) || il_reuse < 0 || (uint32_t) il_reuse >= il) {
++                    throw std::runtime_error(format(
++                        "OasisKV (--oasiskv) invalid shared/reused KV layer configuration (layer %u, reuse=%d, has_kv=%d)",
++                        il, il_reuse, (int) hparams.has_kv(il)));
++                }
 +            }
 +
 +            auto * dev = model.dev_layer(il);
@@ -1847,7 +1891,7 @@ index c744431..f6a48b1 100644
 +                    il, dev ? ggml_backend_dev_name(dev) : "none"));
 +            }
 +            const ggml_oasiskv_api * api = get_api();
-+            if (!api || api->version != 4u) {
++            if (!api || api->version != 5u) {
 +                throw std::runtime_error("OasisKV CUDA backend API version mismatch");
 +            }
 +
@@ -1871,6 +1915,28 @@ index c744431..f6a48b1 100644
 +                : 0;
 +
 +            auto & g = groups[device_id];
++            int32_t src_local = (int32_t) g.layer_ids.size();
++            int32_t src_il    = -1;
++            if (is_shared_il) {
++                auto it_src = model_il_to_dev_local.find((uint32_t) il_reuse);
++                if (it_src == model_il_to_dev_local.end()) {
++                    throw std::runtime_error(format(
++                        "OasisKV (--oasiskv) shared KV layer %u references source layer %d outside this KV cache",
++                        il, il_reuse));
++                }
++                if (it_src->second.first != device_id) {
++                    throw std::runtime_error(format(
++                        "OasisKV (--oasiskv) shared KV layer %u (CUDA%d) must reside on the same GPU as source layer %d (CUDA%d)",
++                        il, device_id, il_reuse, it_src->second.first));
++                }
++                src_local = it_src->second.second;
++                if (g.layer_kv_source[src_local] != src_local) {
++                    throw std::runtime_error(format(
++                        "OasisKV (--oasiskv) chained shared KV layer %u -> %d is not supported",
++                        il, il_reuse));
++                }
++                src_il = il_reuse;
++            }
 +            if (g.layer_ids.empty()) {
 +                g.device_id = device_id;
 +                g.dev       = dev;
@@ -1884,7 +1950,11 @@ index c744431..f6a48b1 100644
 +                throw std::runtime_error(format(
 +                    "OasisKV (--oasiskv) requires uniform (H_q, H_kv, D, n_rot) across full-attention layers on CUDA%d", device_id));
 +            }
++            const int32_t cur_local = (int32_t) g.layer_ids.size();
 +            g.layer_ids.push_back(il);
++            g.layer_kv_source.push_back(src_local);
++            g.layer_kv_source_il.push_back(src_il);
++            model_il_to_dev_local[il] = { device_id, cur_local };
 +        }
 +
 +        if (groups.empty()) {
@@ -1958,6 +2028,18 @@ index c744431..f6a48b1 100644
 +                ? oasiskv.quest_alpha
 +                : (g.head_dim >= 256 ? 0.25f : 1.0f);
 +
++            const bool has_shared_in_group = [&]() {
++                for (int32_t i = 0; i < (int32_t) g.layer_kv_source.size(); ++i) {
++                    if (g.layer_kv_source[i] != i) {
++                        return true;
++                    }
++                }
++                return false;
++            }();
++            if (has_shared_in_group) {
++                dp->layer_kv_source = g.layer_kv_source;
++            }
++
 +            dp->cfg = {
 +                /*.n_full_layers     =*/ (int32_t) g.layer_ids.size(),
 +                /*.n_head_q          =*/ g.n_head_q,
@@ -1977,6 +2059,8 @@ index c744431..f6a48b1 100644
 +                /*.n_relative_extent =*/ n_rel_extent,
 +                /*.kv_type           =*/ type_k,
 +                /*.device_id         =*/ dev_id,
++                /*.layer_kv_source   =*/ dp->layer_kv_source.empty() ? nullptr : dp->layer_kv_source.data(),
++                /*.n_layer_kv_source =*/ (int32_t) dp->layer_kv_source.size(),
 +            };
 +
 +            g.api->estimate_footprint(&dp->cfg, &dp->footprint);
@@ -2078,12 +2162,13 @@ index c744431..f6a48b1 100644
 +                }
 +
 +                auto info = std::make_unique<oasis_layer_info>();
-+                info->dev_pool    = dp_raw;
-+                info->oasis_layer = local_l;
-+                info->hot_k       = hot_k;
-+                info->hot_v       = hot_v;
-+                info->hot_mask    = hot_mask;
-+                info->hot_rel_pos = hot_rel_pos;
++                info->dev_pool     = dp_raw;
++                info->oasis_layer  = local_l;
++                info->kv_source_il = g.layer_kv_source_il[local_l];
++                info->hot_k        = hot_k;
++                info->hot_v        = hot_v;
++                info->hot_mask     = hot_mask;
++                info->hot_rel_pos  = hot_rel_pos;
 +
 +                auto make_desc = [&](int32_t kind) -> ggml_oasiskv_op_desc {
 +                    return {
@@ -2104,8 +2189,9 @@ index c744431..f6a48b1 100644
 +
 +                oasis_layers.emplace((int32_t) il, std::move(info));
 +
++                const uint32_t scale_il = (g.layer_kv_source_il[local_l] >= 0) ? (uint32_t) g.layer_kv_source_il[local_l] : il;
 +                map_layer_ids[(int32_t) il] = (int32_t) layers.size();
-+                layers.push_back({ il, hot_k, hot_v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, { hot_k }, { hot_v }, nullptr, nullptr });
++                layers.push_back({ il, hot_k, hot_v, model.layers[scale_il].k_cache_s, model.layers[scale_il].v_cache_s, { hot_k }, { hot_v }, nullptr, nullptr });
 +            }
 +
 +            if (dummy_buf) {
@@ -2146,7 +2232,7 @@ index c744431..f6a48b1 100644
      for (uint32_t il = 0; il < n_layer; il++) {
          if (!hparams.has_kv(il)) {
              LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
-@@ -373,6 +708,65 @@ llama_kv_cache::llama_kv_cache(
+@@ -373,6 +766,65 @@ llama_kv_cache::llama_kv_cache(
      debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
  }
  
@@ -2212,7 +2298,7 @@ index c744431..f6a48b1 100644
  void llama_kv_cache::init_rotation(const char * name_tag) {
      if (!(n_rot_k || n_rot_v) || layers.empty()) {
          return;
-@@ -427,6 +821,12 @@ void llama_kv_cache::clear(bool data) {
+@@ -427,6 +879,12 @@ void llama_kv_cache::clear(bool data) {
          v_heads[s] = 0;
      }
  
@@ -2225,7 +2311,7 @@ index c744431..f6a48b1 100644
      if (data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
-@@ -451,6 +851,48 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -451,6 +909,48 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          p1 = std::numeric_limits<llama_pos>::max();
      }
  
@@ -2274,7 +2360,7 @@ index c744431..f6a48b1 100644
      if (seq_id >= 0) {
          auto & cells = v_cells[seq_to_stream[seq_id]];
          auto & head  = v_heads[seq_to_stream[seq_id]];
-@@ -726,6 +1168,21 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+@@ -726,6 +1226,21 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
  }
  
  std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
@@ -2296,7 +2382,7 @@ index c744431..f6a48b1 100644
      auto ret = ctxs_bufs.memory_breakdown();
  
      for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
-@@ -1223,6 +1680,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1223,6 +1738,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -2306,7 +2392,7 @@ index c744431..f6a48b1 100644
      // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
      if (model.arch == LLM_ARCH_STEP35) {
          return false;
-@@ -1295,6 +1755,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+@@ -1295,6 +1813,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
  }
  
  uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -2317,7 +2403,7 @@ index c744431..f6a48b1 100644
      uint32_t result = 0;
  
      // pad the n_kv value so that the graph remains constant across batches and can be reused
-@@ -1374,6 +1838,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
+@@ -1374,6 +1896,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
  }
  
  uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -2327,12 +2413,20 @@ index c744431..f6a48b1 100644
      if (n_stream != 1) {
          return 0;
      }
-@@ -1570,6 +2037,156 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
+@@ -1570,6 +2095,189 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
      return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
  }
  
 +bool llama_kv_cache::is_oasis_layer(int32_t il) const {
 +    return oasis_enabled && oasis_layers.find(il) != oasis_layers.end();
++}
++
++bool llama_kv_cache::is_oasis_shared_layer(int32_t il) const {
++    if (!oasis_enabled) {
++        return false;
++    }
++    auto it = oasis_layers.find(il);
++    return it != oasis_layers.end() && it->second->kv_source_il >= 0;
 +}
 +
 +void llama_kv_cache::set_oasis_step(const llama_ubatch * ubatch, bool causal_attn) const {
@@ -2356,9 +2450,16 @@ index c744431..f6a48b1 100644
 +    return oasis_layers.at(il)->hot_rel_pos;
 +}
 +
-+ggml_tensor * llama_kv_cache::build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur) const {
++ggml_tensor * llama_kv_cache::build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const {
 +    auto * info = oasis_layers.at(il).get();
-+    ggml_tensor * args[5] = { k_cur, v_cur, info->hot_k, info->hot_v, info->hot_rel_pos };
++    ggml_tensor * dep0 = k_cur;
++    ggml_tensor * dep1 = v_cur;
++    if (info->kv_source_il >= 0) {
++        GGML_ASSERT(k_cur == nullptr && v_cur == nullptr);
++        dep0 = q_cur;
++        dep1 = oasis_layers.at(info->kv_source_il)->hot_k;
++    }
++    ggml_tensor * args[5] = { dep0, dep1, info->hot_k, info->hot_v, info->hot_rel_pos };
 +    const int n_args = info->hot_rel_pos ? 5 : 4;
 +    ggml_tensor * res = ggml_custom_inplace(
 +            ctx, info->hot_mask, args, n_args,
@@ -2383,7 +2484,7 @@ index c744431..f6a48b1 100644
 +
 +void llama_kv_cache::build_oasis_prefill_materialize(
 +        ggml_context * ctx, int32_t il,
-+        ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len,
++        ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len,
 +        ggml_tensor ** out_k, ggml_tensor ** out_v) const {
 +    auto * info = oasis_layers.at(il).get();
 +    auto * dp   = info->dev_pool;
@@ -2428,7 +2529,14 @@ index c744431..f6a48b1 100644
 +        sv->data   = dp->scratch_v_ptr;
 +    }
 +
-+    ggml_tensor * args[3] = { sv, k_cur, v_cur };
++    ggml_tensor * dep1 = k_cur;
++    ggml_tensor * dep2 = v_cur;
++    if (info->kv_source_il >= 0) {
++        GGML_ASSERT(k_cur == nullptr && v_cur == nullptr);
++        dep1 = q_cur;
++        dep2 = oasis_layers.at(info->kv_source_il)->hot_k;
++    }
++    ggml_tensor * args[3] = { sv, dep1, dep2 };
 +    ggml_tensor * mat_k = ggml_custom_inplace(
 +            ctx, sk, args, 3,
 +            dp->api->cpu_abort_guard,
@@ -2471,12 +2579,23 @@ index c744431..f6a48b1 100644
 +
 +ggml_tensor * llama_kv_cache::build_oasis_prefill_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const {
 +    auto * info = oasis_layers.at(il).get();
-+    ggml_tensor * args[3] = { q_cur, k_cur, v_cur };
-+    ggml_tensor * res = ggml_custom_inplace(
-+            ctx, attn_out, args, 3,
-+            info->dev_pool->api->cpu_abort_guard,
-+            GGML_OASISKV_CUSTOM_MAGIC,
-+            &info->desc_prefill_commit);
++    ggml_tensor * res = nullptr;
++    if (info->kv_source_il >= 0) {
++        GGML_ASSERT(k_cur == nullptr && v_cur == nullptr);
++        ggml_tensor * args[2] = { q_cur, oasis_layers.at(info->kv_source_il)->hot_k };
++        res = ggml_custom_inplace(
++                ctx, attn_out, args, 2,
++                info->dev_pool->api->cpu_abort_guard,
++                GGML_OASISKV_CUSTOM_MAGIC,
++                &info->desc_prefill_commit);
++    } else {
++        ggml_tensor * args[3] = { q_cur, k_cur, v_cur };
++        res = ggml_custom_inplace(
++                ctx, attn_out, args, 3,
++                info->dev_pool->api->cpu_abort_guard,
++                GGML_OASISKV_CUSTOM_MAGIC,
++                &info->desc_prefill_commit);
++    }
 +    ggml_format_name(res, "oasiskv_prefill_commit_l%d", il);
 +    return res;
 +}
@@ -2484,7 +2603,7 @@ index c744431..f6a48b1 100644
  ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
      const uint32_t n_tokens = ubatch.n_tokens;
  
-@@ -2359,6 +2976,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2359,6 +3067,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -2496,7 +2615,7 @@ index c744431..f6a48b1 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2440,6 +3062,11 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2440,6 +3153,11 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -2508,7 +2627,7 @@ index c744431..f6a48b1 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -2468,6 +3095,9 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2468,6 +3186,9 @@ const slot_info_vec_t *   sinfos_in) {
          io.read(&cell_count, sizeof(cell_count));
  
          if (cell_count == 0) {
@@ -2518,7 +2637,7 @@ index c744431..f6a48b1 100644
              // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
              if (sinfos_in && !(*sinfos_in)[s].empty()) {
                  throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
-@@ -2533,6 +3163,47 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+@@ -2533,6 +3254,47 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
  }
  
  void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
@@ -2566,7 +2685,7 @@ index c744431..f6a48b1 100644
      const auto & cells = v_cells[cr.strm];
  
      const uint32_t v_trans = this->v_trans ? 1 : 0;
-@@ -2812,6 +3483,47 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2812,6 +3574,47 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
  }
  
  bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
@@ -2614,7 +2733,7 @@ index c744431..f6a48b1 100644
      auto & cells = v_cells[strm];
  
      // batch the scatter reads per contiguous run of destination indices
-@@ -3011,7 +3723,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
+@@ -3011,7 +3814,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
  
  // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
  void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
@@ -2623,7 +2742,7 @@ index c744431..f6a48b1 100644
          clear(true);
          return;
      }
-@@ -3095,10 +3807,15 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
+@@ -3095,10 +3898,15 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
  
  llama_kv_cache_context::llama_kv_cache_context(
          llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
@@ -2642,7 +2761,7 @@ index c744431..f6a48b1 100644
  
      const uint32_t n_stream = kv->get_n_stream();
  
-@@ -3208,6 +3925,58 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
+@@ -3208,6 +4016,62 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
      return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
  }
  
@@ -2652,6 +2771,10 @@ index c744431..f6a48b1 100644
 +
 +bool llama_kv_cache_context::is_oasis_layer(int32_t il) const {
 +    return kv->is_oasis_layer(il);
++}
++
++bool llama_kv_cache_context::is_oasis_shared_layer(int32_t il) const {
++    return kv->is_oasis_shared_layer(il);
 +}
 +
 +int32_t llama_kv_cache_context::get_oasis_hot_kv_len() const {
@@ -2674,16 +2797,16 @@ index c744431..f6a48b1 100644
 +    return kv->get_oasis_hot_rel_pos(il);
 +}
 +
-+ggml_tensor * llama_kv_cache_context::build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur) const {
-+    return kv->build_oasis_decode_append(ctx, il, k_cur, v_cur);
++ggml_tensor * llama_kv_cache_context::build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const {
++    return kv->build_oasis_decode_append(ctx, il, q_cur, k_cur, v_cur);
 +}
 +
 +ggml_tensor * llama_kv_cache_context::build_oasis_decode_lookahead(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur) const {
 +    return kv->build_oasis_decode_lookahead(ctx, il, attn_out, q_cur);
 +}
 +
-+void llama_kv_cache_context::build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const {
-+    kv->build_oasis_prefill_materialize(ctx, il, k_cur, v_cur, total_kv_len, out_k, out_v);
++void llama_kv_cache_context::build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const {
++    kv->build_oasis_prefill_materialize(ctx, il, q_cur, k_cur, v_cur, total_kv_len, out_k, out_v);
 +}
 +
 +ggml_tensor * llama_kv_cache_context::build_oasis_prefill_mask(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const {
@@ -2702,7 +2825,7 @@ index c744431..f6a48b1 100644
      return kv->build_input_k_idxs(ctx, ubatch);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e..29afd73 100644
+index acff46e..44f0295 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -4,6 +4,7 @@
@@ -2727,7 +2850,7 @@ index acff46e..29afd73 100644
  
      //
      // llama_memory_i
-@@ -214,6 +217,23 @@ public:
+@@ -214,6 +217,24 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
  
@@ -2735,15 +2858,16 @@ index acff46e..29afd73 100644
 +    bool    is_oasiskv_active() const override { return oasis_enabled; }
 +    bool    is_oasis_enabled() const { return oasis_enabled; }
 +    bool    is_oasis_layer(int32_t il) const;
++    bool    is_oasis_shared_layer(int32_t il) const;
 +    int32_t get_oasis_hot_kv_len() const { return oasis_hot_kv_len; }
 +    void    set_oasis_step(const llama_ubatch * ubatch, bool causal_attn) const;
 +
 +    ggml_tensor * get_oasis_hot_k(int32_t il) const;
 +    ggml_tensor * get_oasis_hot_v(int32_t il) const;
 +    ggml_tensor * get_oasis_hot_rel_pos(int32_t il) const;
-+    ggml_tensor * build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
++    ggml_tensor * build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
 +    ggml_tensor * build_oasis_decode_lookahead(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur) const;
-+    void          build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const;
++    void          build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const;
 +    ggml_tensor * build_oasis_prefill_mask(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
 +    ggml_tensor * build_oasis_prefill_rel_pos(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
 +    ggml_tensor * build_oasis_prefill_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
@@ -2751,7 +2875,7 @@ index acff46e..29afd73 100644
      //
      // preparation API
      //
-@@ -351,6 +371,67 @@ private:
+@@ -351,6 +372,69 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
@@ -2763,6 +2887,7 @@ index acff46e..29afd73 100644
 +        const ggml_oasiskv_api   * api       = nullptr;
 +        void                     * pool      = nullptr;
 +        ggml_oasiskv_config        cfg{};
++        std::vector<int32_t>       layer_kv_source;
 +        ggml_oasiskv_footprint     footprint{};
 +        ggml_backend_buffer_ptr    dummy_buf;
 +        ggml_backend_buffer_ptr    scratch_k_buf;
@@ -2791,9 +2916,10 @@ index acff46e..29afd73 100644
 +    };
 +
 +    struct oasis_layer_info {
-+        oasis_dev_pool * dev_pool    = nullptr;
-+        int32_t          oasis_layer = -1;
-+        ggml_tensor    * hot_k       = nullptr; // [D, W*B, H_kv, 1]
++        oasis_dev_pool * dev_pool     = nullptr;
++        int32_t          oasis_layer  = -1;
++        int32_t          kv_source_il = -1; // -1 if owner; else model layer id of source KV layer
++        ggml_tensor    * hot_k        = nullptr; // [D, W*B, H_kv, 1]
 +        ggml_tensor    * hot_v       = nullptr; // [D, W*B, H_kv, 1]
 +        ggml_tensor    * hot_mask    = nullptr; // [W*B, 1, 1, 1] F16 (shared across heads)
 +        ggml_tensor    * hot_rel_pos = nullptr; // [W*B, 1] I32 (optional, when n_relative_extent > 0)
@@ -2819,22 +2945,23 @@ index acff46e..29afd73 100644
      size_t total_size() const;
  
      size_t size_k_bytes() const;
-@@ -448,6 +529,22 @@ public:
+@@ -448,6 +532,23 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
  
 +    // OasisKV integration forwarding
 +    bool    is_oasis_enabled() const;
 +    bool    is_oasis_layer(int32_t il) const;
++    bool    is_oasis_shared_layer(int32_t il) const;
 +    int32_t get_oasis_hot_kv_len() const;
 +    void    set_oasis_step(const llama_ubatch * ubatch, bool causal_attn) const;
 +
 +    ggml_tensor * get_oasis_hot_k(int32_t il) const;
 +    ggml_tensor * get_oasis_hot_v(int32_t il) const;
 +    ggml_tensor * get_oasis_hot_rel_pos(int32_t il) const;
-+    ggml_tensor * build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
++    ggml_tensor * build_oasis_decode_append(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
 +    ggml_tensor * build_oasis_decode_lookahead(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur) const;
-+    void          build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const;
++    void          build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const;
 +    ggml_tensor * build_oasis_prefill_mask(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
 +    ggml_tensor * build_oasis_prefill_rel_pos(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
 +    ggml_tensor * build_oasis_prefill_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
@@ -3037,6 +3164,31 @@ index b836366..26b71a6 100644
                      }
                  }
              }
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 491ef12..39ee90b 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -1,5 +1,6 @@
+ #include "models.h"
+ #include "llama-impl.h"
++#include "llama-kv-cache-iswa.h"
+ 
+ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
+     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+@@ -220,8 +221,12 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+     const bool needs_unmasked_nextn =
+         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+ 
+-    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
++    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer.
++    // When OasisKV is active on the global KV cache, keep full n_tokens rows during prefill so shared global
++    // attention layers share the same causal mask and chunk sizing as owning global layers (decode n_tokens == 1 is unaffected).
++    const bool oasis_base = inp_attn->mctx && inp_attn->mctx->get_base() && inp_attn->mctx->get_base()->is_oasis_enabled();
+     bool prune_shared = !needs_unmasked_nextn &&
++                        !oasis_base &&
+                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
+                         !cparams.embeddings;
+     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
 diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
 index 1ddd73c..86b814f 100644
 --- a/tools/llama-bench/llama-bench.cpp

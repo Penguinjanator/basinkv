@@ -957,3 +957,48 @@ Paired live SGLang runs (`context_length = 262,144`, `chunked_prefill_size = 8,1
 | **`Inkling 2 Mini`** (`W=3072, C=8`, Run 2*) | `d = 131,072` | `23.68 t/s` | **`25.34 t/s`** (`1.07x`) | `24.04 t/s` (`1.02x`) | **`1.07x`** |
 
 *\*Run 2 (`d = 131,072`) ran on a separate Modal A100 container with lower absolute throughput across all three `Inkling 2 Mini` arms (including stock); all three arms ran back-to-back on the same container, preserving the relative `1.07x` speedup.*
+
+---
+
+### 8.23 Live Broad-Model Closure: `Gemma 4 31B`, `Gemma 4 E4B` (Shared-KV), `Gemma 3 27B`, and `gpt-oss 20B` (`2026-12-02`, Modal A100-SXM4-80GB & L4)
+
+- **Shared-KV tail layer implementation (`integrations/llamacpp/`):** Added `OasisGgmlConfig::layer_kv_source` aliasing (shared tail layers alias the owning global layer's host cold KV and block index with zero extra host RAM or index VRAM, while maintaining private GPU hot slabs and CUDA-graph-safe decode append/rotate kernels), exact canonical sharing-map serialization in `OKVS1` v3 (preserving bit-exact v2 for unshared configs), `gemma4.cpp` unpruned prefill guard when OasisKV is active on `kv_base`, and `TEST 5b` in `test_oasiskv_ggml.cu` (100% PASS on L4 `sm_89`, Codex Sol `gpt-6.2-sol` final verdict: **GO**).
+- **Live real-weights checkpoints (`llama.cpp` `ca123ba76`, CUDA 12.6, `-ngl 99 -fa 1 -b 2048 -ub 2048`, `W = 2,048, C = 8`):**
+  - `Gemma 4 31B` (`unsloth/gemma-4-31B-it-GGUF` / `gemma-4-31B-it-Q4_K_M.gguf`, `17.05 GiB`, A100-80GB): 50 SWA-1024 (`D=256`) + 10 Global (`D=512, H_kv=4`).
+  - `Gemma 4 E4B` (`unsloth/gemma-4-E4B-it-GGUF` / `gemma-4-E4B-it-Q4_K_M.gguf`, `4.62 GiB`, L4 24 GB): 42 layers, `num_kv_shared_layers = 18`, `D = 512` global.
+  - `Gemma 3 27B` (`unsloth/gemma-3-27b-it-GGUF` / `gemma-3-27b-it-Q4_K_M.gguf`, `15.40 GiB`, A100-80GB): 52 SWA-1024 + 10 Global (`D=128`).
+  - `gpt-oss 20B` (`unsloth/gpt-oss-20b-GGUF` / `gpt-oss-20b-Q4_K_M.gguf`, `10.81 GiB`, A100-80GB): 12 SWA-128 + 12 Global (`D=64`, learned attention `sinks`).
+
+#### A. Short Greedy Parity (`--temp 0 --top-k 1 --seed 42`, `-n 40`) & ~32K Passkey Retrieval (`depth = 25%`)
+
+| Model (GPU) | Arm | Short Greedy Parity vs. Stock | Long Passkey Prompt | Passkey Result | Long Prompt Prefill / Decode |
+|---|---|---|---:|---|---|
+| **`Gemma 4 31B`** (A100) | Stock (`FA=1`) | Baseline | `30,095` tok | **PASS** (`GEMMA431B-BASIN-84192`) | `898.2 t/s` / `39.22 t/s` |
+| **`Gemma 4 31B`** (A100) | **BasinKV `Quest + INT8` (`a=0.25`)** | **100% Exact Match** | `30,095` tok | **PASS** (`GEMMA431B-BASIN-84192`) | `847.2 t/s` / `39.83 t/s` |
+| **`Gemma 4 31B`** (A100) | **BasinKV `Sphere + WHT-INT4` (`b=0.10`)** | **100% Exact Match** | `30,095` tok | **PASS** (`GEMMA431B-BASIN-84192`) | `868.7 t/s` / `39.99 t/s` |
+| **`Gemma 4 E4B`** (L4) | Stock (`FA=1`) | Baseline | `30,095` tok | **PASS** (`GEMMA4E4B-BASIN-49207`) | `4,201.3 t/s` / `50.97 t/s` |
+| **`Gemma 4 E4B`** (L4) | **BasinKV `Quest + INT8` (`a=0.25`)** | **100% Exact Match** | `30,095` tok | **PASS** (`GEMMA4E4B-BASIN-49207`) | `2,425.6 t/s` / **`58.68 t/s`** |
+| **`Gemma 4 E4B`** (L4) | **BasinKV `Sphere + WHT-INT4` (`b=0.10`)** | **100% Exact Match** | `30,095` tok | **PASS** (`GEMMA4E4B-BASIN-49207`) | `2,447.0 t/s` / **`57.23 t/s`** |
+| **`Gemma 3 27B`** (A100) | Stock (`FA=1`) | Baseline | `30,095` tok | **PASS** (`GEMMA327B-BASIN-61409`) | `1,534.3 t/s` / `44.97 t/s` |
+| **`Gemma 3 27B`** (A100) | **BasinKV `Quest + INT8` (`a=0.25`)** | **100% Exact Match** | `30,095` tok | **PASS** (`GEMMA327B-BASIN-61409`) | `1,435.8 t/s` / `46.09 t/s` |
+| **`Gemma 3 27B`** (A100) | **BasinKV `Sphere + WHT-INT4` (`b=0.10`)** | **100% Exact Match** | `30,095` tok | **PASS** (`GEMMA327B-BASIN-61409`) | `1,463.3 t/s` / **`47.03 t/s`** |
+| **`gpt-oss 20B`** (A100) | Stock (`FA=1`) | Baseline | `31,079` tok | **PASS** (`GPTOSS20B-BASIN-39527`) | `6,507.2 t/s` / `169.27 t/s` |
+| **`gpt-oss 20B`** (A100) | **BasinKV `Quest + INT8` (`a=0.25`)** | **100% Exact Match** | `31,079` tok | **PASS** (`GPTOSS20B-BASIN-39527`) | `5,577.3 t/s` / `168.16 t/s` |
+| **`gpt-oss 20B`** (A100) | BasinKV `Sphere + WHT-INT4` (`b=0.10`) | **100% Exact Match** | `31,079` tok | FAIL (narrow `D=64`, `-n 32` cap) | `5,663.1 t/s` / `169.25 t/s` |
+
+#### B. `llama-bench` Decode Scaling (`tg64`, `-fa 1 -b 2048 -ub 2048 -p 0 -n 64 -r 1`, `W = 2048, C = 8`)
+
+| Model (GPU) | Context Depth | Stock (`FA=1`) | BasinKV `Quest + INT8` | BasinKV `Sphere + WHT-INT4` | Best Speedup vs. Stock |
+|---|---:|---:|---:|---:|---:|
+| **`Gemma 4 31B`** (A100) | `d = 0` | `46.93 t/s` | `45.41 t/s` | `46.12 t/s` | `0.98x` |
+| **`Gemma 4 31B`** (A100) | `d = 65,536` | `37.72 t/s` | `40.48 t/s` (`1.07x`) | **`42.08 t/s`** | **`1.12x`** |
+| **`Gemma 4 31B`** (A100) | `d = 131,072` | `32.84 t/s` | `38.49 t/s` (`1.17x`) | **`41.33 t/s`** | **`1.26x`** |
+| **`Gemma 4 E4B`** (L4) | `d = 0` | `59.58 t/s` | `65.54 t/s` | `65.61 t/s` | `1.10x` |
+| **`Gemma 4 E4B`** (L4) | `d = 65,536` | `42.55 t/s` | `60.39 t/s` (`1.42x`) | **`61.95 t/s`** | **`1.46x`** |
+| **`Gemma 4 E4B`** (L4) | `d = 131,072` | `31.69 t/s` | `57.50 t/s` (`1.81x`) | **`61.46 t/s`** | **`1.94x`** |
+| **`Gemma 3 27B`** (A100) | `d = 0` | `51.13 t/s` | `49.78 t/s` | `50.68 t/s` | `0.99x` |
+| **`Gemma 3 27B`** (A100) | `d = 65,536` | `43.08 t/s` | `46.68 t/s` (`1.08x`) | **`47.44 t/s`** | **`1.10x`** |
+| **`Gemma 3 27B`** (A100) | `d = 131,072` | `37.88 t/s` | **`46.47 t/s`** (`1.23x`) | `46.39 t/s` (`1.22x`) | **`1.23x`** |
+| **`gpt-oss 20B`** (A100) | `d = 0` | `161.12 t/s` | `176.20 t/s` | `183.94 t/s` | `1.14x` |
+| **`gpt-oss 20B`** (A100) | `d = 65,536` | `164.81 t/s` | `169.41 t/s` (`1.03x`) | **`176.76 t/s`** | **`1.07x`** |
+| **`gpt-oss 20B`** (A100) | `d = 131,072` | `140.25 t/s` | `142.84 t/s` (`1.02x`) | **`168.74 t/s`** | **`1.20x`** |
