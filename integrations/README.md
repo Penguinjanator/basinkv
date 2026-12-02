@@ -3,6 +3,7 @@
 This directory houses BasinKV's three serving engine integrations, all sharing the same core algorithmic primitives (`Shrunk-Box Quest` INT8, `SphereIndex` INT4 WHT, `INT8` and `WHT-INT4` host KV compression, capped `W`-block GPU working sets, and 4 KB-aligned `OKVP1` / `OKVS1` tiered prefix caches). For v0.1 backward compatibility, Python imports, C++ symbols, and CLI flags retain the `oasiskv` namespace.
 
 - **Repository overview:** [`../README.md`](../README.md)
+- **Supported models & architectures:** [`../docs/SUPPORTED_MODELS.md`](../docs/SUPPORTED_MODELS.md)
 - **Documentation hub:** [`../docs/README.md`](../docs/README.md)
 - **Tuning & tradeoff recipes:** [`../docs/TINKERING_AND_TUNING.md`](../docs/TINKERING_AND_TUNING.md)
 - **Per-engine guides:** [`llamacpp/README.md`](llamacpp/README.md) | [`sglang/README.md`](sglang/README.md) ([`WIRING_PATCH.md`](sglang/WIRING_PATCH.md)) | [`vllm/README.md`](vllm/README.md)

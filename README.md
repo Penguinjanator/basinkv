@@ -7,6 +7,7 @@ Long-context serving hits a hard memory wall because KV cache grows linearly wit
 - **Launch overview:** [zellige.ai/research/basinkv-launch](https://zellige.ai/research/basinkv-launch) ([local markdown](docs/paper/basinkv_launch_post.md))
 - **Technical paper:** [zellige.ai/research/basinkv](https://zellige.ai/research/basinkv) ([local markdown](docs/paper/oasiskv_v2_paper.md))
 - **Documentation hub:** [`docs/README.md`](docs/README.md)
+- **Supported models & architectures:** [`docs/SUPPORTED_MODELS.md`](docs/SUPPORTED_MODELS.md)
 - **Tuning & flag reference:** [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md)
 - **Engine integration guides:** [`integrations/README.md`](integrations/README.md)
 - **Benchmark log:** [`docs/summaries/benchmark-track-a-oasiskv.md`](docs/summaries/benchmark-track-a-oasiskv.md)
@@ -98,6 +99,8 @@ vllm serve Qwen/Qwen3-8B --no-enable-prefix-caching --kv-transfer-config '{
 
 ## Supported Model Architectures
 
+Full architectural compatibility matrix and live-verified checkpoints across all three engines: [`docs/SUPPORTED_MODELS.md`](docs/SUPPORTED_MODELS.md).
+
 | Model family | Examples | `llama.cpp` | `SGLang` | `vLLM V1` |
 |---|---|---|---|---|
 | **Dense GQA / MHA** (`D in {64..512}`) | `Qwen3-8B`, `Llama-3.1/3.3`, `Mistral`, `Phi-4` | Yes | Yes | Yes |
@@ -115,6 +118,8 @@ vllm serve Qwen/Qwen3-8B --no-enable-prefix-caching --kv-transfer-config '{
 | **llama.cpp** `Qwen3.6-35B-A3B` Q4_K_M @ 256K | NVIDIA L4 (24 GB) | CUDA OOM (from 64K) | **67.12 tok/s**, `84.8 MiB` GPU KV+idx (`21.4 GiB` peak) | Live 64K & 203K passkeys: **PASS** |
 | **llama.cpp** `Qwen3.6-35B-A3B` Q4_K_M @ 256K | A100-80GB PCIe | 95.01 tok/s (`31.5 GiB`) | **141.12 tok/s (1.49x)**, `22.4 GiB` (`-8.91 GiB`) | 18/18 iterative coding; 96.2% retrieval @ 240K |
 | **llama.cpp** `Qwen3-8B` Q4_K_M @ 128K | A100-80GB PCIe | 54.28 tok/s | **124.29 tok/s (2.29x)** | 16/18 coding (`W = 4,096`) |
+| **llama.cpp** `Gemma 4 26B-A4B` IQ4_NL (`D = 512`) @ 128K | A100-SXM4-80GB | 98.45 tok/s | **115.30 tok/s (1.17x)** (`Sphere+WHT4`) / `109.93` (`Quest+INT8`) | 100% short parity; 30K passkey: **PASS** (both tiers) |
+| **llama.cpp** `Inkling 2 Mini` Q4_K_M (looped + SWA) @ 64K / 128K | A100-SXM4-80GB | 59.39 tok/s @ 64K | **64.36 tok/s (1.08x)** @ 64K; **1.07x** @ 128K | 100% short parity; 35K passkey: **PASS** (both tiers) |
 | **SGLang** `Qwen3.8-27B` BF16, `B = 16 x 64K` (1.02M tok) | 1x A100-80GB | OOM w/ MTP (~97 no-MTP cap) | **581.4 tok/s** w/ native MTP, `18.13 GB` free | **16/16** unique passkeys |
 | **SGLang** `Qwen3.8-27B-FP8`, `B = 16 x 64K` (1.02M tok) | 1x H100-80GB | 358.0 tok/s FP8 KV (`264.8 s`) / 33.9 BF16 KV | **470.4 tok/s (1.31x)**, `130.3 s` wall (**2.03x** vs FP8 KV) | **16/16** passkeys; 5/5 64K RULER |
 | **SGLang** cold block-sparse prefill @ 240K | 1x H100-80GB | 43.88 s dense streaming TTFT | **33.38 s (-10.50 s)** via fused Triton + UVA gather | **40/40** RULER fields (64K to 240K) |

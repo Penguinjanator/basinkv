@@ -922,3 +922,38 @@ Paired live SGLang runs (`context_length = 262,144`, `chunked_prefill_size = 8,1
   1. `wht_int4` uniquely compresses runner-up tail margins on rare exact identifiers by ~5 nats (`+7.75` to `+7.88` vs `+12.50` to `+13.12` for `int8` and BF16), independent of MTP.
   2. 199K `NEXTN` MTP structural spikes were driven by `sphere_int4` + MTP (even lossless BF16 + `sphere_int4` + MTP spiked `+6.12` nats at `tc3_m10`).
   3. **Arm 4 (`int8` + `quest_int8` `alpha=0.25` + `NEXTN` MTP)** matched BF16 identifier margins (`+12.75` exact / `+12.88` clean), achieved the tightest 199K MTP stability (`-0.06` mean / `+1.50` worst), passed `8/8` (`105/105`) 64K exact IDs, and became the recommended quality default across `llama.cpp`, SGLang, and vLLM, with `wht_int4` + `sphere_int4` positioned as the high-compression tier for tight RAM/NVMe or peak concurrency.
+
+---
+
+### 8.22 Live Broad-Model Verification: `Gemma 4 26B-A4B` (`D = 512`) and `Inkling 2 Mini` (`inkling2_loop`) (`2026-12-01`, Modal A100-SXM4-80GB)
+
+- **Build & Target:** Upstream `llama.cpp` `ca123ba76311290ec6ab041dd2058fed8d9f03d2` patched via `integrations/llamacpp/apply_llamacpp_wiring.py`, CUDA 12.6 (`sm_80`), `-ngl 99 -fa 1 -b 2048 -ub 2048`, running on Modal `NVIDIA A100-SXM4-80GB`.
+- **Two newly verified hybrid topologies:**
+  1. **`Gemma 4 26B-A4B`** (`unsloth/gemma-4-26B-A4B-it-GGUF` / `gemma-4-26B-A4B-it-UD-IQ4_NL.gguf`, `12.66 GiB`, `25.23 B` MoE): `llama_kv_cache_iswa` with 25 SWA-1024 layers (`D = 256`) + 5 Global layers (`D = 512`, `k_eq_v = True`, `scaling = 1.0`). Runs through unmodified `ggml_flash_attn_ext` using a shared `ne[2] = 1` mask (`W = 2,048`, `C = 8`).
+  2. **`Inkling 2 Mini`** (`unsloth/Inkling-2-Mini-GGUF` / `Inkling-2-Mini-UD-Q4_K_M.gguf`, `15.46 GiB`, `26.07 B` looped 24 physical -> 48 logical visits): `llama_memory_hybrid_iswa_rel` with 40 SWA-1024 + ShortConv visits + 8 Global visits (`D = 128`, `n_rot = 0` pure NoPE, `rel_extent = 1024`, per-query sink). Auto-clamps `local_blocks = 65` (`1 + ceil(1023/16)`) with CUDA-graph-safe `hot_rel_pos` (`W = 3,072`, `C = 8`).
+
+#### A. Short Greedy Parity (`--temp 0 --top-k 1 --seed 42`, `-n 40`) & ~32K Passkey Retrieval (`depth = 25%`)
+
+| Model | Arm | Short Greedy Parity vs. Stock | Long Passkey Prompt | Passkey Result | Long Prompt Prefill / Decode |
+|---|---|---|---:|---|---|
+| **`Gemma 4 26B-A4B`** | Stock (`FA=1`) | Baseline | `30,089` tok | **PASS** (`GEMMA4-BASIN-73914`) | `4,272.3 t/s` / `102.43 t/s` |
+| **`Gemma 4 26B-A4B`** | **BasinKV `Quest + INT8` (`a=0.25`)** | **100% Exact Match** | `30,089` tok | **PASS** (`GEMMA4-BASIN-73914`) | `3,809.5 t/s` / `88.57 t/s` |
+| **`Gemma 4 26B-A4B`** | **BasinKV `Sphere + WHT-INT4` (`b=0.10`)** | **100% Exact Match** | `30,089` tok | **PASS** (`GEMMA4-BASIN-73914`) | `3,872.7 t/s` / `95.71 t/s` |
+| **`Inkling 2 Mini`** | Stock (`FA=1`) | Baseline | `35,084` tok | **PASS** (`INKLING2-BASIN-58241`) | `1,541.0 t/s` / `27.85 t/s` |
+| **`Inkling 2 Mini`** | **BasinKV `Quest + INT8` (`a=0.25`)** | **100% Exact Match** | `35,084` tok | **PASS** (`INKLING2-BASIN-58241`) | `1,619.2 t/s` / `25.69 t/s` |
+| **`Inkling 2 Mini`** | **BasinKV `Sphere + WHT-INT4` (`b=0.10`)** | **100% Exact Match** | `35,084` tok | **PASS** (`INKLING2-BASIN-58241`) | `1,630.9 t/s` / `24.53 t/s` |
+
+#### B. `llama-bench` Decode Scaling (`tg64`, `-fa 1 -b 2048 -ub 2048 -p 0 -n 64 -r 1`)
+
+| Model | Context Depth | Stock (`FA=1`) | BasinKV `Quest + INT8` | BasinKV `Sphere + WHT-INT4` | Best Speedup vs. Stock |
+|---|---:|---:|---:|---:|---:|
+| **`Gemma 4 26B-A4B`** (`W=2048, C=8`) | `d = 0` | `130.16 t/s` | `125.10 t/s` | `130.18 t/s` | `1.00x` |
+| **`Gemma 4 26B-A4B`** (`W=2048, C=8`) | `d = 32,768` | `118.47 t/s` | `119.25 t/s` | **`123.97 t/s`** | **`1.05x`** |
+| **`Gemma 4 26B-A4B`** (`W=2048, C=8`) | `d = 65,536` | `111.41 t/s` | `116.78 t/s` | **`121.80 t/s`** | **`1.09x`** |
+| **`Gemma 4 26B-A4B`** (`W=2048, C=8`) | `d = 131,072` | `98.45 t/s` | `109.93 t/s` (`1.12x`) | **`115.30 t/s`** | **`1.17x`** |
+| **`Inkling 2 Mini`** (`W=3072, C=8`, Run 1) | `d = 0` | `65.95 t/s` | `65.24 t/s` | `51.25 t/s` (warmup) | `0.99x` |
+| **`Inkling 2 Mini`** (`W=3072, C=8`, Run 1) | `d = 32,768` | `62.81 t/s` | `64.34 t/s` | **`64.81 t/s`** | **`1.03x`** |
+| **`Inkling 2 Mini`** (`W=3072, C=8`, Run 1) | `d = 65,536` | `59.39 t/s` | `64.06 t/s` (`1.08x`) | **`64.36 t/s`** | **`1.08x`** |
+| **`Inkling 2 Mini`** (`W=3072, C=8`, Run 2*) | `d = 131,072` | `23.68 t/s` | **`25.34 t/s`** (`1.07x`) | `24.04 t/s` (`1.02x`) | **`1.07x`** |
+
+*\*Run 2 (`d = 131,072`) ran on a separate Modal A100 container with lower absolute throughput across all three `Inkling 2 Mini` arms (including stock); all three arms ran back-to-back on the same container, preserving the relative `1.07x` speedup.*

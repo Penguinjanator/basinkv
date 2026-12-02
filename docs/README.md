@@ -13,6 +13,7 @@ Index of BasinKV publications, operator guides, benchmark records, and reproduci
 
 | Guide | What it covers |
 |---|---|
+| [`SUPPORTED_MODELS.md`](SUPPORTED_MODELS.md) | Architecturally supported model families vs live-verified checkpoints across `llama.cpp`, SGLang, and vLLM V1, plus head-dimension and quantization limits. |
 | [`TINKERING_AND_TUNING.md`](TINKERING_AND_TUNING.md) | When BasinKV helps vs when stock wins, copy-paste recipes, knob/tradeoff matrix (`int8` + Quest default vs `wht_int4` + `sphere_int4` compression tier), and verification commands. |
 | [`../integrations/README.md`](../integrations/README.md) | Unified feature matrix across `llama.cpp`, SGLang, and vLLM V1 plus upstream PR packaging checklists. |
 | [`../integrations/llamacpp/README.md`](../integrations/llamacpp/README.md) | C++17/CUDA core architecture, consumer GPU memory budgets, pinned patch install, all CLI flags, and standalone `nvcc` tests. |
