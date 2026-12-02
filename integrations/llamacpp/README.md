@@ -295,8 +295,13 @@ ctest --test-dir build-hip --output-on-failure
 ### AMD ROCm/HIP status
 Compile-verified only (no AMD hardware run yet): clang-21 + ROCm 7.1 headers build the kernels, the test suite and the `ggml-hip` `oasiskv.cu` / `ggml-cuda.cu` with zero OasisKV diagnostics for gfx90a, gfx942, gfx1100, gfx1151 and gfx1201, with no register spills. Still to validate on hardware: the full suite on wave64 and wave32, HIP graph capture across the background streams, and UVA (`hipHostMalloc` mapped) against the staging path (`OASISKV_DISABLE_UVA=1`) per architecture. llama.cpp finds the backend through the backend-neutral proc address `ggml_backend_oasiskv_get_api` (API v7); `ggml_cuda_oasiskv_get_api` stays as an alias for one release.
 
+### Apple Silicon Metal standalone core (`metal/`)
+[`metal/`](metal/README.md) holds the self-contained Apple Silicon Metal core (`oasiskv_metal.metal` with 19 MSL 2.4 `-fno-fast-math` kernels, max `22,112 B` <= `32 KiB` threadgroup memory, `oasiskv_ggml_metal.h` / `.mm` supporting both ARC and MRC, `OasisMetalPool`, `OasisMetalMultiSlotPool`, `OKVS1` v2/v3, and a Linux CPU emulator). Live-verified on an Apple Silicon Metal GPU (`6,204 checks, 0 failures` across 17 tests + 128K bench under both `make test` ARC and `make test-mrc` MRC, 0 warnings). Upstream `ggml-metal` wiring through API v7 (`ggml_backend_oasiskv_get_api`) is the next step.
+
 ### Host-Only Header Syntax Check (No `nvcc` Required)
 ```bash
 cd integrations/llamacpp
 make host-check
+make -C metal host-check
+make -C metal tg-budget
 ```

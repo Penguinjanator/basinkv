@@ -1,0 +1,6 @@
+# build outputs
+*.air
+*.metallib
+test_oasiskv_metal
+test_oasiskv_metal_mrc
+test_oasiskv_metal_emu

@@ -163,7 +163,7 @@ PYTHONPATH=.:src VLLM_ENABLE_V1_MULTIPROCESSING=0 vllm serve Qwen/Qwen3-8B \
 
 For multi-GPU TP/PP, omit `VLLM_ENABLE_V1_MULTIPROCESSING=0` and use `"cache_mode": "nvme"` or `"mixed"` (each rank shards into `tp<r>_pp<p>/`).
 
-**Gemma 3 / Gemma 4 (multi-group Full + SWA, `SupportsHMA`):** requires vLLM `0.34.0`. Use the same connector config; the live run used `"cache_mode": "nvme"` with both `int8` and `wht_int4`. Recurrent hybrids (Qwen3.5/3.6/3.8, Granite-4.0-H) are rejected at init in Mode 1 today.
+**Gemma 3 / Gemma 4 (multi-group Full + SWA, `SupportsHMA`) and recurrent hybrids (`MambaSpec`: Granite-4.0-H, Qwen3.5/3.6/3.8):** requires vLLM `0.34.0`. Use the same connector config; the live runs used `"cache_mode": "nvme"` with `int8` and `wht_int4`. For recurrent hybrids, attention KV uses your configured `pcie_quant` while recurrent state snapshots are stored losslessly at exact token boundaries (both `mamba_cache_mode="none"` and `"align"` live-verified on `ibm-granite/granite-4.0-h-micro`).
 
 ---
 
@@ -256,6 +256,6 @@ These are enforced at startup or at the API boundary; BasinKV raises an error in
 
 ### vLLM V1
 
-- **Mode 1** (`OasisKVConnector`) is verified with `--no-enable-prefix-caching`, runs with `PIECEWISE` CUDA graphs, and rejects recurrent (Mamba / GDN) and MLA KV groups at init.
+- **Mode 1** (`OasisKVConnector`) runs with `PIECEWISE` CUDA graphs, supports dense, Full + SWA, and recurrent (`MambaSpec`: Mamba2 / GDN) HMA groups (verified with both `--no-enable-prefix-caching` / `mamba_cache_mode="none"` and `enable_prefix_caching=True` / `mamba_cache_mode="align"` on vLLM `0.34.0`), and rejects MLA and unknown non-`MambaSpec` KV groups at init.
 - **`cache_mode = "ram"`** needs a single process (`VLLM_ENABLE_V1_MULTIPROCESSING=0`) and is rejected when `tp_size * pp_size > 1`; use `"nvme"` or `"mixed"` for multi-rank serving.
 - **Mode 2** (`OasisVllmAttentionBackend`) needs three upstream vLLM hooks; see [`../integrations/vllm/README.md`](../integrations/vllm/README.md#mode-2-full-o1-vram-sparse-decode-oasisvllmattentionbackend).

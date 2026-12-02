@@ -58,6 +58,10 @@ _NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items(
 
 CacheTier = Literal["ram", "nvme"]
 CacheMode = Literal["off", "ram", "nvme", "mixed"]
+# `recurrent` snapshots hold lossless recurrent (Mamba / GDN conv + SSM) state that is valid ONLY at
+# exactly `seq_len` tokens: they are never sliced, never sub-prefix indexed, and only exact-key lookups
+# (`put_exact` / `lookup_exact_keys`) may serve them.
+SnapshotKind = Literal["prefix", "session", "recurrent"]
 
 
 def _align_up(n: int, align: int = SECTOR_BYTES) -> int:
@@ -181,19 +185,30 @@ class OasisKVSnapshot:
     resident_exact: dict[str, torch.Tensor] | None = None
     resident_meta: dict[str, Any] | None = None
     recurrent_state: bytes | None = None
-    kind: Literal["prefix", "session"] = "prefix"
+    kind: SnapshotKind = "prefix"
     prefix_hashes: list[str] | None = None
+    # Lossless exact-dtype recurrent state tensors (serialized as `recurrent.<name>`); only for kind="recurrent".
+    recurrent_tensors: dict[str, torch.Tensor] | None = None
 
     def __post_init__(self) -> None:
         if self.seq_len <= 0:
             raise ValueError(f"OasisKVSnapshot seq_len must be positive, got {self.seq_len}")
         if self.n_blocks <= 0:
             raise ValueError(f"OasisKVSnapshot n_blocks must be positive, got {self.n_blocks}")
+        if self.recurrent_tensors and self.kind != "recurrent":
+            raise ValueError("OasisKVSnapshot recurrent_tensors require kind='recurrent'")
 
     def slice_blocks(self, n_blocks: int) -> "OasisKVSnapshot":
         """Return a block-aligned prefix view/copy of the first `n_blocks` blocks (`1 <= n_blocks <= self.n_blocks`)."""
         if n_blocks <= 0 or n_blocks > self.n_blocks:
             raise ValueError(f"slice_blocks: n_blocks ({n_blocks}) out of range [1, {self.n_blocks}]")
+        if self.kind == "recurrent":
+            if n_blocks == self.n_blocks:
+                return self
+            raise ValueError(
+                "slice_blocks: recurrent snapshots are valid only at their exact saved boundary "
+                f"({self.seq_len} tokens); refusing to slice to {n_blocks} blocks"
+            )
         block_size = int(self.config_sig["block_size"])
         new_seq_len = n_blocks * block_size
         if n_blocks == self.n_blocks and self.seq_len == new_seq_len:
@@ -258,6 +273,9 @@ class OasisKVSnapshot:
         if self.resident_exact is not None:
             for name in sorted(self.resident_exact):
                 items.append((f"resident.{name}", self.resident_exact[name]))
+        if self.recurrent_tensors is not None:
+            for name in sorted(self.recurrent_tensors):
+                items.append((f"recurrent.{name}", self.recurrent_tensors[name]))
         return items
 
     def nbytes(self) -> int:
@@ -473,6 +491,7 @@ class OasisKVSnapshot:
         host_v_scale: torch.Tensor | None = None
         index_tensors: dict[str, torch.Tensor] = {}
         resident_exact: dict[str, torch.Tensor] = {}
+        recurrent_tensors: dict[str, torch.Tensor] = {}
         rec_state: bytes | None = None
 
         crc = 0
@@ -528,6 +547,8 @@ class OasisKVSnapshot:
                 index_tensors[name[len("index.") :]] = t
             elif name.startswith("resident."):
                 resident_exact[name[len("resident.") :]] = t
+            elif name.startswith("recurrent."):
+                recurrent_tensors[name[len("recurrent.") :]] = t
             else:
                 raise ValueError(f"Unknown OKVP1 tensor name {name!r} in {p}")
 
@@ -581,6 +602,7 @@ class OasisKVSnapshot:
             recurrent_state=rec_state,
             kind=manifest.get("kind", "prefix"),
             prefix_hashes=manifest.get("prefix_hashes"),
+            recurrent_tensors=recurrent_tensors if recurrent_tensors else None,
         )
 
     @classmethod
@@ -679,7 +701,7 @@ class _DiskEntry:
     file_bytes: int
     seq_len: int
     n_blocks: int
-    kind: Literal["prefix", "session"]
+    kind: SnapshotKind
     config_sig: dict[str, Any]
     generation: int = 0
 
@@ -1099,6 +1121,10 @@ class OasisPrefixCache:
         persist_nvme: bool = False,
     ) -> str:
         """Key a shallow copy of `snap` by the chained block hash of `token_ids[:snap.seq_len]` and store it."""
+        if snap.kind == "recurrent" or snap.recurrent_tensors:
+            raise ValueError(
+                "put_prefix() would sub-prefix index an exact-boundary recurrent snapshot; use put_exact()"
+            )
         block_size = int(snap.config_sig["block_size"])
         if snap.seq_len % block_size != 0:
             raise ValueError(
@@ -1113,6 +1139,44 @@ class OasisPrefixCache:
             raise ValueError("Cannot cache empty prefix")
         keyed_snap = replace(snap, key=hashes[-1], kind="prefix", prefix_hashes=hashes)
         return self.put(keyed_snap, persist_nvme=persist_nvme)
+
+    def put_exact(
+        self,
+        token_ids: Sequence[int],
+        snap: OasisKVSnapshot,
+        *,
+        persist_nvme: bool = False,
+    ) -> str:
+        """Store `snap` keyed ONLY by the exact terminal chain hash of `token_ids[:snap.seq_len]`.
+
+        Unlike `put_prefix()`, no intermediate block hashes are indexed, so `match_prefix()` can never
+        serve this entry as a parent of a shorter prefix. Used for recurrent (Mamba / GDN) state that is
+        valid only at exactly `seq_len` tokens.
+        """
+        block_size = int(snap.config_sig["block_size"])
+        if snap.seq_len % block_size != 0:
+            raise ValueError(
+                f"Exact snapshot seq_len ({snap.seq_len}) must be a multiple of block_size ({block_size})"
+            )
+        if len(token_ids) < snap.seq_len:
+            raise ValueError(f"len(token_ids) ({len(token_ids)}) < snap.seq_len ({snap.seq_len})")
+        ns = config_sig_namespace(snap.config_sig)
+        hashes = chain_block_hashes(token_ids[: snap.seq_len], block_size, ns)
+        if not hashes:
+            raise ValueError("Cannot cache empty prefix")
+        keyed_snap = replace(snap, key=hashes[-1], prefix_hashes=None)
+        return self.put(keyed_snap, persist_nvme=persist_nvme)
+
+    def lookup_exact_keys(self, keys: Sequence[str]) -> dict[str, CacheTier]:
+        """Return `{key: tier}` for every key stored exactly (RAM first, then live NVMe); no sub-prefix matching."""
+        out: dict[str, CacheTier] = {}
+        with self._lock:
+            for key in keys:
+                if key in self._ram:
+                    out[key] = "ram"
+                elif key in self._nvme and self._is_live_nvme_locked(key):
+                    out[key] = "nvme"
+        return out
 
     def _is_live_nvme_locked(self, key: str) -> bool:
         """Verify an indexed NVMe entry's backing `.okvp1` file still exists on disk; prune if gone."""

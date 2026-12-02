@@ -26,7 +26,17 @@ From an uninstalled source checkout, add
 Implements vLLM V1 `SupportsHMA` for multi-group hybrid SWA + Full attention models (such as
 Gemma 3, Gemma 4, and gpt-oss with heterogeneous per-group head dims, KV head counts, and
 sliding windows), while preserving 100% bit-exact backward compatibility (`okvp1_kv_v2`) for
-single-group models. Explicitly rejects unsupported non-KV recurrent/MLA HMA groups.
+single-group models and (`okvp1_hma_v1`) for Full + SWA hybrids.
+
+Recurrent hybrids (`MambaSpec` groups: Qwen3.5/3.6/3.8 Gated DeltaNet, Granite-4.0-H Mamba2, ...)
+use the `okvp1_hma_v2` layout: attention groups keep their (optionally WHT-INT4 / INT8) block KV,
+while each recurrent group stores its conv/SSM state LOSSLESSLY (exact dtype bytes, CRC32) as an
+exact-boundary `kind="recurrent"` snapshot. A recurrent state is a running summary valid only at the
+exact token count where it was captured, so a hybrid hit of `L` tokens requires every attention
+group to cover exactly `L` AND every recurrent group to hold a snapshot saved at exactly `L`
+(never a sub-prefix of a longer snapshot). `mamba_cache_mode="none"` captures only the prompt-end
+state (only when the prompt length is block aligned); `"align"` captures every non-null aligned
+checkpoint block. MLA, chunked-local, and unknown non-attention specs are still rejected at init.
 
 Inherits the real `vllm.distributed.kv_transfer.kv_connector.v1.base.{KVConnectorBase_V1,
 SupportsHMA}` when `vllm` is installed, and falls back to faithful standalone shim base
@@ -44,15 +54,18 @@ import logging
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 import time
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import torch
 
 from oasiskv.config import OasisConfig
 from oasiskv.pool import _dequantize_int8_per_token, _quantize_int8_per_token
 from oasiskv.prefix_cache import (
+    _DTYPE_TO_NAME,
+    _NAME_TO_DTYPE,
     CacheTier,
     OasisKVSnapshot,
     OasisPrefixCache,
@@ -74,7 +87,16 @@ from .oasiskv_config import OasisVllmConfig
 logger = logging.getLogger(__name__)
 
 _NEG_CACHE_MAX_ENTRIES = 4096
+# Max candidate recurrent boundary hashes stat'ed per group on an NVMe discovery miss.
+_NVME_PROBE_MAX = 32
 _DEFAULT_NVME_RESCAN_COOLDOWN_S = 1.0
+_HMA_V1_TAG = "okvp1_hma_v1"  # Full + SWA hybrids (unchanged, bit-exact backward compatible)
+_HMA_V2_TAG = "okvp1_hma_v2"  # hybrids containing lossless exact-boundary recurrent (MambaSpec) groups
+_RECURRENT_FORMAT_TAG = "okvp1_rec_v1"
+_MAMBA_CACHE_MODES = ("none", "align")
+# deliberate: RAM/NVMe budget split heuristic for recurrent hybrids weighs one recurrent checkpoint
+# against this many tokens of attention KV; tune if checkpoints dominate eviction on long prompts.
+_RECURRENT_BUDGET_TOKENS = 1024
 
 _UNSUPPORTED_SPEC_KEYWORDS = (
     "mamba",
@@ -132,10 +154,16 @@ try:  # pragma: no cover - inherit real vLLM V1 classes when vllm is installed
     except ImportError:
         _CacheHitSource = None
 
+    try:
+        from vllm.v1.kv_cache_interface import MambaSpec as _VllmMambaSpec
+    except ImportError:
+        _VllmMambaSpec = None
+
     VLLM_KV_CONNECTOR_AVAILABLE = True
 except ImportError:  # standalone mode (no vllm installed)
     VLLM_KV_CONNECTOR_AVAILABLE = False
     _CacheHitSource = None
+    _VllmMambaSpec = None
 
     @dataclass
     class KVConnectorTransferResults:  # type: ignore[no-redef]
@@ -254,6 +282,8 @@ class OasisLoadReqMeta:
     start_block_idx_by_group: list[int] | None = None
     block_ids_by_group: list[list[int]] | None = None
     tiers_by_group: list[CacheTier] | None = None
+    # Recurrent (`MambaSpec`) groups: `block_ids_by_group[g] == [state_block]` receives the exact
+    # lossless state saved at `matched_tokens`; `start_block_idx_by_group[g] == 0`.
 
 
 @dataclass
@@ -268,6 +298,10 @@ class OasisSaveReqMeta:
     # Multi-group HMA fields (populated when num_groups > 1; None for single-group).
     block_ids_by_group: list[list[int]] | None = None
     num_blocks_to_save_by_group: list[int] | None = None
+    # Recurrent hybrids: exact token boundaries (ascending) to checkpoint losslessly, and for each
+    # recurrent group the physical state block holding the state at each boundary (`[]` for attention).
+    recurrent_boundaries: list[int] | None = None
+    recurrent_block_ids_by_group: list[list[int]] | None = None
 
 
 @dataclass
@@ -291,6 +325,9 @@ class _PendingSchedulerLoad:
     cache_keys_by_group: list[str] = field(default_factory=list)
     tiers_by_group: list[CacheTier] = field(default_factory=list)
     block_ids_by_group: list[list[int]] = field(default_factory=list)
+    failed: bool = False
+    # Recurrent hybrids: the exact boundary the recurrent snapshots were matched at (0 otherwise).
+    recurrent_exact_tokens: int = 0
 
 
 @dataclass
@@ -302,12 +339,79 @@ class _TrackedRequest:
     saved_blocks: int = 0
     block_ids_by_group: list[list[int]] = field(default_factory=list)
     saved_tokens: int = 0
+    # Computed tokens at the START of the most recently scheduled step (num_computed_tokens is the end).
+    step_start_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class _RecurrentGeom:
+    """Lossless geometry of one vLLM `MambaSpec` recurrent group (Mamba1/2, GDN, short-conv, ...)."""
+
+    mamba_type: str
+    shapes: tuple[tuple[int, ...], ...]
+    dtype_names: tuple[str, ...]
+    state_alignment: int
+    page_size_bytes: int
+    mamba_block_size: int
+    mamba_cache_mode: str
+    tp_replicated: bool
+
+    @property
+    def num_states(self) -> int:
+        return len(self.shapes)
+
+    @property
+    def dtypes(self) -> tuple[torch.dtype, ...]:
+        return tuple(_NAME_TO_DTYPE[n] for n in self.dtype_names)
+
+    @property
+    def state_nbytes(self) -> tuple[int, ...]:
+        return tuple(
+            math.prod(shape) * torch.empty((), dtype=dt).element_size()
+            for shape, dt in zip(self.shapes, self.dtypes)
+        )
+
+    @property
+    def state_offsets(self) -> tuple[int, ...]:
+        """Byte offset of each state inside one packed page (matches vLLM `MambaSpec` page packing)."""
+        offs: list[int] = []
+        cursor = 0
+        for nb in self.state_nbytes:
+            offs.append(cursor)
+            cursor += -(-nb // self.state_alignment) * self.state_alignment
+        return tuple(offs)
+
+    @property
+    def content_size_bytes(self) -> int:
+        return sum(-(-nb // self.state_alignment) * self.state_alignment for nb in self.state_nbytes)
+
+    def boundary_step(self, hash_block_size: int) -> int:
+        """Token granularity at which this group can hold exact checkpoints."""
+        if self.mamba_cache_mode == "align":
+            return math.lcm(int(hash_block_size), self.mamba_block_size)
+        return int(hash_block_size)
+
+    def state_block_index(self, num_tokens: int) -> int | None:
+        """LOAD-side block-table index vLLM reads the initial state from after `num_tokens` computed tokens.
+
+        `"none"`: the single per-request state slot (index 0). `"align"`: the column of the last computed
+        token, `num_tokens // mamba_block_size - 1` for aligned `num_tokens` (None otherwise). This is where a
+        restored state must be written; it says nothing about which state an existing column holds (see
+        `_recurrent_save_checkpoints` for the save side).
+        """
+        if num_tokens <= 0:
+            return None
+        if self.mamba_cache_mode == "none":
+            return 0
+        if num_tokens % self.mamba_block_size != 0:
+            return None
+        return num_tokens // self.mamba_block_size - 1
 
 
 @dataclass
 class _KVGroupSpecInfo:
     group_idx: int
-    kind: Literal["full", "swa"]
+    kind: Literal["full", "swa", "mamba"]
     sliding_window: int | None
     layer_names: list[str]
     num_layers: int
@@ -316,20 +420,23 @@ class _KVGroupSpecInfo:
     head_dim: int
     block_size: int
     extra_retained_tokens: int = 0
+    recurrent: _RecurrentGeom | None = None
 
 
 @dataclass
 class _KVGroupState:
     group_idx: int
-    kind: Literal["full", "swa"]
+    kind: Literal["full", "swa", "mamba"]
     sliding_window: int | None
     layer_names: list[str]
     num_layers: int
     num_q_heads: int
     num_kv_heads: int
     head_dim: int
+    # For recurrent groups this is the attention hash block size (lcm of attention block sizes) used to
+    # key exact-boundary snapshots; the vLLM Mamba block size lives in `recurrent.mamba_block_size`.
     block_size: int
-    core_cfg: OasisConfig
+    core_cfg: OasisConfig | None
     config_sig: dict[str, Any]
     namespace: str
     prefix_cache: OasisPrefixCache | None
@@ -339,6 +446,7 @@ class _KVGroupState:
     last_nvme_dir_mtime_ns: int = -1
     neg_hash_cache: OrderedDict[str, int] = field(default_factory=OrderedDict)
     swa_meta_cache: dict[tuple[str, int], tuple[int, list[bool] | None, int]] = field(default_factory=dict)
+    recurrent: _RecurrentGeom | None = None
 
 
 def _extract_dtype(vllm_config: Any) -> torch.dtype:
@@ -500,6 +608,274 @@ def _classify_kv_cache_spec(
     return "full", None, num_kv_heads, head_dim, block_size
 
 
+def _is_mamba_spec(spec: Any) -> bool:
+    """True for vLLM `MambaSpec` (or a subclass / faithful stand-in named `MambaSpec`)."""
+    if _VllmMambaSpec is not None and isinstance(spec, _VllmMambaSpec):
+        return True
+    return any(c.__name__ == "MambaSpec" for c in type(spec).__mro__)
+
+
+def _recurrent_dtype_name(raw: Any, *, group_idx: int, cls_name: str) -> str:
+    name: str | None = None
+    if isinstance(raw, torch.dtype):
+        name = _DTYPE_TO_NAME.get(raw)
+    elif isinstance(raw, str):
+        cand = raw.lower().removeprefix("torch.")
+        name = cand if cand in _NAME_TO_DTYPE else None
+    if name is None:
+        raise ValueError(
+            f"OasisKVConnector HMA group {group_idx} ({cls_name!r}) recurrent state dtype {raw!r} has no lossless "
+            "OKVP1 encoding; this recurrent group layout is not supported yet."
+        )
+    return name
+
+
+def _extract_recurrent_geom(spec: Any, *, group_idx: int) -> _RecurrentGeom | None:
+    """Return lossless geometry for a vLLM `MambaSpec` group, `None` for non-recurrent specs.
+
+    Raises `ValueError` for malformed or unsupported recurrent specs (missing `shapes`/`dtypes`, unknown
+    `mamba_cache_mode`, dtypes without an exact OKVP1 encoding, heterogeneous wrapped inner specs).
+    """
+    inner_specs = getattr(spec, "kv_cache_specs", None)
+    if isinstance(inner_specs, dict) and inner_specs:
+        flags = [_is_mamba_spec(s) for s in inner_specs.values()]
+        if not any(flags):
+            return None
+        if not all(flags):
+            raise ValueError(
+                f"OasisKVConnector HMA group {group_idx} ({type(spec).__name__!r}) mixes recurrent and "
+                "attention inner kv_cache_specs; this recurrent group layout is not supported yet."
+            )
+        geoms = [_extract_recurrent_geom(s, group_idx=group_idx) for s in inner_specs.values()]
+        first = geoms[0]
+        for other in geoms[1:]:
+            if other != first:
+                raise ValueError(
+                    f"OasisKVConnector HMA group {group_idx} ({type(spec).__name__!r}) has heterogeneous inner "
+                    f"MambaSpec geometry ({first!r} != {other!r}); this recurrent group layout is not supported yet."
+                )
+        return first
+    if not _is_mamba_spec(spec):
+        return None
+
+    cls_name = type(spec).__name__
+
+    def _bad(why: str) -> ValueError:
+        return ValueError(
+            f"OasisKVConnector HMA group {group_idx} ({cls_name!r}) {why}; this recurrent group layout is "
+            "not supported yet."
+        )
+
+    if bool(getattr(spec, "use_mla", False)) or bool(getattr(spec, "mla", False)):
+        raise _bad("is marked as MLA")
+    raw_shapes = getattr(spec, "shapes", None)
+    raw_dtypes = getattr(spec, "dtypes", None)
+    if not isinstance(raw_shapes, (tuple, list)) or len(raw_shapes) == 0:
+        raise _bad(f"lacks recurrent state `shapes` (got {raw_shapes!r})")
+    if not isinstance(raw_dtypes, (tuple, list)) or len(raw_dtypes) != len(raw_shapes):
+        raise _bad(f"has `dtypes` {raw_dtypes!r} not matching {len(raw_shapes)} state shapes")
+    shapes: list[tuple[int, ...]] = []
+    for sh in raw_shapes:
+        if not isinstance(sh, (tuple, list)) or len(sh) == 0 or not all(_is_exact_int(d) and d > 0 for d in sh):
+            raise _bad(f"has invalid recurrent state shape {sh!r}")
+        shapes.append(tuple(int(d) for d in sh))
+    dtype_names = tuple(_recurrent_dtype_name(d, group_idx=group_idx, cls_name=cls_name) for d in raw_dtypes)
+
+    raw_bs = getattr(spec, "block_size", None)
+    if not (_is_exact_int(raw_bs) and raw_bs > 0):
+        raise _bad(f"has invalid block_size {raw_bs!r}")
+    raw_align = getattr(spec, "state_alignment", 1)
+    if raw_align is None:
+        raw_align = 1
+    if not (_is_exact_int(raw_align) and raw_align > 0):
+        raise _bad(f"has invalid state_alignment {raw_align!r}")
+    mode = getattr(spec, "mamba_cache_mode", "none") or "none"
+    if mode not in _MAMBA_CACHE_MODES:
+        raise _bad(f"uses mamba_cache_mode={mode!r} (supported: {_MAMBA_CACHE_MODES})")
+    raw_type = getattr(spec, "mamba_type", None)
+    if isinstance(raw_type, enum.Enum):
+        mamba_type = str(raw_type.name)
+    elif raw_type is None:
+        raise _bad("lacks mamba_type")
+    else:
+        mamba_type = str(raw_type)
+    tp_replicated = getattr(spec, "tp_replicated", False)
+    if not isinstance(tp_replicated, bool):
+        raise _bad(f"has non-bool tp_replicated={tp_replicated!r}")
+
+    geom_wo_page = _RecurrentGeom(
+        mamba_type=mamba_type,
+        shapes=tuple(shapes),
+        dtype_names=dtype_names,
+        state_alignment=int(raw_align),
+        page_size_bytes=0,
+        mamba_block_size=int(raw_bs),
+        mamba_cache_mode=str(mode),
+        tp_replicated=tp_replicated,
+    )
+    content = geom_wo_page.content_size_bytes
+    raw_page = getattr(spec, "page_size_bytes", None)
+    if raw_page is None:
+        raw_page = getattr(spec, "page_size_padded", None) or content
+    if not (_is_exact_int(raw_page) and raw_page >= content):
+        raise _bad(f"has page_size_bytes={raw_page!r} smaller than its {content}-byte recurrent state")
+    return _RecurrentGeom(
+        mamba_type=mamba_type,
+        shapes=tuple(shapes),
+        dtype_names=dtype_names,
+        state_alignment=int(raw_align),
+        page_size_bytes=int(raw_page),
+        mamba_block_size=int(raw_bs),
+        mamba_cache_mode=str(mode),
+        tp_replicated=tp_replicated,
+    )
+
+
+def _is_packed_byte_shape(t: torch.Tensor) -> bool:
+    """True for 2D/3D/4D+ raw byte page tensors (`[nb, P]`, `[nb, 1, P]`, or vLLM 0.34 `LBNHC` `[nb, 1, 1, P]`)."""
+    return t.dtype in (torch.uint8, torch.int8) and t.ndim >= 2 and all(int(d) == 1 for d in t.shape[1:-1])
+
+
+def _detect_recurrent_layer_layout(kv_layer: Any, geom: _RecurrentGeom, *, layer_name: str) -> tuple[str, int]:
+    """Validate one recurrent layer's vLLM cache and return `(layout, num_blocks)`.
+
+    Layouts:
+      - `"tuple"`: tuple/list of per-state tensors `(conv_state, ssm_state, ...)`, each `(num_blocks, *shape)`
+        with the exact spec dtype (a bare tensor is accepted for single-state specs).
+      - `"packed"`: vLLM 0.34.0 unified raw page tensor `uint8/int8` of shape `[num_blocks, P]` or
+        `[num_blocks, 1, ..., P]` (including 4-D `LBNHC` `[num_blocks, 1, 1, state_content_size_bytes]`
+        with `stride[0] == page_size_bytes`) holding the states back to back at `state_alignment`-rounded
+        byte offsets.
+
+    A bare tensor that exactly matches a single-state spec (`(num_blocks, *shapes[0])`, spec dtype) is the
+    tuple layout even when that dtype is `uint8`/`int8`; it is checked before the packed interpretation.
+    """
+    if isinstance(kv_layer, torch.Tensor):
+        if (
+            geom.num_states == 1
+            and kv_layer.dtype == geom.dtypes[0]
+            and tuple(int(d) for d in kv_layer.shape[1:]) == geom.shapes[0]
+        ):
+            return "tuple", int(kv_layer.shape[0])
+        if _is_packed_byte_shape(kv_layer):
+            last_dim = int(kv_layer.shape[-1])
+            if last_dim not in (geom.content_size_bytes, geom.page_size_bytes):
+                raise ValueError(
+                    f"Recurrent layer {layer_name!r} packed page tensor has {last_dim} bytes/page, "
+                    f"expected content_size_bytes={geom.content_size_bytes} or page_size_bytes={geom.page_size_bytes}"
+                )
+            if int(kv_layer.shape[0]) > 0 and not kv_layer[0].is_contiguous():
+                raise ValueError(
+                    f"Recurrent layer {layer_name!r} packed page slice is non-contiguous "
+                    f"(shape={tuple(kv_layer.shape)}, stride={tuple(kv_layer.stride())})"
+                )
+            return "packed", int(kv_layer.shape[0])
+    if isinstance(kv_layer, torch.Tensor):
+        tensors: Sequence[Any] = (kv_layer,)
+    elif isinstance(kv_layer, (tuple, list)):
+        tensors = kv_layer
+    else:
+        raise TypeError(f"Unsupported recurrent layer cache type {type(kv_layer).__name__} for {layer_name!r}")
+    if len(tensors) != geom.num_states or not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise ValueError(
+            f"Recurrent layer {layer_name!r} expects {geom.num_states} state tensors, got "
+            f"{[type(t).__name__ for t in tensors]}"
+        )
+    num_blocks: int | None = None
+    for i, (t, shape, dt) in enumerate(zip(tensors, geom.shapes, geom.dtypes)):
+        if t.ndim != len(shape) + 1 or tuple(int(d) for d in t.shape[1:]) != shape or t.dtype != dt:
+            raise ValueError(
+                f"Recurrent layer {layer_name!r} state {i} is {t.dtype}{tuple(t.shape)}, "
+                f"expected {dt}(num_blocks, *{shape})"
+            )
+        nb = int(t.shape[0])
+        if num_blocks is not None and nb != num_blocks:
+            raise ValueError(f"Recurrent layer {layer_name!r} state tensors disagree on num_blocks")
+        num_blocks = nb
+    assert num_blocks is not None
+    return "tuple", num_blocks
+
+
+def _recurrent_state_tensors(kv_layer: Any) -> Sequence[torch.Tensor]:
+    return (kv_layer,) if isinstance(kv_layer, torch.Tensor) else kv_layer
+
+
+def _packed_page_view(kv_layer: torch.Tensor, block_id: int) -> torch.Tensor:
+    """1-D byte view of one packed page (`[nb, P]` or `[nb, 1, P]`); `.view` raises rather than silently copying."""
+    return kv_layer[block_id].view(-1)
+
+
+def _unwrap_recurrent_layer_cache(kv: Any, geom: _RecurrentGeom) -> Any:
+    """Strip a 1-element virtual-engine wrapper from a recurrent layer's `forward_context` cache.
+
+    Only unwraps when the sole element is itself a tuple/list of state tensors or a packed byte page
+    tensor; a multi-state list such as `[conv_state, ssm_state]` is the cache itself and is returned
+    unchanged (never indexed as `kv[virtual_engine]`).
+    """
+    if not isinstance(kv, (list, tuple)) or len(kv) != 1:
+        return kv
+    inner = kv[0]
+    if isinstance(inner, (list, tuple)):
+        return inner
+    if (
+        isinstance(inner, torch.Tensor)
+        and _is_packed_byte_shape(inner)
+        and int(inner.shape[-1]) in (geom.content_size_bytes, geom.page_size_bytes)
+    ):
+        return inner
+    return kv
+
+
+def _read_recurrent_block(
+    kv_layer: Any, geom: _RecurrentGeom, block_id: int, *, layer_name: str
+) -> list[torch.Tensor]:
+    """Copy the exact recurrent states held in physical block `block_id` to fresh CPU tensors (bit-exact)."""
+    layout, num_blocks = _detect_recurrent_layer_layout(kv_layer, geom, layer_name=layer_name)
+    if not (0 < int(block_id) < num_blocks):
+        raise IndexError(f"Recurrent layer {layer_name!r} state block {block_id} outside (0, {num_blocks})")
+    if layout == "tuple":
+        return [t[block_id].detach().to("cpu", copy=True).contiguous() for t in _recurrent_state_tensors(kv_layer)]
+    page = _packed_page_view(kv_layer, block_id)
+    out: list[torch.Tensor] = []
+    for off, nbytes, shape, dt in zip(geom.state_offsets, geom.state_nbytes, geom.shapes, geom.dtypes):
+        raw = page[off : off + nbytes].detach().to("cpu", copy=True).contiguous()
+        if raw.dtype != torch.uint8:
+            raw = raw.view(torch.uint8)
+        out.append(raw.view(dt).reshape(shape).clone())
+    return out
+
+
+def _write_recurrent_block(
+    kv_layer: Any,
+    geom: _RecurrentGeom,
+    block_id: int,
+    states: Sequence[torch.Tensor],
+    *,
+    layer_name: str,
+) -> None:
+    """Write exact recurrent states into physical block `block_id` (never the shared null block 0)."""
+    layout, num_blocks = _detect_recurrent_layer_layout(kv_layer, geom, layer_name=layer_name)
+    if not (0 < int(block_id) < num_blocks):
+        raise IndexError(f"Recurrent layer {layer_name!r} state block {block_id} outside (0, {num_blocks})")
+    if len(states) != geom.num_states:
+        raise ValueError(f"Recurrent layer {layer_name!r} expects {geom.num_states} states, got {len(states)}")
+    for i, (src, shape, dt) in enumerate(zip(states, geom.shapes, geom.dtypes)):
+        if tuple(src.shape) != shape or src.dtype != dt:
+            raise ValueError(
+                f"Recurrent layer {layer_name!r} state {i} source is {src.dtype}{tuple(src.shape)}, expected {dt}{shape}"
+            )
+    if layout == "tuple":
+        for t, src in zip(_recurrent_state_tensors(kv_layer), states):
+            t[block_id].copy_(src.to(device=t.device))
+        return
+    page = _packed_page_view(kv_layer, block_id)
+    for off, nbytes, src in zip(geom.state_offsets, geom.state_nbytes, states):
+        raw = src.contiguous().view(torch.uint8).reshape(-1)
+        if page.dtype != torch.uint8:
+            raw = raw.view(page.dtype)
+        page[off : off + nbytes].copy_(raw.to(device=page.device))
+
+
 def _extract_model_geometry(vllm_config: Any, kv_cache_config: Any = None) -> tuple[int, int, int, int, int, str]:
     """Extract `(num_layers, num_q_heads, num_kv_heads, head_dim, block_size, model_id)` for single-group models."""
     model_cfg = getattr(vllm_config, "model_config", None)
@@ -638,12 +1014,6 @@ def _extract_hma_group_specs(
     seen_layers: set[str] = set()
     for g_idx, grp in enumerate(groups):
         spec = getattr(grp, "kv_cache_spec", None)
-        kind, sw, hkv, hd, bs = _classify_kv_cache_spec(
-            spec, group_idx=g_idx, fallback_block_size=default_block_size
-        )
-        extra_retained = (
-            _extract_spec_extra_retained_tokens(spec, group_idx=g_idx) if kind == "swa" else 0
-        )
         layer_names = [str(ln) for ln in (getattr(grp, "layer_names", None) or ())]
         # In vLLM V1 pipeline parallelism (`_project_kv_cache_groups_to_worker`), stages that hold
         # no layers for a given HMA group still preserve the global group slot with `layer_names=[]`.
@@ -653,6 +1023,29 @@ def _extract_hma_group_specs(
                     f"OasisKVConnector HMA duplicate layer_name {ln!r} across KV cache groups."
                 )
             seen_layers.add(ln)
+        geom = _extract_recurrent_geom(spec, group_idx=g_idx) if spec is not None else None
+        if geom is not None:
+            infos.append(
+                _KVGroupSpecInfo(
+                    group_idx=g_idx,
+                    kind="mamba",
+                    sliding_window=None,
+                    layer_names=layer_names,
+                    num_layers=len(layer_names),
+                    num_q_heads=0,
+                    num_kv_heads=0,
+                    head_dim=0,
+                    block_size=geom.mamba_block_size,
+                    recurrent=geom,
+                )
+            )
+            continue
+        kind, sw, hkv, hd, bs = _classify_kv_cache_spec(
+            spec, group_idx=g_idx, fallback_block_size=default_block_size
+        )
+        extra_retained = (
+            _extract_spec_extra_retained_tokens(spec, group_idx=g_idx) if kind == "swa" else 0
+        )
         if raw_hq is not None and raw_hq >= hkv and raw_hq % hkv == 0:
             hq_g = raw_hq
         else:
@@ -870,6 +1263,10 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
       `FullAttentionSpec` + `SlidingWindowSpec` hybrids (e.g., Gemma 3, Gemma 4, gpt-oss) with
       per-group geometry, per-group `OasisPrefixCache` (`okvp1_hma_v1`), null-block (`block_id == 0`)
       protection, SWA sub-prefix validity enforcement, and atomic all-group matching/loading/rollback.
+    - **Recurrent hybrids (`MambaSpec` groups, `okvp1_hma_v2`):** GDN / Mamba2 conv + SSM states are
+      stored losslessly per exact token boundary (`kind="recurrent"`, exact-key only); a hit of `L`
+      tokens requires exact recurrent snapshots at `L` in every recurrent group plus attention KV
+      covering exactly `L`, otherwise `L` shrinks to the deepest boundary satisfying both (or 0).
     """
 
     def __init__(
@@ -924,6 +1321,7 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             else []
         )
         self._is_hma: bool = len(raw_groups) > 1
+        self._has_recurrent: bool = False
         self._groups: list[_KVGroupState] = []
         self._layer_name_to_group_and_idx: dict[str, tuple[int, int]] = {}
         self._layer_name_to_idx: dict[str, int] = {}
@@ -1019,9 +1417,39 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             group_specs, model_id = _extract_hma_group_specs(vllm_config, kv_cache_config)
             self._model_id = self.oasis_cfg.prefix_cache_model_id or model_id
 
-            # JSON-native canonical group topology list so OKVP1 JSON round-trip preserves exact equality.
-            group_topology = [
-                [
+            attn_specs = [gs for gs in group_specs if gs.kind != "mamba"]
+            self._has_recurrent = len(attn_specs) != len(group_specs)
+            if self._has_recurrent:
+                if not attn_specs:
+                    raise ValueError(
+                        "OasisKVConnector recurrent-only HMA models (MambaSpec groups without any attention "
+                        "group) are not supported yet."
+                    )
+                if self._pp_size > 1:
+                    raise ValueError(
+                        "OasisKVConnector recurrent (MambaSpec) HMA groups with pipeline_parallel_size > 1 "
+                        f"(got {self._pp_size}) are not supported yet."
+                    )
+            # Recurrent snapshots are keyed by the attention hash grid (lcm of attention block sizes).
+            attn_align = math.lcm(*(int(gs.block_size) for gs in attn_specs))
+            hma_tag = _HMA_V2_TAG if self._has_recurrent else _HMA_V1_TAG
+
+            def _topology_entry(gs: _KVGroupSpecInfo) -> list[Any]:
+                if gs.kind == "mamba":
+                    rg = gs.recurrent
+                    assert rg is not None
+                    return [
+                        "mamba",
+                        rg.mamba_type,
+                        int(gs.num_layers),
+                        [list(sh) for sh in rg.shapes],
+                        list(rg.dtype_names),
+                        rg.state_alignment,
+                        rg.mamba_block_size,
+                        rg.mamba_cache_mode,
+                        rg.tp_replicated,
+                    ]
+                return [
                     gs.kind,
                     gs.sliding_window,
                     int(gs.num_layers),
@@ -1029,8 +1457,9 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     int(gs.head_dim),
                     int(gs.block_size),
                 ]
-                for gs in group_specs
-            ]
+
+            # JSON-native canonical group topology list so OKVP1 JSON round-trip preserves exact equality.
+            group_topology = [_topology_entry(gs) for gs in group_specs]
 
             base_pc_cfg = self.oasis_cfg.to_prefix_cache_config() if prefix_cache is None else None
             self._base_pc_cfg = base_pc_cfg
@@ -1039,7 +1468,17 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 if (base_pc_cfg is not None and base_pc_cfg.nvme_dir is not None)
                 else None
             )
-            weights = [gs.num_layers * gs.num_kv_heads * gs.head_dim for gs in group_specs]
+            if self._has_recurrent:
+                # Bytes per `_RECURRENT_BUDGET_TOKENS` tokens of attention KV vs bytes per recurrent checkpoint.
+                kv_esize = torch.empty((), dtype=self._kv_dtype).element_size()
+                weights = [
+                    (gs.num_layers * gs.recurrent.content_size_bytes)
+                    if gs.recurrent is not None
+                    else gs.num_layers * 2 * gs.num_kv_heads * gs.head_dim * kv_esize * _RECURRENT_BUDGET_TOKENS
+                    for gs in group_specs
+                ]
+            else:
+                weights = [gs.num_layers * gs.num_kv_heads * gs.head_dim for gs in group_specs]
             total_weight = sum(weights)
 
             if isinstance(prefix_cache, Sequence) and len(prefix_cache) != len(group_specs):
@@ -1048,29 +1487,63 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 )
 
             for g_idx, gs in enumerate(group_specs):
-                g_core_cfg = self.oasis_cfg.to_oasis_config(
-                    num_layers=gs.num_layers,
-                    num_q_heads=gs.num_q_heads,
-                    num_kv_heads=gs.num_kv_heads,
-                    head_dim=gs.head_dim,
-                    kv_dtype=self._kv_dtype,
-                    batch_size=1,
-                    block_size=gs.block_size,
-                    index_quant_override="none",
-                )
-                g_sig = build_config_sig(g_core_cfg, model_id=self._model_id)
-                g_sig["vllm_connector"] = "okvp1_hma_v1"
-                g_sig["tp_rank"] = self._tp_rank
-                g_sig["tp_size"] = self._tp_size
-                g_sig["pp_rank"] = self._pp_rank
-                g_sig["pp_size"] = self._pp_size
-                g_sig["hma_group_idx"] = g_idx
-                g_sig["hma_num_groups"] = len(group_specs)
-                g_sig["hma_group_kind"] = gs.kind
-                g_sig["sliding_window"] = gs.sliding_window
-                if gs.extra_retained_tokens > 0:
-                    g_sig["extra_retained_tokens"] = gs.extra_retained_tokens
-                g_sig["hma_group_topology"] = group_topology
+                g_core_cfg: OasisConfig | None
+                if gs.recurrent is not None:
+                    rg = gs.recurrent
+                    g_core_cfg = None
+                    g_block_size = attn_align
+                    # Lossless exact-boundary recurrent entry: geometry, TP/PP rank, and layout all enter the
+                    # namespace so mismatched models, ranks, or state layouts can never cross-hit.
+                    g_sig = {
+                        "model_id": str(self._model_id),
+                        "byteorder": sys.byteorder,
+                        "vllm_connector": _HMA_V2_TAG,
+                        "recurrent_format": _RECURRENT_FORMAT_TAG,
+                        "tp_rank": self._tp_rank,
+                        "tp_size": self._tp_size,
+                        "pp_rank": self._pp_rank,
+                        "pp_size": self._pp_size,
+                        "hma_group_idx": g_idx,
+                        "hma_num_groups": len(group_specs),
+                        "hma_group_kind": "mamba",
+                        "hma_group_topology": group_topology,
+                        "block_size": g_block_size,
+                        "num_layers": int(gs.num_layers),
+                        "mamba_type": rg.mamba_type,
+                        "state_shapes": [list(sh) for sh in rg.shapes],
+                        "state_dtypes": list(rg.dtype_names),
+                        "state_alignment": rg.state_alignment,
+                        "mamba_block_size": rg.mamba_block_size,
+                        "mamba_cache_mode": rg.mamba_cache_mode,
+                        "tp_replicated": rg.tp_replicated,
+                        "pcie_quant": "none",
+                        "lossless": True,
+                    }
+                else:
+                    g_block_size = gs.block_size
+                    g_core_cfg = self.oasis_cfg.to_oasis_config(
+                        num_layers=gs.num_layers,
+                        num_q_heads=gs.num_q_heads,
+                        num_kv_heads=gs.num_kv_heads,
+                        head_dim=gs.head_dim,
+                        kv_dtype=self._kv_dtype,
+                        batch_size=1,
+                        block_size=gs.block_size,
+                        index_quant_override="none",
+                    )
+                    g_sig = build_config_sig(g_core_cfg, model_id=self._model_id)
+                    g_sig["vllm_connector"] = hma_tag
+                    g_sig["tp_rank"] = self._tp_rank
+                    g_sig["tp_size"] = self._tp_size
+                    g_sig["pp_rank"] = self._pp_rank
+                    g_sig["pp_size"] = self._pp_size
+                    g_sig["hma_group_idx"] = g_idx
+                    g_sig["hma_num_groups"] = len(group_specs)
+                    g_sig["hma_group_kind"] = gs.kind
+                    g_sig["sliding_window"] = gs.sliding_window
+                    if gs.extra_retained_tokens > 0:
+                        g_sig["extra_retained_tokens"] = gs.extra_retained_tokens
+                    g_sig["hma_group_topology"] = group_topology
                 g_ns = config_sig_namespace(g_sig)
 
                 if gs.num_layers == 0:
@@ -1128,18 +1601,20 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     num_q_heads=gs.num_q_heads,
                     num_kv_heads=gs.num_kv_heads,
                     head_dim=gs.head_dim,
-                    block_size=gs.block_size,
+                    block_size=g_block_size,
                     core_cfg=g_core_cfg,
                     config_sig=g_sig,
                     namespace=g_ns,
                     prefix_cache=g_pc,
                     layer_name_to_local_idx=local_map,
                     extra_retained_tokens=gs.extra_retained_tokens,
+                    recurrent=gs.recurrent,
                 )
                 g_state.last_nvme_dir_mtime_ns = self._read_group_nvme_dir_mtime_ns(g_state)
                 self._groups.append(g_state)
 
-            g_primary = next((g for g in self._groups if g.num_layers > 0), self._groups[0])
+            attn_groups = [g for g in self._groups if g.kind != "mamba"]
+            g_primary = next((g for g in attn_groups if g.num_layers > 0), attn_groups[0])
             self._num_layers = sum(g.num_layers for g in self._groups)
             self._num_q_heads = g_primary.num_q_heads
             self._num_kv_heads = g_primary.num_kv_heads
@@ -1149,7 +1624,7 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             self._config_sig = g_primary.config_sig
             self._namespace = g_primary.namespace
             self.prefix_cache = g_primary.prefix_cache
-            self._block_alignment = math.lcm(*(g.block_size for g in self._groups))
+            self._block_alignment = math.lcm(*(g.block_size for g in attn_groups))
 
         self._num_groups = len(self._groups)
 
@@ -1165,6 +1640,8 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
 
         # Worker-side state.
         self._registered_kv_caches: dict[str, Any] = {}
+        # Recurrent layer caches seen via save_kv_layer (fallback when register_kv_caches was not called).
+        self._recurrent_layer_refs: dict[str, Any] = {}
         self._layer_load_events: dict[str, tuple[Any, torch.device] | None] = {}
         self._load_stream: Any = None
         self._save_stream: Any = None
@@ -1403,6 +1880,34 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         return self._num_groups
 
     @property
+    def has_recurrent_groups(self) -> bool:
+        return self._has_recurrent
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        """vLLM 0.34.0 hook: never advertise completing a divergent local hybrid hit (matches `OffloadingConnector`).
+
+        Matching runs against `num_computed_tokens` from vLLM's local lookup, and a divergent local hybrid hit
+        (deeper full-attention hit than the local recurrent state) would require this connector to restore
+        state for groups whose local blocks vLLM has already chosen; that contract is not verified here, so
+        vLLM falls back to its conservative common-prefix local hit.
+        """
+        return False
+
+    def get_loaded_kv_cache_group_ids(self, request: Any) -> tuple[int, ...]:
+        """KV cache groups restored by a positive hit; recurrent hybrids restore EVERY group (incl. Mamba).
+
+        Reported for every recurrent hybrid regardless of `prefix_cacheable` (`"none"`-mode Mamba groups are
+        not locally prefix-cacheable in vLLM but a positive hit here still restores their state).
+        """
+        if self._has_recurrent:
+            return tuple(range(self._num_groups))
+        parent = getattr(super(), "get_loaded_kv_cache_group_ids", None)
+        if callable(parent):
+            return parent(request)
+        return tuple(range(self._num_groups))
+
+    @property
     def config_sig(self) -> dict[str, Any]:
         return dict(self._config_sig)
 
@@ -1477,8 +1982,25 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         while len(g.neg_hash_cache) > _NEG_CACHE_MAX_ENTRIES:
             g.neg_hash_cache.popitem(last=False)
 
-    def _refresh_group_nvme_miss_if_needed(self, g: _KVGroupState, token_ids: Sequence[int]) -> bool:
-        """Rate-limited cross-process NVMe discovery on miss (M5) for group `g`."""
+    def _refresh_group_nvme_miss_if_needed(
+        self,
+        g: _KVGroupState,
+        token_ids: Sequence[int],
+        probe_hashes: Sequence[str] | None = None,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Rate-limited cross-process NVMe discovery on miss (M5) for group `g`.
+
+        Rescans the group's NVMe index when its directory mtime changed, or when any of `probe_hashes`
+        (default: the terminal hash of `token_ids`) exists on disk but is not indexed yet. Recurrent callers
+        pass every candidate exact-boundary hash deeper than their current best hit, since a peer may have
+        committed a checkpoint at an intermediate boundary rather than at the terminal one.
+
+        Worker-side load resolution passes `force=True` on a miss for a scheduler-promised hit so a stale
+        consumer-worker index (coarse filesystem mtime, parent-subprefix filename, or recent Turn N-1 rescan
+        within cooldown) cannot turn a valid cross-process NVMe load into a spurious `FileNotFoundError`.
+        """
         if g.prefix_cache is None or not g.prefix_cache._nvme_enabled():
             return False
         nvme_dir = g.prefix_cache.cfg.nvme_dir
@@ -1490,12 +2012,24 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         except OSError:
             return False
 
-        hashes = chain_block_hashes(token_ids, g.block_size, g.namespace)
-        if not hashes:
-            return False
-        term = hashes[-1]
-
         now = time.monotonic()
+        if force:
+            g.neg_hash_cache.clear()
+            g.swa_meta_cache.clear()
+            g.last_nvme_dir_mtime_ns = dir_mtime_ns
+            setattr(g.prefix_cache, "_vllm_last_mtime_ns", dir_mtime_ns)
+            g.last_nvme_rescan_ts = now
+            g.prefix_cache.refresh_nvme_index()
+            return True
+
+        if probe_hashes is None:
+            hashes = chain_block_hashes(token_ids, g.block_size, g.namespace)
+            probes: list[str] = [hashes[-1]] if hashes else []
+        else:
+            probes = list(probe_hashes)
+        if not probes:
+            return False
+
         shared_mtime = getattr(g.prefix_cache, "_vllm_last_mtime_ns", g.last_nvme_dir_mtime_ns)
         if dir_mtime_ns != shared_mtime and dir_mtime_ns != g.last_nvme_dir_mtime_ns:
             g.neg_hash_cache.clear()
@@ -1511,19 +2045,27 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
 
         # Directory mtime unchanged: fast-path negative lookup cache prevents O(blocks) stat storms
         # when rescan cooldown is enabled.
-        if self._nvme_rescan_cooldown_s > 0.0 and g.neg_hash_cache.get(term) == dir_mtime_ns:
+        if self._nvme_rescan_cooldown_s > 0.0:
+            probes = [h for h in probes if g.neg_hash_cache.get(h) != dir_mtime_ns]
+        if not probes:
             return False
 
-        # Single O(1) stat on the terminal hash handles coarse filesystem mtime granularity.
-        if (nvme_root / _safe_filename(term)).is_file():
-            if (now - g.last_nvme_rescan_ts) >= self._nvme_rescan_cooldown_s:
-                g.last_nvme_rescan_ts = now
-                g.swa_meta_cache.clear()
-                g.prefix_cache.refresh_nvme_index()
-                return True
-            return False
+        # O(len(probes)) stats handle coarse filesystem mtime granularity (usually just the terminal hash).
+        for h in probes:
+            with g.prefix_cache._lock:
+                already_indexed = h in g.prefix_cache._nvme
+            if already_indexed:
+                continue
+            if (nvme_root / _safe_filename(h)).is_file():
+                if (now - g.last_nvme_rescan_ts) >= self._nvme_rescan_cooldown_s:
+                    g.last_nvme_rescan_ts = now
+                    g.swa_meta_cache.clear()
+                    g.prefix_cache.refresh_nvme_index()
+                    return True
+                return False
 
-        self._record_group_neg_miss(g, term, dir_mtime_ns)
+        for h in probes:
+            self._record_group_neg_miss(g, h, dir_mtime_ns)
         return False
 
     def _refresh_nvme_miss_if_needed(self, token_ids: Sequence[int]) -> bool:
@@ -1691,6 +2233,154 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             hit = pc.match_prefix(token_ids, g.config_sig, min_blocks=min_blocks)
         return hit
 
+    # ------------------------------------------------------------------ recurrent exact-boundary matching
+    def _recurrent_exact_boundaries(
+        self,
+        g: _KVGroupState,
+        token_ids: Sequence[int],
+    ) -> dict[int, tuple[str, CacheTier]]:
+        """`{L: (key, tier)}` for every boundary `L` of `token_ids` holding a recurrent snapshot saved at EXACTLY `L`.
+
+        Only exact terminal-hash lookups are used: a snapshot saved at `N` tokens is never reported for
+        any `L != N` (recurrent state is a running summary, not a reusable prefix).
+        """
+        pc = g.prefix_cache
+        geom = g.recurrent
+        if pc is None or geom is None:
+            return {}
+        hashes = chain_block_hashes(token_ids, g.block_size, g.namespace)
+        if not hashes:
+            return {}
+        step = geom.boundary_step(g.block_size)
+        cand: dict[int, str] = {}
+        for i, h in enumerate(hashes):
+            L = (i + 1) * g.block_size
+            if L % step == 0:
+                cand[L] = h
+        found = pc.lookup_exact_keys(list(cand.values()))
+        return {L: (h, found[h]) for L, h in cand.items() if h in found}
+
+    def _exact_hybrid_hit_at(
+        self,
+        searchable: Sequence[int],
+        L: int,
+        min_tokens: int,
+        rec_hits: dict[int, dict[int, tuple[str, CacheTier]]] | None = None,
+    ) -> tuple[list[str], list[CacheTier]] | None:
+        """Validate a hit of EXACTLY `L` tokens across every attention AND every recurrent group.
+
+        Attention groups (Full + SWA) must cover exactly `L` (SWA windows re-validated at `L`); every
+        recurrent group must hold a lossless snapshot saved at exactly `L`.
+        """
+        if L <= 0 or L > len(searchable) or L % self._block_alignment != 0:
+            return None
+        keys: list[str] = [""] * self._num_groups
+        tiers: list[CacheTier] = ["ram"] * self._num_groups
+        sub = searchable[:L]
+        for g in self._groups:
+            if g.num_layers == 0:
+                continue
+            gi = g.group_idx
+            if g.kind == "mamba":
+                hits = rec_hits.get(gi) if rec_hits is not None else None
+                if hits is None:
+                    hits = self._recurrent_exact_boundaries(g, sub)
+                    # Terminal hash of `sub` is exactly the `L`-token boundary key: probe it on a miss.
+                    if L not in hits and self._refresh_group_nvme_miss_if_needed(g, sub):
+                        hits = self._recurrent_exact_boundaries(g, sub)
+                entry = hits.get(L)
+                if entry is None:
+                    return None
+                keys[gi], tiers[gi] = entry
+            else:
+                g_min_blks = max(1, min_tokens // g.block_size)
+                h = self._match_group_prefix(g, sub, min_blocks=g_min_blks, allow_nvme_refresh=False)
+                # A shorter in-memory hit (e.g. an earlier turn) must not mask a peer's newer, deeper NVMe save.
+                if (h is None or h[0] < L) and self._refresh_group_nvme_miss_if_needed(g, sub):
+                    h = self._match_group_prefix(g, sub, min_blocks=g_min_blks, allow_nvme_refresh=False)
+                if h is None or h[0] != L:
+                    return None
+                keys[gi], tiers[gi] = h[1], h[2]
+        return keys, tiers
+
+    def _aggregate_tier(self, tiers_by_group: Sequence[CacheTier]) -> CacheTier:
+        """`"nvme"` if any active group's part of a hit comes from NVMe, else `"ram"`."""
+        return "nvme" if any(
+            t == "nvme" for g, t in zip(self._groups, tiers_by_group) if g.num_layers > 0
+        ) else "ram"
+
+    def _match_recurrent_hybrid(
+        self,
+        req_id: str,
+        prompt_ids: list[int],
+        searchable: Sequence[int],
+        num_computed_tokens: int,
+        min_blocks: int,
+    ) -> tuple[int, bool]:
+        """Deepest `L` with valid attention KV AND exact recurrent snapshots in every recurrent group.
+
+        TP > 1 note: the scheduler only sees rank 0's NVMe shard (same as attention groups). Each worker rank
+        saves and loads its own recurrent shard (`tp_rank` is part of the group signature/namespace); if a
+        non-zero rank lacks the snapshot at load time, its load fails loudly (sync HMA raises pre-forward,
+        async reports a failed receive and vLLM recomputes) rather than restoring a mismatched state.
+        `cache_mode="ram"` with `tp_size > 1` is rejected at init.
+        """
+        align = self._block_alignment
+        min_tokens = min_blocks * align
+        limit = (len(searchable) // align) * align
+        if limit < min_tokens or limit <= num_computed_tokens:
+            return 0, False
+        sub = searchable[:limit]
+        rec_hits: dict[int, dict[int, tuple[str, CacheTier]]] = {}
+        cands: set[int] | None = None
+        for g in self._groups:
+            if g.kind != "mamba" or g.num_layers == 0:
+                continue
+            assert g.recurrent is not None
+            hits = self._recurrent_exact_boundaries(g, sub)
+            step = g.recurrent.boundary_step(g.block_size)
+            floor = max(int(num_computed_tokens), min_tokens - 1, max(hits, default=0))
+            deeper = [L for L in range((limit // step) * step, floor, -step) if L > 0]
+            if deeper:
+                # No exact hit at the deepest capturable boundary: a peer process (multi-turn Turn N-1) may
+                # have committed a deeper checkpoint than the one(s) already indexed here. Probe them.
+                # deliberate: probe at most the deepest _NVME_PROBE_MAX boundaries; the dir-mtime rescan
+                # covers the rest unless the filesystem's mtime granularity hides the write.
+                hashes = chain_block_hashes(sub, g.block_size, g.namespace)
+                probe = [hashes[L // g.block_size - 1] for L in deeper[:_NVME_PROBE_MAX]]
+                if self._refresh_group_nvme_miss_if_needed(g, sub, probe_hashes=probe):
+                    hits = self._recurrent_exact_boundaries(g, sub)
+            rec_hits[g.group_idx] = hits
+            cands = set(hits) if cands is None else (cands & set(hits))
+            if not cands:
+                return 0, False
+        if not cands:
+            return 0, False
+        for L in sorted(cands, reverse=True):
+            if L < min_tokens or L <= num_computed_tokens:
+                break
+            res = self._exact_hybrid_hit_at(searchable, L, min_tokens, rec_hits)
+            if res is None:
+                continue
+            keys, tiers = res
+            primary_key = next((keys[g.group_idx] for g in self._groups if g.kind != "mamba" and keys[g.group_idx]), "")
+            agg_tier = self._aggregate_tier(tiers)
+            is_async = bool(self.oasis_cfg.async_load)
+            self._matched_hints[req_id] = _PendingSchedulerLoad(
+                req_id=req_id,
+                cache_key=primary_key,
+                matched_tokens=L,
+                num_computed_tokens=int(num_computed_tokens),
+                tier=agg_tier,
+                is_async=is_async,
+                token_ids=list(prompt_ids[:L]),
+                cache_keys_by_group=keys,
+                tiers_by_group=tiers,
+                recurrent_exact_tokens=L,
+            )
+            return L - int(num_computed_tokens), is_async
+        return 0, False
+
     # ------------------------------------------------------------------ Scheduler-side API
     @staticmethod
     def _is_cacheable_request(request: Any) -> bool:
@@ -1763,6 +2453,9 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 tiers_by_group=[tier],
             )
             return matched_tokens - int(num_computed_tokens), is_async
+
+        if self._has_recurrent:
+            return self._match_recurrent_hybrid(req_id, prompt_ids, searchable, int(num_computed_tokens), min_blocks)
 
         # Multi-group HMA: atomic agreement across ALL active groups (and ALL owning PP stages
         # when pp_size > 1) aligned to lcm(block_sizes).
@@ -1866,6 +2559,41 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 pass
         return self._latest_alloc_blocks.pop(req_id, None)
 
+    def _authoritative_recurrent_block_objs(self, req_id: str, group_idx: int) -> list[Any] | None:
+        """Position-indexed vLLM `KVCacheBlock`s of `req_id` in recurrent group `group_idx`, or `None`.
+
+        Sources (vLLM 0.34 scheduler, bound via `bind_kv_cache_manager`): `get_blocks(req_id).blocks[g]`,
+        else `coordinator.single_type_managers[g].req_to_blocks[req_id]`. Returns `None` unless every block
+        exposes `block_id` and `block_hash_num_tokens` (the exact token count a hashed align-mode block's
+        state covers), so callers fall back to the conservative prompt-end rule.
+        """
+        kcm = getattr(self, "_kv_cache_manager", None)
+        if kcm is None:
+            return None
+        seq: Any = None
+        get_blocks = getattr(kcm, "get_blocks", None)
+        if callable(get_blocks):
+            try:
+                kv_blocks = get_blocks(req_id)
+            except (KeyError, AttributeError, TypeError) as exc:
+                logger.debug("OasisKVConnector: kv_cache_manager.get_blocks(%r) failed: %s", req_id, exc)
+                kv_blocks = None
+            per_group = getattr(kv_blocks, "blocks", None)
+            if isinstance(per_group, (list, tuple)) and len(per_group) == self._num_groups:
+                seq = per_group[group_idx]
+        if seq is None:
+            managers = getattr(getattr(kcm, "coordinator", None), "single_type_managers", None)
+            if isinstance(managers, (list, tuple)) and len(managers) == self._num_groups:
+                req_to_blocks = getattr(managers[group_idx], "req_to_blocks", None)
+                if isinstance(req_to_blocks, Mapping):
+                    seq = req_to_blocks.get(req_id)
+        if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)) or len(seq) == 0:
+            return None
+        objs = list(seq)
+        if not all(hasattr(b, "block_id") and hasattr(b, "block_hash_num_tokens") for b in objs):
+            return None
+        return objs
+
     def update_state_after_alloc(
         self,
         request: Any,
@@ -1895,6 +2623,22 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         if block_ids_by_group is None:
             block_ids_by_group = [[] for _ in range(self._num_groups)]
         total_matched = hint.num_computed_tokens + int(num_external_tokens)
+        if self._has_recurrent and total_matched != hint.recurrent_exact_tokens:
+            # Recurrent state exists only at its exact saved boundary: re-validate every group at the new
+            # length (vLLM granted fewer external tokens than matched), or fail the load closed.
+            prompt_ids = list(getattr(request, "prompt_token_ids", None) or ())
+            res = self._exact_hybrid_hit_at(prompt_ids[:-1], total_matched, self._block_alignment)
+            if res is None:
+                hint.failed = True
+            else:
+                hint.cache_keys_by_group, hint.tiers_by_group = res
+                hint.tier = self._aggregate_tier(hint.tiers_by_group)
+                hint.cache_key = next(
+                    (res[0][g.group_idx] for g in self._groups if g.kind != "mamba" and res[0][g.group_idx]),
+                    hint.cache_key,
+                )
+                hint.recurrent_exact_tokens = total_matched
+                hint.token_ids = prompt_ids[:total_matched]
         hint.matched_tokens = total_matched
         hint.block_ids_by_group = block_ids_by_group
         hint.block_ids = list(block_ids_by_group[0])
@@ -1910,6 +2654,8 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         self,
         pending: _PendingSchedulerLoad,
         full_block_ids_by_group: list[list[int]] | None = None,
+        *,
+        sched_toks: int = 0,
     ) -> OasisLoadReqMeta:
         """Build an `OasisLoadReqMeta`, emitting `failed=True` instead of silently dropping on mismatch (H3)."""
         if not self._is_hma:
@@ -1971,9 +2717,45 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         matched_blocks_by_group: list[int] = []
         start_blk_by_group: list[int] = []
         load_blks_by_group: list[list[int]] = []
-        failed = False
+
+        failed = bool(pending.failed)
 
         for g_idx, g in enumerate(self._groups):
+            full_g = full_block_ids_by_group[g_idx] if full_block_ids_by_group else []
+            pend_g = pending.block_ids_by_group[g_idx] if g_idx < len(pending.block_ids_by_group) else []
+            if g.kind == "mamba":
+                # Exact recurrent state at `matched_tokens` goes into the checkpoint block `idx` (none: slot 0;
+                # align: `matched_tokens // mamba_block_size - 1`). For sync align-mode loads that also run
+                # `sched_toks > 0` in the same step, vLLM's worker copies `idx -> run_idx` BEFORE calling
+                # `start_load_kv` and reads initial states from `run_idx = (matched_tokens + sched_toks - 1) //
+                # mamba_block_size`; mirror into `run_idx` too so forward sees the restored state rather than
+                # the stale pre-load copy.
+                assert g.recurrent is not None
+                matched_blocks_by_group.append(pending.matched_tokens // g.block_size)
+                start_blk_by_group.append(0)
+                if g.num_layers == 0:
+                    load_blks_by_group.append([])
+                    continue
+                idx = g.recurrent.state_block_index(pending.matched_tokens)
+                tbl = full_g if (idx is not None and len(full_g) > idx) else pend_g
+                target = int(tbl[idx]) if (idx is not None and len(tbl) > idx) else 0
+                if target == 0 or pending.matched_tokens != pending.recurrent_exact_tokens:
+                    failed = True
+                    load_blks_by_group.append([])
+                else:
+                    targets = [target]
+                    if (
+                        g.recurrent.mamba_cache_mode == "align"
+                        and not pending.is_async
+                        and sched_toks > 0
+                    ):
+                        run_idx = (pending.matched_tokens + int(sched_toks) - 1) // g.recurrent.mamba_block_size
+                        if run_idx != idx and 0 <= run_idx < len(tbl):
+                            run_target = int(tbl[run_idx])
+                            if run_target != 0 and run_target != target:
+                                targets.append(run_target)
+                    load_blks_by_group.append(targets)
+                continue
             B_g = g.block_size
             mb_g = pending.matched_tokens // B_g
             sb_g = pending.num_computed_tokens // B_g
@@ -1981,8 +2763,6 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             matched_blocks_by_group.append(mb_g)
             start_blk_by_group.append(sb_g)
 
-            full_g = full_block_ids_by_group[g_idx] if full_block_ids_by_group else []
-            pend_g = pending.block_ids_by_group[g_idx] if g_idx < len(pending.block_ids_by_group) else []
             if g.num_layers == 0:
                 # PP empty group on this stage: preserve slot with whatever blocks were supplied.
                 load_blks_by_group.append(list(full_g[sb_g:mb_g]) if len(full_g) >= mb_g else list(pend_g[: max(0, need_g)]))
@@ -2049,7 +2829,9 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             if pending is not None and pending.matched_tokens > 0:
                 if not pending.token_ids and token_ids:
                     pending.token_ids = list(token_ids[: pending.matched_tokens])
-                load_meta = self._build_load_meta(pending, full_block_ids_by_group=block_ids_by_group)
+                load_meta = self._build_load_meta(
+                    pending, full_block_ids_by_group=block_ids_by_group, sched_toks=sched_toks
+                )
                 meta.loads.append(load_meta)
                 if not load_meta.failed:
                     loaded_blocks = load_meta.matched_blocks
@@ -2063,6 +2845,7 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 saved_blocks=loaded_blocks,
                 block_ids_by_group=[list(b) for b in block_ids_by_group],
                 saved_tokens=loaded_tokens,
+                step_start_tokens=num_computed,
             )
             self._tracked_reqs[req_id] = tracked
             self._maybe_enqueue_save(meta, tracked, min_blocks)
@@ -2138,6 +2921,13 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     blks_g = tracked.block_ids_by_group[g.group_idx]
                     for idx in range(min(req_start, len(blks_g))):
                         blks_g[idx] = 0
+                elif g.kind == "mamba" and g.recurrent is not None and g.recurrent.mamba_cache_mode == "align":
+                    # Delta-only fallback: vLLM nulls (and may recycle) align-mode state blocks behind the
+                    # resident tail via remove_skipped_blocks. Conservatively trust only the last two.
+                    resident_from = max(0, -(-int(new_num_computed_tokens) // g.recurrent.mamba_block_size) - 2)
+                    blks_g = tracked.block_ids_by_group[g.group_idx]
+                    for idx in range(min(resident_from, len(blks_g))):
+                        blks_g[idx] = 0
             tracked.block_ids = tracked.block_ids_by_group[0]
 
     def _process_cached_reqs(
@@ -2169,6 +2959,7 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 self._update_tracked_blocks(
                     tracked, raw_nb, is_resumed=is_resumed, new_num_computed_tokens=new_comp
                 )
+                tracked.step_start_tokens = base_comp
                 tracked.num_computed_tokens = new_comp
                 self._maybe_enqueue_save(meta, tracked, min_blocks)
         elif isinstance(cached, Sequence):
@@ -2184,6 +2975,7 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 self._update_tracked_blocks(
                     tracked, raw_nb, is_resumed=is_resumed, new_num_computed_tokens=new_comp
                 )
+                tracked.step_start_tokens = base_comp
                 tracked.num_computed_tokens = new_comp
                 self._maybe_enqueue_save(meta, tracked, min_blocks)
 
@@ -2242,8 +3034,9 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             tracked.saved_tokens = aligned_tokens
             return
 
-        # Multi-group HMA save check.
-        check_groups = list(self._groups) if self._pp_size > 1 else [g for g in self._groups if g.num_layers > 0]
+        # Multi-group HMA save check (recurrent groups never constrain the attention block coverage).
+        attn_all = [g for g in self._groups if g.kind != "mamba"]
+        check_groups = list(attn_all) if self._pp_size > 1 else [g for g in attn_all if g.num_layers > 0]
         if not check_groups:
             return
         align = self._block_alignment
@@ -2256,11 +3049,32 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         if aligned_tokens < min_tokens or aligned_tokens <= tracked.saved_tokens:
             return
 
+        coverage_tokens = aligned_tokens
+        rec_bounds: list[int] | None = None
+        rec_blocks: list[list[int]] | None = None
+        if self._has_recurrent:
+            cps = self._recurrent_save_checkpoints(
+                tracked, aligned_tokens, max(min_tokens, tracked.saved_tokens + 1)
+            )
+            if cps is None:
+                # No exact recurrent checkpoint is capturable at this step, so no hybrid hit could ever use
+                # this prefix: skip the save entirely (and never retry on later decode steps).
+                tracked.saved_tokens = coverage_tokens
+                return
+            rec_bounds, rec_blocks = cps
+            # Attention KV beyond the deepest exact recurrent checkpoint can never be part of a valid hit.
+            aligned_tokens = rec_bounds[-1]
+
         # Validate per-group block tables: full groups cannot have null block 0; SWA groups
         # must have all required live tail blocks non-null.
         blks_to_save_by_group: list[list[int]] = []
         n_blks_by_group: list[int] = []
         for g in self._groups:
+            if g.kind == "mamba":
+                # Recurrent state is captured separately (exact checkpoints), never as attention blocks.
+                blks_to_save_by_group.append([])
+                n_blks_by_group.append(0)
+                continue
             nb_g = aligned_tokens // g.block_size
             blks_g = list(tracked.block_ids_by_group[g.group_idx][:nb_g])
             if g.num_layers > 0 or self._pp_size > 1:
@@ -2298,8 +3112,16 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 if h is None or h[0] < aligned_tokens:
                     all_cached = False
                     break
+        if all_cached and rec_bounds is not None:
+            for g in self._groups:
+                if g.kind != "mamba" or g.num_layers == 0:
+                    continue
+                have = self._recurrent_exact_boundaries(g, save_toks)
+                if any(b not in have for b in rec_bounds):
+                    all_cached = False
+                    break
         if all_cached:
-            tracked.saved_tokens = aligned_tokens
+            tracked.saved_tokens = coverage_tokens
             tracked.saved_blocks = n_blks_by_group[check_groups[0].group_idx]
             return
 
@@ -2313,10 +3135,96 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 persist_nvme=bool(self.oasis_cfg.persist_nvme) or force_write_through,
                 block_ids_by_group=blks_to_save_by_group,
                 num_blocks_to_save_by_group=n_blks_by_group,
+                recurrent_boundaries=rec_bounds,
+                recurrent_block_ids_by_group=rec_blocks,
             )
         )
-        tracked.saved_tokens = aligned_tokens
+        tracked.saved_tokens = coverage_tokens
         tracked.saved_blocks = n_blks_by_group[primary_idx]
+
+    def _recurrent_save_checkpoints(
+        self,
+        tracked: _TrackedRequest,
+        max_tokens: int,
+        min_tokens: int,
+    ) -> tuple[list[int], list[list[int]]] | None:
+        """Exact recurrent checkpoints capturable at the end of THIS step, common to every recurrent group.
+
+        Returns `(boundaries_ascending, state_block_per_boundary_by_group)` or `None`. Only the forward step
+        that completes the prompt prefill qualifies: afterwards the `"none"`-mode slot keeps advancing past
+        the prompt, so labelling it with a prompt boundary would be wrong.
+
+        - `"none"`: one slot holds the state after exactly `num_computed_tokens`; it is a checkpoint only
+          when that equals the prompt length AND is hash-block aligned (never an intermediate prefix).
+        - `"align"`: column `i` does NOT reliably hold the state at `(i + 1) * mamba_block_size` (vLLM 0.34
+          internal prefill checkpoints, partial-tail blocks and chunked-prefill scratch columns can hold
+          e.g. a 4992- or 16-token state in column 0). So:
+            * with vLLM's per-block `block_hash_num_tokens` (scheduler `KVCacheManager`), column `i` is a
+              checkpoint at `bnd = (i + 1) * mamba_block_size` only if its block's hash covers exactly `bnd`;
+            * otherwise only the prompt-end column `end // mamba_block_size - 1` is used, and only when the
+              prompt ends exactly on a `boundary_step` multiple: vLLM's prompt-completing forward writes the
+              running state for `end` tokens into column `cdiv(end, mamba_block_size) - 1`, which is that
+              column (internal checkpoints use column `cdiv(end, mamba_block_size) - 2`). A column whose
+              authoritative hash says it covers some other token count is never used.
+        """
+        prompt_len = len(tracked.token_ids)
+        end_tokens = int(tracked.num_computed_tokens)
+        if tracked.step_start_tokens >= prompt_len or end_tokens < prompt_len:
+            return None
+        per_group: dict[int, dict[int, int]] = {}
+        common: set[int] | None = None
+        for g in self._groups:
+            if g.kind != "mamba" or g.num_layers == 0:
+                continue
+            geom = g.recurrent
+            assert geom is not None
+            blks = tracked.block_ids_by_group[g.group_idx]
+            cps: dict[int, int] = {}
+            if geom.mamba_cache_mode == "none":
+                if (
+                    end_tokens == prompt_len
+                    and end_tokens <= max_tokens
+                    and end_tokens % g.block_size == 0
+                    and blks
+                    and int(blks[0]) != 0
+                ):
+                    cps[end_tokens] = int(blks[0])
+            else:
+                step = geom.boundary_step(g.block_size)
+                mbs = geom.mamba_block_size
+                objs = self._authoritative_recurrent_block_objs(tracked.req_id, g.group_idx)
+                if objs is not None:
+                    for idx, obj in enumerate(objs):
+                        bnd = (idx + 1) * mbs
+                        if bnd > max_tokens:
+                            break
+                        n_tok = obj.block_hash_num_tokens
+                        if bnd % step == 0 and n_tok is not None and int(n_tok) == bnd:
+                            bid = int(obj.block_id)
+                            if bid != 0 and not bool(getattr(obj, "is_null", False)):
+                                cps[bnd] = bid
+                if end_tokens == prompt_len and end_tokens <= max_tokens and end_tokens % step == 0:
+                    end_idx = end_tokens // mbs - 1
+                    if objs is not None:
+                        obj = objs[end_idx] if end_idx < len(objs) else None
+                        known = None if obj is None else obj.block_hash_num_tokens
+                        bid = 0 if obj is None or bool(getattr(obj, "is_null", False)) else int(obj.block_id)
+                    else:
+                        known = None
+                        bid = int(blks[end_idx]) if end_idx < len(blks) else 0
+                    # Unhashed (e.g. caching disabled / sparse retention) -> trust vLLM's prompt-end write;
+                    # hashed at a different token count -> the column holds some other state: skip it.
+                    if bid != 0 and (known is None or int(known) == end_tokens):
+                        cps[end_tokens] = bid
+            per_group[g.group_idx] = cps
+            common = set(cps) if common is None else (common & set(cps))
+        bounds = sorted(b for b in (common or ()) if b >= min_tokens)
+        if not bounds:
+            return None
+        blocks_by_group = [
+            [per_group[gi][b] for b in bounds] if gi in per_group else [] for gi in range(self._num_groups)
+        ]
+        return bounds, blocks_by_group
 
     def update_connector_output(self, connector_output: Any) -> None:
         """Record worker-reported failed async receives so recompute retries skip external hits."""
@@ -2366,7 +3274,12 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         request: Any,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Required `SupportsHMA` abstract hook for multi-group request completion."""
+        """Required `SupportsHMA` abstract hook for multi-group request completion.
+
+        `block_ids` spans ALL groups including recurrent (`MambaSpec`) groups. Nothing is saved here: by
+        request end a `"none"`-mode recurrent slot already includes generated tokens, so recurrent
+        checkpoints are captured only in the step that completes the prompt prefill.
+        """
         del block_ids
         req_id = str(getattr(request, "request_id", getattr(request, "req_id", "")))
         self._cleanup_request_state(req_id)
@@ -2392,13 +3305,17 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 continue
             g_idx, _local_idx = mapping
             g = self._groups[g_idx]
-            _split_and_detect_kv_layer(
-                kv_layer,
-                block_size=g.block_size,
-                num_kv_heads=g.num_kv_heads,
-                head_dim=g.head_dim,
-                layout_hint=self.oasis_cfg.kv_layout,
-            )
+            if g.kind == "mamba":
+                assert g.recurrent is not None
+                _detect_recurrent_layer_layout(kv_layer, g.recurrent, layer_name=lname)
+            else:
+                _split_and_detect_kv_layer(
+                    kv_layer,
+                    block_size=g.block_size,
+                    num_kv_heads=g.num_kv_heads,
+                    head_dim=g.head_dim,
+                    layout_hint=self.oasis_cfg.kv_layout,
+                )
             registered[lname] = kv_layer
         self._registered_kv_caches = registered
 
@@ -2416,7 +3333,12 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     kv = getattr(layer, "kv_cache", None)
                     if kv is None:
                         continue
-                    if isinstance(kv, list) and len(kv) > 0 and isinstance(kv[0], torch.Tensor):
+                    mapping = self._layer_name_to_group_and_idx.get(lname) if self._is_hma else None
+                    rec_geom = self._groups[mapping[0]].recurrent if mapping is not None else None
+                    if rec_geom is not None:
+                        # A recurrent layer's `[conv_state, ssm_state]` list is NOT a virtual-engine wrapper.
+                        kv = _unwrap_recurrent_layer_cache(kv, rec_geom)
+                    elif isinstance(kv, list) and len(kv) > 0 and isinstance(kv[0], torch.Tensor):
                         ve = int(getattr(forward_context, "virtual_engine", 0) or 0)
                         kv = kv[ve]
                     by_name[lname] = kv
@@ -2580,7 +3502,11 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     f"(got {len(req_meta.token_ids)} < {req_meta.matched_tokens})"
                 )
             toks = req_meta.token_ids[: req_meta.matched_tokens]
-            hit = self._match_group_prefix(g, toks, min_blocks=1)
+            hit = self._match_group_prefix(g, toks, min_blocks=1, allow_nvme_refresh=False)
+            if (hit is None or hit[0] < req_meta.matched_tokens) and self._refresh_group_nvme_miss_if_needed(
+                g, toks, force=True
+            ):
+                hit = self._match_group_prefix(g, toks, min_blocks=1, allow_nvme_refresh=False)
             if hit is None or hit[0] < req_meta.matched_tokens:
                 raise FileNotFoundError(
                     f"Rank (tp={self._tp_rank}, pp={self._pp_rank}) group {g.group_idx} missing prefix shard "
@@ -2589,6 +3515,10 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             key = hit[1]
 
         snap = g.prefix_cache.get(key)
+        if snap is None and self._refresh_group_nvme_miss_if_needed(
+            g, req_meta.token_ids[: req_meta.matched_tokens], probe_hashes=(key,), force=True
+        ):
+            snap = g.prefix_cache.get(key)
         if snap is None:
             raise FileNotFoundError(f"Prefix cache key {key!r} (group {g.group_idx}) evicted before load")
         snap.validate_compatible(g.config_sig)
@@ -2660,6 +3590,122 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             matched_blocks=req_meta.matched_blocks,
             target_block_ids=req_meta.block_ids,
         )
+
+    def _get_recurrent_layer_cache(self, lname: str, fallback: Any = None) -> Any:
+        """Prefer the cache passed to `register_kv_caches` (vLLM's raw `kv_caches[layer]`) for recurrent layers."""
+        kv = self._registered_kv_caches.get(lname)
+        if kv is None:
+            kv = self._recurrent_layer_refs.get(lname)
+        if kv is None and fallback is not None:
+            # forward_context `layer.kv_cache` may wrap the per-layer cache in a 1-element virtual-engine list.
+            mapping = self._layer_name_to_group_and_idx.get(lname)
+            geom = self._groups[mapping[0]].recurrent if mapping is not None else None
+            kv = _unwrap_recurrent_layer_cache(fallback, geom) if geom is not None else fallback
+        if kv is None:
+            raise KeyError(f"Recurrent layer {lname!r} has no registered KV cache")
+        return kv
+
+    def _resolve_recurrent_worker_snapshot(
+        self,
+        g: _KVGroupState,
+        req_meta: OasisLoadReqMeta,
+        *,
+        cache_key: str,
+    ) -> OasisKVSnapshot:
+        """Fetch & validate the lossless recurrent snapshot saved at EXACTLY `req_meta.matched_tokens`."""
+        assert g.prefix_cache is not None and g.recurrent is not None
+        L = int(req_meta.matched_tokens)
+        exact_key: str | None = None
+        if len(req_meta.token_ids) >= L > 0:
+            hashes = chain_block_hashes(req_meta.token_ids[:L], g.block_size, g.namespace)
+            exact_key = hashes[-1] if len(hashes) * g.block_size == L else None
+        key = cache_key
+        if (self._tp_rank, self._pp_rank) != (0, 0):
+            # Non-zero ranks resolve their own namespace from the token ids (exact terminal hash only).
+            if exact_key is None:
+                raise ValueError(
+                    f"Rank (tp={self._tp_rank}, pp={self._pp_rank}) recurrent load requires {L} token_ids "
+                    f"(got {len(req_meta.token_ids)})"
+                )
+            key = exact_key
+        elif exact_key is not None and exact_key != key:
+            raise ValueError(
+                f"Recurrent group {g.group_idx} key {key!r} is not the exact {L}-token boundary key for "
+                f"req {req_meta.req_id!r}"
+            )
+        snap = g.prefix_cache.get(key)
+        if snap is None and self._refresh_group_nvme_miss_if_needed(
+            g, req_meta.token_ids[:L], probe_hashes=(key,), force=True
+        ):
+            snap = g.prefix_cache.get(key)
+        if snap is None:
+            raise FileNotFoundError(f"Recurrent snapshot {key!r} (group {g.group_idx}) evicted before load")
+        snap.validate_compatible(g.config_sig)
+        if snap.kind != "recurrent" or snap.seq_len != L:
+            raise ValueError(
+                f"Recurrent group {g.group_idx} snapshot is kind={snap.kind!r} seq_len={snap.seq_len}; "
+                f"an exact {L}-token boundary state is required"
+            )
+        tensors = snap.recurrent_tensors or {}
+        expected = {f"state{i}" for i in range(g.recurrent.num_states)}
+        if set(tensors) != expected:
+            raise ValueError(f"Recurrent snapshot {key!r} tensors {sorted(tensors)} != {sorted(expected)}")
+        for i, (shape, dt) in enumerate(zip(g.recurrent.shapes, g.recurrent.dtypes)):
+            t = tensors[f"state{i}"]
+            if tuple(t.shape) != (g.num_layers, *shape) or t.dtype != dt:
+                raise ValueError(
+                    f"Recurrent snapshot {key!r} state{i} is {t.dtype}{tuple(t.shape)}, "
+                    f"expected {dt}{(g.num_layers, *shape)}"
+                )
+        return snap
+
+    def _capture_recurrent_snapshots(
+        self, req_meta: OasisSaveReqMeta
+    ) -> list[tuple[_KVGroupState, OasisKVSnapshot]]:
+        """Copy every requested exact recurrent checkpoint to lossless CPU snapshots (no cache writes yet)."""
+        bounds = req_meta.recurrent_boundaries
+        blocks = req_meta.recurrent_block_ids_by_group
+        if not bounds or blocks is None or len(blocks) != self._num_groups:
+            raise ValueError(f"Recurrent save for req {req_meta.req_id!r} lacks exact checkpoint metadata")
+        out: list[tuple[_KVGroupState, OasisKVSnapshot]] = []
+        for g in self._groups:
+            if g.kind != "mamba" or g.num_layers == 0:
+                continue
+            geom = g.recurrent
+            assert geom is not None
+            g_blks = blocks[g.group_idx]
+            if len(g_blks) != len(bounds):
+                raise ValueError(f"Recurrent group {g.group_idx} has {len(g_blks)} blocks for {len(bounds)} boundaries")
+            caches = [(ln, self._get_recurrent_layer_cache(ln)) for ln in g.layer_names]
+            for bnd, blk in zip(bounds, g_blks):
+                if bnd % g.block_size != 0:
+                    raise ValueError(f"Recurrent boundary {bnd} is not a multiple of {g.block_size}")
+                per_layer = [_read_recurrent_block(kv, geom, int(blk), layer_name=ln) for ln, kv in caches]
+                rec_tensors = {
+                    f"state{i}": torch.stack([states[i] for states in per_layer], dim=0).contiguous()
+                    for i in range(geom.num_states)
+                }
+                out.append(
+                    (
+                        g,
+                        OasisKVSnapshot(
+                            key="",
+                            seq_len=int(bnd),
+                            n_blocks=int(bnd) // g.block_size,
+                            config_sig=dict(g.config_sig),
+                            host_k=torch.empty((0,), dtype=torch.uint8),
+                            host_v=torch.empty((0,), dtype=torch.uint8),
+                            resident_meta={
+                                "hma_group_idx": g.group_idx,
+                                "hma_group_kind": "mamba",
+                                "exact_boundary_tokens": int(bnd),
+                            },
+                            kind="recurrent",
+                            recurrent_tensors=rec_tensors,
+                        ),
+                    )
+                )
+        return out
 
     def _mark_load_failed(self, req_meta: OasisLoadReqMeta) -> None:
         # In vLLM 0.34.0+, scheduler._handle_invalid_blocks raises RuntimeError if
@@ -2744,11 +3790,20 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
 
         # Pre-validate ALL layer KV buffer shapes & track per-group buffer block capacity before copying.
         parsed_layers: list[tuple[str, int, int, torch.Tensor, torch.Tensor, str]] = []
+        recurrent_layers: dict[int, list[tuple[int, str, Any]]] = {}
         min_buf_blocks_by_group: dict[int, int] = {}
         try:
             for lname, kv_layer in layer_pairs:
                 g_idx, l_idx = self._layer_name_to_group_and_idx[lname]
                 g = self._groups[g_idx]
+                if g.kind == "mamba":
+                    assert g.recurrent is not None
+                    kv_rec = self._get_recurrent_layer_cache(lname, kv_layer)
+                    _layout, rec_cap = _detect_recurrent_layer_layout(kv_rec, g.recurrent, layer_name=lname)
+                    recurrent_layers.setdefault(g_idx, []).append((l_idx, lname, kv_rec))
+                    prev_cap = min_buf_blocks_by_group.get(g_idx)
+                    min_buf_blocks_by_group[g_idx] = rec_cap if prev_cap is None else min(prev_cap, rec_cap)
+                    continue
                 k_buf, v_buf, layout = _split_and_detect_kv_layer(
                     kv_layer,
                     block_size=g.block_size,
@@ -2792,6 +3847,19 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                         if g.num_layers == 0:
                             # PP stage has 0 layers in this group: no-op slot.
                             snaps.append(None)
+                            continue
+                        if g.kind == "mamba":
+                            snap_r = self._resolve_recurrent_worker_snapshot(
+                                g, req_meta, cache_key=req_meta.cache_keys_by_group[gi]
+                            )
+                            tgt_r = req_meta.block_ids_by_group[gi]
+                            cap_r = min_buf_blocks_by_group.get(gi, 0)
+                            if not (1 <= len(tgt_r) <= 2) or any(not (0 < int(b) < cap_r) for b in tgt_r):
+                                raise IndexError(
+                                    f"Recurrent group {gi} state target {tgt_r} invalid (null block or outside "
+                                    f"[1, {cap_r})) for req {req_meta.req_id!r}"
+                                )
+                            snaps.append(snap_r)
                             continue
                         sb_g = req_meta.start_block_idx_by_group[gi]
                         eb_g = req_meta.matched_blocks_by_group[gi]
@@ -2906,6 +3974,24 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     v_buf[blk_t] = v_hbd.permute(1, 0, 2, 3)
 
         try:
+            if recurrent_layers:
+                # Exact recurrent states are written on the current stream so the forward that follows
+                # (Mamba/GDN layers never call wait_for_layer_load) always observes them.
+                for req_meta, snaps in loaded_reqs:
+                    for gi, rec_layers in recurrent_layers.items():
+                        snap_r = snaps[gi]
+                        g_r = self._groups[gi]
+                        if snap_r is None or g_r.recurrent is None:
+                            continue
+                        assert req_meta.block_ids_by_group is not None and snap_r.recurrent_tensors is not None
+                        for dst_blk_raw in req_meta.block_ids_by_group[gi]:
+                            dst_blk = int(dst_blk_raw)
+                            for l_idx, lname, kv_rec in sorted(rec_layers, key=lambda x: x[0]):
+                                states = [
+                                    snap_r.recurrent_tensors[f"state{i}"][l_idx]
+                                    for i in range(g_r.recurrent.num_states)
+                                ]
+                                _write_recurrent_block(kv_rec, g_r.recurrent, dst_blk, states, layer_name=lname)
             if use_cuda and self._load_stream is not None:
                 cur_stream = torch.cuda.current_stream(first_k.device)
                 self._load_stream.wait_stream(cur_stream)
@@ -2968,6 +4054,11 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                 # Skip KV-sharing alias layers not in physical kv_cache_groups.
                 return
             g_idx, l_idx = mapping
+            if self._groups[g_idx].kind == "mamba":
+                # Recurrent states are captured losslessly at wait_for_save (end of forward), never here.
+                if layer_name not in self._registered_kv_caches:
+                    self._recurrent_layer_refs[layer_name] = kv_layer
+                return
         else:
             if self._registered_kv_caches and layer_name not in self._layer_name_to_idx:
                 # MEDIUM-3: skip unregistered KV-sharing alias layers so expected_layers stays exact.
@@ -3042,8 +4133,8 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
             if req_meta is None or req_id in self._failed_load_reqs:
                 continue
             try:
-                # Verify completeness across ALL active (non-empty) groups before committing any snapshot.
-                active_groups = [g for g in self._groups if g.num_layers > 0]
+                # Verify completeness across ALL active (non-empty) attention groups before committing any snapshot.
+                active_groups = [g for g in self._groups if g.num_layers > 0 and g.kind != "mamba"]
                 ordered_by_group: list[
                     tuple[_KVGroupState, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any]]]
                 ] = []
@@ -3069,6 +4160,14 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     ordered_by_group.append((g, [layer_map[l] for l in range(expected_g)]))
                 if incomplete:
                     continue
+
+                # Capture exact recurrent checkpoints (lossless, end of this forward) BEFORE committing any
+                # attention snapshot; a recurrent hybrid prefix without its recurrent state is never saved.
+                rec_snaps: list[tuple[_KVGroupState, OasisKVSnapshot]] = []
+                if self._has_recurrent:
+                    rec_snaps = self._capture_recurrent_snapshots(req_meta)
+                    if not rec_snaps:
+                        continue
 
                 # M4: synchronize async CUDA D2H events once before touching pinned host tensors.
                 for _g, ordered in ordered_by_group:
@@ -3136,6 +4235,14 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
                     setattr(g.prefix_cache, "_vllm_last_mtime_ns", g.last_nvme_dir_mtime_ns)
                     g.neg_hash_cache.clear()
                     g.swa_meta_cache.clear()
+                for g, rsnap in rec_snaps:
+                    assert g.prefix_cache is not None
+                    g.prefix_cache.put_exact(
+                        req_meta.token_ids[: rsnap.seq_len], rsnap, persist_nvme=req_meta.persist_nvme
+                    )
+                    g.last_nvme_dir_mtime_ns = self._read_group_nvme_dir_mtime_ns(g)
+                    setattr(g.prefix_cache, "_vllm_last_mtime_ns", g.last_nvme_dir_mtime_ns)
+                    g.neg_hash_cache.clear()
                 self._last_nvme_dir_mtime_ns = self._groups[0].last_nvme_dir_mtime_ns
             except Exception as exc:
                 logger.warning("OasisKVConnector.wait_for_save: skipping prefix save for %s: %s", req_id, exc)
@@ -3229,6 +4336,7 @@ class OasisKVConnector(_KVConnectorBase, SupportsHMA):
         self._outstanding_async_recv_reqs.clear()
         self._scheduler_failed_recv_reqs.clear()
         self._pp_remote_groups_cache.clear()
+        self._recurrent_layer_refs.clear()
         for g in self._groups:
             g.neg_hash_cache.clear()
             g.swa_meta_cache.clear()

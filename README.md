@@ -133,7 +133,7 @@ vllm serve google/gemma-4-26B-A4B-it --no-enable-prefix-caching --kv-transfer-co
 }'
 ```
 
-Set `pcie_quant` explicitly: the vLLM code default is `wht_int4`. Mode 1 caches every KV group of dense and SWA models; recurrent hybrids (Qwen3.5/3.6/3.8, Granite-4.0-H) are rejected at init today. Mode 2 (sparse decode, needs three upstream hooks): [`integrations/vllm/README.md`](integrations/vllm/README.md).
+Set `pcie_quant` explicitly: the vLLM code default is `wht_int4`. Mode 1 caches every KV group of dense, SWA, and recurrent hybrid models (`MambaSpec`: Mamba2 / Gated DeltaNet stored losslessly at exact token boundaries alongside quantized full-attention KV; live-verified on `ibm-granite/granite-4.0-h-micro` on unmodified vLLM `0.34.0`). Mode 2 (sparse decode, needs three upstream hooks): [`integrations/vllm/README.md`](integrations/vllm/README.md).
 
 ---
 
@@ -144,7 +144,7 @@ Full matrix with per-checkpoint evidence: [`docs/SUPPORTED_MODELS.md`](docs/SUPP
 | Model family | Examples | `llama.cpp` | SGLang | vLLM V1 |
 |---|---|---|---|---|
 | **Dense GQA / MHA** (`D` 64 to 512) | `Qwen3-8B`, Llama 3.1/3.3, Mistral, Phi-4 | Yes | Yes | Yes |
-| **Recurrent + full-attention hybrids** | Qwen3.5/3.6/3.8 (GDN), Granite-4.0-H, Nemotron-H, Jamba, Falcon-H1 | Yes | Yes | Planned (recurrent HMA) |
+| **Recurrent + full-attention hybrids** | Qwen3.5/3.6/3.8 (GDN), Granite-4.0-H, Nemotron-H, Jamba, Falcon-H1 | Yes | Yes | Live-verified (`Granite-4.0-H-Micro`, `v0.34.0`); GDN/Mamba2 architecturally supported |
 | **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`) | Live-verified | Live-verified (`cache_mode = "off"`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
 | **Shared-KV tail layers** (`num_kv_shared_layers > 0`) | Gemma 4 E4B / E2B, Gemma 3n | Live-verified on E4B | Live-verified on E4B | Architecturally supported (`SupportsHMA`) |
 | **Looped ShortConv + SWA + relative bias** | Inkling 2 Mini (`D = 128`, `rel_extent = 1024`) | Live-verified | Wired and kernel-tested (`cache_mode = "off"`) | Planned |

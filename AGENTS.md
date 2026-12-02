@@ -13,7 +13,7 @@ BasinKV bounds the GPU KV cache of every full-attention head to a fixed working 
 | Path | Owns | Depends on |
 |---|---|---|
 | `src/oasiskv/` | Engine-agnostic core: `config.py` (`OasisConfig`), `pool.py` (tiered pool), `selector.py` (Quest scoring, successor co-fetch), `sphere_index_cuda.py`, `wht_int4_kv.py`, `uva_gather.py`, `sparse_prefill.py` (Triton), `prefix_cache.py` (`OKVP1`), `ssd_tier.py`, `head_allocation.py` | `torch`, `numpy` only |
-| `integrations/llamacpp/` | Standalone C++17/CUDA core (`oasiskv_ggml.h`, `oasiskv_ggml_cuda.cu`), upstream wiring (`llamacpp_wiring.patch`), installer, CUDA test suite | Nothing from `src/` (zero Python, zero PyTorch) |
+| `integrations/llamacpp/` | Standalone C++17/CUDA/ROCm-HIP core (`oasiskv_gpu_compat.cuh`, `oasiskv_ggml.h`, `oasiskv_ggml_cuda.cu`), standalone Apple Silicon Metal core (`metal/`), upstream wiring (`llamacpp_wiring.patch`, API v7), installer, CUDA/HIP/Metal test suites | Nothing from `src/` (zero Python, zero PyTorch) |
 | `integrations/sglang/` | SGLang pool, coordinator, attention backend, MTP draft ring, exact-anchor installer `apply_wiring.py` | `src/oasiskv/` |
 | `integrations/vllm/` | Mode 1 `OasisKVConnector` (zero-fork prefix cache) and Mode 2 `OasisVllmAttentionBackend` (sparse decode) | `src/oasiskv/`, reuses SGLang pool and coordinator classes |
 | `benchmarks/oasiskv/` | Live serving benchmarks, paper harness (`paper/`), microbenchmarks | everything above |
@@ -35,7 +35,7 @@ When you bump a pin, update it in the installer, `integrations/README.md`, the e
 
 - **Static GPU shapes.** The hot slab / resident page set has a fixed size per layer so CUDA graphs never re-capture. Never make a GPU buffer size depend on context length (the block index is the one deliberate exception; it grows with context).
 - **Only global full-attention layers are managed.** Sliding-window rings, recurrent layers (GDN, Mamba, Mamba2, ShortConv), and their state stay native to the engine.
-- **Fail loudly at init.** Unsupported topologies (MLA, DSA, coupled multi-sequence tokens in `llama.cpp`, tree speculation in SGLang, recurrent HMA groups in vLLM Mode 1) raise errors. Never add a silent dense fallback.
+- **Fail loudly at init.** Unsupported topologies (MLA, DSA, coupled multi-sequence tokens in `llama.cpp`, tree speculation in SGLang, unknown/non-`MambaSpec` recurrent specs in vLLM Mode 1) raise errors. Never add a silent dense fallback.
 - **Unknown config keys are errors.** SGLang `build_oasiskv_pool` and vLLM `OasisVllmConfig` reject unknown keys. When you add a key, add it to the allowlist, the dataclass, and the docs tables.
 - **Default OFF.** `--oasiskv` and `--enable-oasiskv` default to off; stock engine paths must have zero overhead.
 - **Shapes and multiples.** `llama.cpp` hot slab (`--oasiskv-resident`) must be a multiple of 256 (or `0` for auto). SGLang requires `--page-size 16`, `--disable-radix-cache`, and `--attention-backend oasiskv`.
@@ -68,6 +68,8 @@ Code defaults are conservative and not the same across engines. Always set prese
 pip install -e ".[dev]"                        # or: uv pip install -e ".[dev]"
 pytest tests/ -q                               # full CPU suite; CUDA tests skip without a GPU
 make -C integrations/llamacpp host-check       # C++17 header check, no nvcc needed
+make -C integrations/llamacpp/metal host-check # Metal C++17 header check, no Xcode needed
+make -C integrations/llamacpp/metal tg-budget  # Metal static threadgroup memory audit (<= 32 KiB)
 python3 benchmarks/oasiskv/bench_vllm_live.py --mock --output-json /tmp/vllm_mock.json   # vLLM offline mock
 
 # GPU only
