@@ -137,14 +137,15 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
 ## 4. Files
 
 - [oasiskv_ggml.h](./oasiskv_ggml.h): Zero-dependency C++17 header (`OasisGgmlConfig`, `OasisGgmlLayerState`, `OasisGgmlHotKvView`, `OasisGgmlPool`, `OasisGgmlMultiSlotPool`, including native `*_f32` llama.cpp entry points). Safe to `#include` in plain `.cpp` files without CUDA headers in the include path.
-- [oasiskv_ggml_cuda.cu](./oasiskv_ggml_cuda.cu): Complete CUDA implementation:
+- [oasiskv_gpu_compat.cuh](./oasiskv_gpu_compat.cuh): CUDA / AMD ROCm-HIP portability layer: vendor headers, the `oasis_bf16` type, `#ifndef`-guarded runtime API maps that agree with `ggml-cuda/vendors/hip.h`, and 32-lane logical-warp helpers (`oasis_shfl_*_32`, `oasis_shfl_xor_width`, `oasis_ballot_32`) that are bit-exact on NVIDIA and correct on wave32 RDNA and wave64 CDNA.
+- [oasiskv_ggml_cuda.cu](./oasiskv_ggml_cuda.cu): Complete CUDA / HIP implementation (one source for both vendors):
   - Bank-conflict-free Shrunk-Box Quest scorer (`D in {128, 256}` fast path + general multi-chunk fallback, supporting `F16`, `BF16`, and `F32` queries).
   - 1-launch fused **IEEE-754 Radix Top-K (`+Inf` supported, `NaN`/`-Inf` masked) + Parallel Bitonic Sort + Shared-Memory-Staged Delta Select & Capped LRS Eviction + In-Place Bijection Rebind** (zero PyTorch, zero Thrust, zero CUB, zero cuBLAS).
   - Coalesced zero-copy UVA pinned host INT8 -> GPU F16/BF16 gather supporting both `GGML_HND` and `GGML_NHD`.
   - 1-launch block-boundary INT8 flush + local ring rotation + tail zero + strict outward-rounded INT8 Quest index seal (`__fdiv_rn` + `__fmul_rn` 1-ULP guard) + rebind.
   - Streaming chunked prefill (`append_prefill_chunk` / `append_prefill_chunk_f32`), GQA FP16 attention mask builder (`[W*B, mask_n_q_pad, H_q, 1]`), and multi-GPU RAII `ScopedCudaDevice` affinity guard.
 - [llamacpp_wiring.patch](./llamacpp_wiring.patch): Clean upstream `llama.cpp` integration patch pinned to commit `ca123ba76311290ec6ab041dd2058fed8d9f03d2`.
-- [apply_llamacpp_wiring.py](./apply_llamacpp_wiring.py): Reproducible installer script that verifies the pinned commit, applies `llamacpp_wiring.patch`, and copies `oasiskv_ggml.h` + `oasiskv_ggml_cuda.cu` into `ggml/src/ggml-cuda/`.
+- [apply_llamacpp_wiring.py](./apply_llamacpp_wiring.py): Reproducible installer script that verifies the pinned commit, applies `llamacpp_wiring.patch`, and copies `oasiskv_gpu_compat.cuh` + `oasiskv_ggml.h` + `oasiskv_ggml_cuda.cu` into `ggml/src/ggml-cuda/` (the `ggml-hip` backend compiles the same directory, so this also covers ROCm).
 - [test_oasiskv_ggml.cu](./test_oasiskv_ggml.cu): Standalone verification suite (16 tests): CPU FP64 golden Quest parity (incl. `G=12` multi-chunk and `F32` queries), exact zero-slack outward-rounding checks, 64-step decode bijection and UVA INT8 gather parity across HND/NHD and F16/BF16/F32, GQA padded mask check, non-pow2 `K=112` and `K=300` tie/`NaN`/`+Inf`/`-Inf` Top-K parity, degenerate configs, non-UVA and async double-buffered fallbacks, tail truncation, `SphereIndex`, CUDA graph decode, `WHT-INT4` host KV, `OKVS1` export/import, 2-group head-aware ring, `D = 512` + relative position, Shared-KV layers, and parallel multi-slot pool (lazy alloc, 4-slot parity, non-contiguous gather, reset/truncate isolation, `copy_slot`, per-slot `OKVS1`, Shared-KV + multi-slot), plus `Qwen3.6-35B-A3B` 256K, `Qwen3-8B` 128K, and `Qwen3.8-27B` 128K microbenchmarks.
 - [CMakeLists.txt](./CMakeLists.txt) & [Makefile](./Makefile): Standalone build recipes.
 
@@ -174,6 +175,14 @@ cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-cuda \
     -DCMAKE_CUDA_ARCHITECTURES=89 \
     -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-cli llama-bench -j
+
+# (Alternative) AMD ROCm/HIP build (ROCm >= 6.3). GPU_TARGETS: gfx942=MI300X, gfx90a=MI250X (wave64);
+# gfx1100=RX 7900 XTX, gfx1151=Strix Halo, gfx1201=RX 9070 (wave32). Logs show the device as ROCm0.
+cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-hip \
+    -DGGML_HIP=ON \
+    -DGPU_TARGETS=gfx942 \
+    -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/llama.cpp/build-hip --target llama-server llama-cli llama-bench -j
 
 # (Optional) CPU-only build check (verifies zero host-side coupling to CUDA)
 cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-cpu -DGGML_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
@@ -262,13 +271,29 @@ nvcc -O3 -std=c++17 -arch=sm_80 -Xcompiler="-Wall -Wextra" \
     oasiskv_ggml_cuda.cu test_oasiskv_ggml.cu -o test_oasiskv_ggml && ./test_oasiskv_ggml
 ```
 
+### Direct `hipcc` (Makefile, AMD ROCm)
+```bash
+cd integrations/llamacpp
+make hip-test                      # MI300X (gfx942, wave64)
+make hip-test HIP_ARCH=gfx1100     # RX 7900 XTX (wave32)
+```
+Run the suite on **both** a wave64 (CDNA) and a wave32 (RDNA) GPU: the Top-K ballot path only differs on wave64.
+
 ### CMake
 ```bash
 cd integrations/llamacpp
 cmake -B build -DCMAKE_CUDA_ARCHITECTURES=80
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+
+# ROCm/HIP (CMAKE_HIP_ARCHITECTURES defaults to "gfx942;gfx1100")
+cmake -B build-hip -DOASISKV_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx942
+cmake --build build-hip -j
+ctest --test-dir build-hip --output-on-failure
 ```
+
+### AMD ROCm/HIP status
+Compile-verified only (no AMD hardware run yet): clang-21 + ROCm 7.1 headers build the kernels, the test suite and the `ggml-hip` `oasiskv.cu` / `ggml-cuda.cu` with zero OasisKV diagnostics for gfx90a, gfx942, gfx1100, gfx1151 and gfx1201, with no register spills. Still to validate on hardware: the full suite on wave64 and wave32, HIP graph capture across the background streams, and UVA (`hipHostMalloc` mapped) against the staging path (`OASISKV_DISABLE_UVA=1`) per architecture. llama.cpp finds the backend through the backend-neutral proc address `ggml_backend_oasiskv_get_api` (API v7); `ggml_cuda_oasiskv_get_api` stays as an alias for one release.
 
 ### Host-Only Header Syntax Check (No `nvcc` Required)
 ```bash

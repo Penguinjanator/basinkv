@@ -409,24 +409,51 @@ class TestOasisVllmConfig:
                 num_layers=1, num_q_heads=4, num_kv_heads=2, head_dim=96
             )
 
-    def test_plugin_register_is_reentrant(self):
+    def test_plugin_register_is_reentrant(self, monkeypatch):
+        monkeypatch.delenv("OASISKV_REGISTER_CUSTOM_BACKEND", raising=False)
+        LOCAL_VLLM_REGISTRY.pop("CUSTOM", None)
         res1 = register()
         res2 = register()
-        assert res1["attention_backend_registered"] is True
-        assert res1["kv_connector_registered"] is True
         assert res2 == res1
-        assert "CUSTOM" in LOCAL_VLLM_REGISTRY or res1["vllm_available"]
+        # CUSTOM attention backend is opt-in, so Mode 1 users never take vLLM's single CUSTOM slot.
+        assert res1["attention_backend_requested"] is False
+        assert res1["attention_backend_registered"] is False
+        assert "CUSTOM" not in LOCAL_VLLM_REGISTRY
+        if res1["vllm_available"]:
+            assert res1["registered"] is True and res1["kv_connector_registered"] is True
+        else:
+            # Honest status without vLLM: nothing was registered with a real KVConnectorFactory.
+            assert res1["registered"] is False and res1["kv_connector_registered"] is False
+            assert "vllm is not installed" in res1["reason"]
+            assert LOCAL_VLLM_REGISTRY["OasisKVConnector"] == (
+                "oasiskv.integrations.vllm.oasiskv_connector.OasisKVConnector"
+            )
 
-    def test_connector_import_does_not_pull_sglang_or_backend(self):
+    def test_legacy_integrations_shim_aliases_real_modules(self):
+        """Repo-only `integrations.*` shims must resolve to the very same `oasiskv.integrations.*` objects."""
+        import importlib
+
+        import integrations.vllm as legacy_pkg
+        import oasiskv.integrations.vllm as real_pkg
+
+        for name in ("oasiskv_config", "oasiskv_connector"):
+            legacy = importlib.import_module(f"integrations.vllm.{name}")
+            assert legacy is importlib.import_module(f"oasiskv.integrations.vllm.{name}")
+        assert legacy_pkg.OasisKVConnector is real_pkg.OasisKVConnector
+        assert legacy_pkg.register is real_pkg.register
+        assert legacy_pkg.LOCAL_VLLM_REGISTRY is real_pkg.LOCAL_VLLM_REGISTRY
+
+    @pytest.mark.parametrize("prefix", ["integrations", "oasiskv.integrations"])
+    def test_connector_import_does_not_pull_sglang_or_backend(self, prefix):
         """L4: importing Mode 1 connector must remain decoupled from Mode 2 SGLang/FlashInfer modules."""
         import subprocess
 
         code = (
             "import sys; "
-            "import integrations.vllm.oasiskv_connector; "
-            "assert 'integrations.vllm.oasiskv_backend' not in sys.modules; "
-            "assert 'integrations.sglang' not in sys.modules; "
-            "assert 'integrations.sglang.oasiskv_memory_pool' not in sys.modules"
+            f"import {prefix}.vllm.oasiskv_connector; "
+            "bad = [m for m in sys.modules if m.endswith('vllm.oasiskv_backend') "
+            "or m.startswith(('integrations.sglang', 'oasiskv.integrations.sglang'))]; "
+            "assert not bad, bad"
         )
         res = subprocess.run(
             [sys.executable, "-c", code],

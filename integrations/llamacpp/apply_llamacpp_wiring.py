@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply OasisKV CUDA wiring to an upstream llama.cpp checkout.
+"""Apply OasisKV CUDA / ROCm-HIP wiring to an upstream llama.cpp checkout.
 
 Pinned upstream commit: ca123ba76311290ec6ab041dd2058fed8d9f03d2
 
@@ -24,7 +24,7 @@ def run(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedPr
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Apply OasisKV wiring patch and copy CUDA core into a llama.cpp checkout."
+        description="Apply OasisKV wiring patch and copy the CUDA/HIP core into a llama.cpp checkout."
     )
     parser.add_argument("llama_cpp_dir", type=Path, help="Path to the upstream llama.cpp git checkout")
     parser.add_argument(
@@ -41,7 +41,10 @@ def main() -> int:
 
     here = Path(__file__).resolve().parent
     patch_file = here / "llamacpp_wiring.patch"
+    # Copied into ggml/src/ggml-cuda/ (the ggml-hip backend globs ../ggml-cuda/*.cu, so the
+    # same files build for ROCm). oasiskv_gpu_compat.cuh is required by both .cu files.
     core_files = [
+        here / "oasiskv_gpu_compat.cuh",
         here / "oasiskv_ggml.h",
         here / "oasiskv_ggml_cuda.cu",
     ]
@@ -93,11 +96,15 @@ def main() -> int:
     for src in core_files:
         shutil.copy2(src, dst_dir / src.name)
 
-    print(f"Applied {patch_file.name} and copied OasisKV CUDA core into {repo}.")
+    print(f"Applied {patch_file.name} and copied OasisKV CUDA/HIP core into {repo}.")
     print()
     print("Next steps (CUDA build):")
     print(f"  cmake -S {repo} -B {repo}/build-cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89")
     print(f"  cmake --build {repo}/build-cuda --target llama-server llama-cli llama-bench -j")
+    print()
+    print("Next steps (AMD ROCm/HIP build, ROCm >= 6.3; gfx942 = MI300X, gfx1100 = RX 7900 XTX):")
+    print(f"  cmake -S {repo} -B {repo}/build-hip -DGGML_HIP=ON -DGPU_TARGETS=gfx942")
+    print(f"  cmake --build {repo}/build-hip --target llama-server llama-cli llama-bench -j")
     print()
     print("Run example:")
     print(

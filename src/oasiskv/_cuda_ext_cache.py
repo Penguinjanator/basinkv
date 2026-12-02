@@ -30,6 +30,23 @@ _PINNED_CDLL_LOCK = threading.Lock()
 _PINNED_CDLL_FDS: dict[tuple[int, int], int] = {}
 
 
+def require_nvidia_cuda(component: str) -> None:
+    """Raise a clear error on ROCm/HIP PyTorch: OasisKV JIT extensions are NVIDIA CUDA (nvcc) only.
+
+    HIP builds report `device.type == "cuda"` and an NVIDIA-looking capability (gfx90a -> (9, 0)),
+    so without this guard a host that also has nvcc would build an sm_XX `.so` and launch it on HIP.
+    """
+    import torch
+
+    hip = getattr(torch.version, "hip", None)
+    if hip:
+        raise RuntimeError(
+            f"{component} requires NVIDIA CUDA (nvcc-built kernels); ROCm/HIP PyTorch "
+            f"(torch.version.hip={hip}) is not supported. OasisKV Mode 2 / SphereIndex CUDA "
+            "paths are NVIDIA-only; on ROCm use the vLLM Mode 1 OasisKVConnector (PyTorch fallbacks)."
+        )
+
+
 def _current_uid() -> int | None:
     return os.getuid() if hasattr(os, "getuid") else None
 

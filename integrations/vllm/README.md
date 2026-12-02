@@ -16,16 +16,22 @@ This package completes BasinKV's serving engine triad alongside [`integrations/s
 
 ## Module Layout
 
-- [`__init__.py`](__init__.py): Public exports + re-entrant `register()` plugin hook for `vllm.general_plugins` (`register_backend(AttentionBackendEnum.CUSTOM, ...)` and `KVConnectorFactory.register_connector("OasisKVConnector", ...)`).
-- [`oasiskv_config.py`](oasiskv_config.py): `OasisVllmConfig` merging `OASISKV_VLLM_CONFIG` (JSON or `k=v`) with `kv_connector_extra_config`, validating sparse working-set bounds, quantization modes, and `cache_mode` invariants.
-- [`oasiskv_connector.py`](oasiskv_connector.py): `OasisKVConnector(KVConnectorBase_V1, SupportsHMA)` implementing the full vLLM V1 scheduler + worker lifecycle (`get_num_new_matched_tokens`, `update_state_after_alloc`, `build_connector_meta`, `start_load_kv`, `wait_for_layer_load`, `save_kv_layer`, `wait_for_save`, `get_finished`, `get_transfer_results`, `request_finished_all_groups`). Supports single-group and multi-group HMA (Full + SWA, per-group `g0..gN` caches, `UniformTypeKVCacheSpecs`, exact SWA window boundaries, `null_block` protection), both 5D `(2, P, ...)` and vLLM `0.34.0` 4D `[P, H, B, 2*D]` / `[P, 2*H, B, D]` views, sub-prefix slicing, and read-only PP/cross-process NVMe discovery.
-- [`oasiskv_backend.py`](oasiskv_backend.py): `OasisVllmAttentionBackend` (`get_name() == "CUSTOM"`), `OasisVllmAttentionMetadataBuilder`, `OasisVllmAttentionImpl`, and `OasisVllmCoordinator`. Reuses `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisKVCoordinator`, `wht_int4_kv.py`, `sphere_index_cuda.py`, `selector.py`, and `prefix_cache.py` directly.
+The runtime code lives in [`src/oasiskv/integrations/vllm/`](../../src/oasiskv/integrations/vllm/) and ships in the wheel as `oasiskv.integrations.vllm`. The `.py` files in this directory are repo-only back-compat shims for `integrations.vllm.*` imports.
+
+- [`__init__.py`](../../src/oasiskv/integrations/vllm/__init__.py): Public exports + re-entrant `register()` plugin hook for `vllm.general_plugins`. It always calls `KVConnectorFactory.register_connector("OasisKVConnector", ...)`; it claims `AttentionBackendEnum.CUSTOM` for Mode 2 only with `OASISKV_REGISTER_CUSTOM_BACKEND=1`. Its status dict reports `registered: True` only when vLLM's factory accepted the connector.
+- [`oasiskv_config.py`](../../src/oasiskv/integrations/vllm/oasiskv_config.py): `OasisVllmConfig` merging `OASISKV_VLLM_CONFIG` (JSON or `k=v`) with `kv_connector_extra_config`, validating sparse working-set bounds, quantization modes, and `cache_mode` invariants.
+- [`oasiskv_connector.py`](../../src/oasiskv/integrations/vllm/oasiskv_connector.py): `OasisKVConnector(KVConnectorBase_V1, SupportsHMA)` implementing the full vLLM V1 scheduler + worker lifecycle (`get_num_new_matched_tokens`, `update_state_after_alloc`, `build_connector_meta`, `start_load_kv`, `wait_for_layer_load`, `save_kv_layer`, `wait_for_save`, `get_finished`, `get_transfer_results`, `request_finished_all_groups`). Supports single-group and multi-group HMA (Full + SWA, per-group `g0..gN` caches, `UniformTypeKVCacheSpecs`, exact SWA window boundaries, `null_block` protection), both 5D `(2, P, ...)` and vLLM `0.34.0` 4D `[P, H, B, 2*D]` / `[P, 2*H, B, D]` views, sub-prefix slicing, and read-only PP/cross-process NVMe discovery.
+- [`oasiskv_backend.py`](../../src/oasiskv/integrations/vllm/oasiskv_backend.py): `OasisVllmAttentionBackend` (`get_name() == "CUSTOM"`), `OasisVllmAttentionMetadataBuilder`, `OasisVllmAttentionImpl`, and `OasisVllmCoordinator`. Reuses `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisKVCoordinator`, `wht_int4_kv.py`, `sphere_index_cuda.py`, `selector.py`, and `prefix_cache.py` directly.
 
 ---
 
 ## Mode 1: Zero-Fork Compressed Prefix Cache (`KVConnectorBase_V1`)
 
-Install editable (`pip install -e .`) or place the repository root and `src/` on `PYTHONPATH`, then launch an **unmodified** `vllm serve` with `--no-enable-prefix-caching` and `--kv-transfer-config`.
+Install the package into the vLLM environment (`pip install basinkv`, `pip install git+https://github.com/zellige-ai/basinkv.git`, or `pip install -e .` from a checkout), then launch an **unmodified** `vllm serve` with `--no-enable-prefix-caching` and `--kv-transfer-config`. The `vllm.general_plugins` entry point registers `OasisKVConnector` by name in every vLLM process, so no `kv_connector_module_path` or `PYTHONPATH` is needed.
+
+**Source checkout without installing:** vLLM only sees the `vllm.general_plugins` entry point after `pip install`. Without it, put `src/` on `PYTHONPATH` and add `"kv_connector_module_path": "oasiskv.integrations.vllm.oasiskv_connector"` to `--kv-transfer-config`. The legacy `integrations.vllm.oasiskv_connector` path still resolves from the repository root (with `.` on `PYTHONPATH`) through a repo-only shim that is not in the wheel.
+
+**ROCm:** Mode 1 is expected to work through the PyTorch fallbacks (WHT-INT4 never JIT-builds CUDA kernels on HIP builds) but has not been run on AMD hardware; prefer `"pcie_quant": "int8"` there. Mode 2 is NVIDIA-only and fails at startup with a clear error on ROCm.
 
 **Precision choice for Mode 1:** `"pcie_quant": "int8"` is the recommended quality setting (halves RAM and NVMe footprint vs BF16). Set `"pcie_quant": "wht_int4"` for maximum compression (`1.94x` smaller on disk vs `int8` and `1.36x` faster NVMe loads on `Qwen3-8B`), or `"none"` for uncompressed BF16 when host RAM/NVMe is abundant. Pass it explicitly: the code defaults in `OasisVllmConfig` are `pcie_quant = "wht_int4"` and `cache_mode = "ram"`.
 
@@ -36,11 +42,10 @@ Install editable (`pip install -e .`) or place the repository root and `src/` on
 Hot prefixes serve from DDR5 RAM; LRU evictions spill atomically to 4 KB-aligned `OKVP1` files on NVMe outside the cache lock:
 
 ```bash
-PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
+vllm serve Qwen/Qwen3-8B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "OasisKVConnector",
-    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "cache_mode": "mixed",
@@ -58,11 +63,10 @@ PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
 For single-rank `cache_mode="ram"` in vLLM V1, set `VLLM_ENABLE_V1_MULTIPROCESSING=0` so scheduler and worker share the process-local RAM LRU:
 
 ```bash
-PYTHONPATH=.:src VLLM_ENABLE_V1_MULTIPROCESSING=0 vllm serve Qwen/Qwen3-8B \
+VLLM_ENABLE_V1_MULTIPROCESSING=0 vllm serve Qwen/Qwen3-8B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "OasisKVConnector",
-    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "cache_mode": "ram",
@@ -79,11 +83,10 @@ PYTHONPATH=.:src VLLM_ENABLE_V1_MULTIPROCESSING=0 vllm serve Qwen/Qwen3-8B \
 
 ```bash
 # High-compression WHT-INT4 (~132 B/tok/layer/head at D=256)
-PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
+vllm serve Qwen/Qwen3-8B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "OasisKVConnector",
-    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "cache_mode": "nvme",
@@ -95,11 +98,10 @@ PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
   }'
 
 # Quality default INT8 (~260 B/tok/layer/head at D=256)
-PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
+vllm serve Qwen/Qwen3-8B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "OasisKVConnector",
-    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "cache_mode": "nvme",
@@ -115,11 +117,10 @@ PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
 The live Gemma 4 26B-A4B and Gemma 3 4B runs used pure NVMe with both `int8` and `wht_int4`. Each KV group (`g0..gN`) is cached and restored atomically:
 
 ```bash
-PYTHONPATH=.:src vllm serve google/gemma-4-26B-A4B-it \
+vllm serve google/gemma-4-26B-A4B-it \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "OasisKVConnector",
-    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
       "cache_mode": "nvme",
@@ -134,11 +135,10 @@ PYTHONPATH=.:src vllm serve google/gemma-4-26B-A4B-it \
 
 ```bash
 OASISKV_VLLM_CONFIG='{"cache_mode":"off"}' \
-PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
+vllm serve Qwen/Qwen3-8B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "OasisKVConnector",
-    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
     "kv_role": "kv_both"
   }'
 ```
@@ -160,8 +160,10 @@ Already registered in [`pyproject.toml`](../../pyproject.toml):
 
 ```toml
 [project.entry-points."vllm.general_plugins"]
-oasiskv = "integrations.vllm:register"
+oasiskv = "oasiskv.integrations.vllm:register"
 ```
+
+vLLM has a single `CUSTOM` attention-backend slot, so `register()` only claims it when `OASISKV_REGISTER_CUSTOM_BACKEND=1` is set (Mode 1 users leave it unset).
 
 Configure via `OASISKV_VLLM_CONFIG` and select `--attention-backend CUSTOM` (shown with the recommended `int8` + Quest `alpha=0.25` quality default; swap to `"index_quant": "sphere_int4", "pcie_quant": "wht_int4"` for the high-compression tier):
 
@@ -180,7 +182,7 @@ OASISKV_VLLM_CONFIG='{
   "prefix_cache_ram_gb": 8,
   "prefix_cache_nvme_gb": 128
 }' \
-PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
+OASISKV_REGISTER_CUSTOM_BACKEND=1 vllm serve Qwen/Qwen3-8B \
   --attention-backend CUSTOM \
   --no-enable-prefix-caching
 ```

@@ -52,7 +52,7 @@ for _p in (str(_SRC_DIR), str(_REPO_ROOT)):
 import torch
 import torch.nn.functional as F
 
-from integrations.vllm import (
+from oasiskv.integrations.vllm import (
     KVConnectorRole,
     OasisKVConnector,
     OasisVllmAttentionBackend,
@@ -129,7 +129,7 @@ def build_kv_transfer_config(extra_config: dict[str, Any], *, kv_role: str = "kv
     OasisVllmConfig.from_sources(extra_config, environ={})
     return {
         "kv_connector": "OasisKVConnector",
-        "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
+        "kv_connector_module_path": "oasiskv.integrations.vllm.oasiskv_connector",
         "kv_role": kv_role,
         "kv_connector_extra_config": dict(extra_config),
     }
@@ -240,7 +240,7 @@ def _make_mock_vllm_config(
         parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
         kv_transfer_config=SimpleNamespace(
             kv_connector="OasisKVConnector",
-            kv_connector_module_path="integrations.vllm.oasiskv_connector",
+            kv_connector_module_path="oasiskv.integrations.vllm.oasiskv_connector",
             kv_role="kv_both",
             kv_connector_extra_config=dict(extra_config),
         ),

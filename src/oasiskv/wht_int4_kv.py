@@ -913,6 +913,11 @@ def _validate_wht_dequant_inputs(
 
 
 def get_wht_kv_cuda_lib(device: torch.device) -> _WhtKvLibWrapper | None:
+    # ROCm/HIP PyTorch reports device.type == "cuda" (and gfx90a reports capability (9, 0)), so a
+    # host that also has nvcc would otherwise build an sm_90 NVIDIA .so and launch it on a HIP
+    # stream. Always use the PyTorch WHT-INT4 reference on HIP builds.
+    if getattr(torch.version, "hip", None):
+        return None
     if device.type != "cuda" or not torch.cuda.is_available():
         return None
     if os.environ.get("OASISKV_DISABLE_WHT_KV_CUDA", "0").strip().lower() in ("1", "true", "yes"):

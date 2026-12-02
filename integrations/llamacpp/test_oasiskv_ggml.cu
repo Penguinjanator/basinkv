@@ -2,7 +2,7 @@
 // Standalone C++17 / CUDA Verification & Microbenchmark Suite for OasisKV
 // llama.cpp Core (`oasiskv_ggml.h` + `oasiskv_ggml_cuda.cu`)
 // ============================================================================
-// Compiles cleanly with plain `nvcc -O3 -std=c++17` (ZERO PyTorch/GTest deps).
+// Compiles cleanly with plain `nvcc -O3 -std=c++17` or `hipcc -O3 -std=c++17` (ZERO PyTorch/GTest deps).
 //
 // Tests:
 //   1. Exact Shrunk-Box Quest scoring parity (alpha in {0.0, 0.25, 1.0},
@@ -24,10 +24,7 @@
 // ============================================================================
 
 #include "oasiskv_ggml.h"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "oasiskv_gpu_compat.cuh"  // CUDA / ROCm-HIP headers, oasis_bf16
 
 #include <algorithm>
 #include <cmath>
@@ -80,7 +77,7 @@ float host_to_f32(T x);
 template <>
 float host_to_f32<__half>(__half x) { return __half2float(x); }
 template <>
-float host_to_f32<__nv_bfloat16>(__nv_bfloat16 x) { return __bfloat162float(x); }
+float host_to_f32<oasis_bf16>(oasis_bf16 x) { return __bfloat162float(x); }
 template <>
 float host_to_f32<float>(float x) { return x; }
 
@@ -89,7 +86,7 @@ T host_from_f32(float x);
 template <>
 __half host_from_f32<__half>(float x) { return __float2half(x); }
 template <>
-__nv_bfloat16 host_from_f32<__nv_bfloat16>(float x) { return __float2bfloat16(x); }
+oasis_bf16 host_from_f32<oasis_bf16>(float x) { return __float2bfloat16(x); }
 template <>
 float host_from_f32<float>(float x) { return x; }
 
@@ -393,9 +390,9 @@ void test_quest_scoring_parity() {
     run_quest_parity_case<__half, __half>(16, 4, 128, 1.0f,  OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16, false);
     run_quest_parity_case<__half, __half>(16, 4, 128, 0.25f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::F16, false);
     // D=256, G=6 (Qwen3.8-27B), BF16
-    run_quest_parity_case<__nv_bfloat16, __nv_bfloat16>(24, 4, 256, 0.0f,  OasisGgmlGqaReduce::MAX,  OasisGgmlDType::BF16, false);
-    run_quest_parity_case<__nv_bfloat16, __nv_bfloat16>(24, 4, 256, 0.25f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::BF16, false);
-    run_quest_parity_case<__nv_bfloat16, __nv_bfloat16>(24, 4, 256, 1.0f,  OasisGgmlGqaReduce::MAX,  OasisGgmlDType::BF16, false);
+    run_quest_parity_case<oasis_bf16, oasis_bf16>(24, 4, 256, 0.0f,  OasisGgmlGqaReduce::MAX,  OasisGgmlDType::BF16, false);
+    run_quest_parity_case<oasis_bf16, oasis_bf16>(24, 4, 256, 0.25f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::BF16, false);
+    run_quest_parity_case<oasis_bf16, oasis_bf16>(24, 4, 256, 1.0f,  OasisGgmlGqaReduce::MAX,  OasisGgmlDType::BF16, false);
     // D=256, G=8 (Qwen3.6-35B-A3B), native F32 query -> F16 hot slab
     run_quest_parity_case<float, __half>(16, 2, 256, 0.25f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16, true);
     run_quest_parity_case<float, __half>(16, 2, 256, 0.25f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::F16, true);
@@ -702,8 +699,8 @@ void test_end_to_end_decode_and_gather() {
     run_end_to_end_decode_test<__half, __half>(OasisGgmlLayout::GGML_HND, OasisGgmlDType::F16, false, false, 1);
     run_end_to_end_decode_test<__half, __half>(OasisGgmlLayout::GGML_NHD, OasisGgmlDType::F16, false, false, 4);
     run_end_to_end_decode_test<__half, float>(OasisGgmlLayout::GGML_HND, OasisGgmlDType::F16, true, true, 4);
-    run_end_to_end_decode_test<__nv_bfloat16, float>(OasisGgmlLayout::GGML_HND, OasisGgmlDType::BF16, true, false, 2);
-    run_end_to_end_decode_test<__nv_bfloat16, __nv_bfloat16>(OasisGgmlLayout::GGML_NHD, OasisGgmlDType::BF16, false, true, 1);
+    run_end_to_end_decode_test<oasis_bf16, float>(OasisGgmlLayout::GGML_HND, OasisGgmlDType::BF16, true, false, 2);
+    run_end_to_end_decode_test<oasis_bf16, oasis_bf16>(OasisGgmlLayout::GGML_NHD, OasisGgmlDType::BF16, false, true, 1);
     std::printf("PASS\n");
 }
 
@@ -1060,7 +1057,7 @@ void test_prefill_materialize_parity() {
                     std::memcpy(static_cast<void*>(&h_val), &bits, sizeof(bits));
                     return __half2float(h_val);
                 } else {
-                    __nv_bfloat16 b_val;
+                    oasis_bf16 b_val;
                     std::memcpy(static_cast<void*>(&b_val), &bits, sizeof(bits));
                     return __bfloat162float(b_val);
                 }
@@ -1777,14 +1774,14 @@ void test_sphere_index_parity() {
     run_sphere_parity_case<float,  __half>(16, 4, 128, 128, 0.00f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::F16,  true);
     run_sphere_parity_case<__half, __half>(24, 4, 192, 64,  0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  false);
     run_sphere_parity_case<float,  __half>(16, 2, 256, 64,  0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
-    run_sphere_parity_case<float,  __nv_bfloat16>(24, 2, 256, 256, 0.10f, OasisGgmlGqaReduce::MAX, OasisGgmlDType::BF16, true);
+    run_sphere_parity_case<float,  oasis_bf16>(24, 2, 256, 256, 0.10f, OasisGgmlGqaReduce::MAX, OasisGgmlDType::BF16, true);
     run_sphere_parity_case<float,  __half>(24, 2, 320, 64,  0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
-    run_sphere_parity_case<__nv_bfloat16, __nv_bfloat16>(16, 4, 320, 320, 0.10f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::BF16, false);
+    run_sphere_parity_case<oasis_bf16, oasis_bf16>(16, 4, 320, 320, 0.10f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::BF16, false);
     // D = 512 (Gemma 4 31B/26B-A4B global heads): G in {1, 4, 8}, MAX & MEAN, F16 & BF16
     run_sphere_parity_case<float,  __half>(4,  4, 512, 0,   0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
     run_sphere_parity_case<__half, __half>(16, 4, 512, 256, 0.10f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::F16,  false);
     run_sphere_parity_case<float,  __half>(32, 4, 512, 512, 0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
-    run_sphere_parity_case<float,  __nv_bfloat16>(16, 2, 512, 512, 0.10f, OasisGgmlGqaReduce::MAX, OasisGgmlDType::BF16, true);
+    run_sphere_parity_case<float,  oasis_bf16>(16, 2, 512, 512, 0.10f, OasisGgmlGqaReduce::MAX, OasisGgmlDType::BF16, true);
 
     // 2) Full chunked prefill + decode boundary sealing + lookahead + truncate_all in BOTH UVA & non-UVA!
     for (int non_uva = 0; non_uva < 2; ++non_uva) {
@@ -2299,7 +2296,7 @@ void test_wht_int4_host_kv_parity() {
                 std::memcpy(&h_val, &bits, sizeof(bits));
                 return __half2float(h_val);
             } else {
-                __nv_bfloat16 b_val;
+                oasis_bf16 b_val;
                 std::memcpy(&b_val, &bits, sizeof(bits));
                 return __bfloat162float(b_val);
             }
@@ -3815,7 +3812,7 @@ void test_shared_kv_layers() {
                                     std::memcpy(&hh, &mat_k[moff], 2); gk = __half2float(hh);
                                     std::memcpy(&hh, &mat_v[moff], 2); gv = __half2float(hh);
                                 } else {
-                                    __nv_bfloat16 bb;
+                                    oasis_bf16 bb;
                                     std::memcpy(&bb, &mat_k[moff], 2); gk = __bfloat162float(bb);
                                     std::memcpy(&bb, &mat_v[moff], 2); gv = __bfloat162float(bb);
                                 }
@@ -3950,7 +3947,7 @@ void test_shared_kv_layers() {
             if (tc.dtype == OasisGgmlDType::F16) {
                 __half h; std::memcpy(&h, &raw, 2); return __half2float(h);
             }
-            __nv_bfloat16 b; std::memcpy(&b, &raw, 2); return __bfloat162float(b);
+            oasis_bf16 b; std::memcpy(&b, &raw, 2); return __bfloat162float(b);
         };
         auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
             double dot = 0.0, na = 0.0, nb = 0.0;

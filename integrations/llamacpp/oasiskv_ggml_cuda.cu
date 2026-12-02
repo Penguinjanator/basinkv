@@ -1,8 +1,5 @@
 #include "oasiskv_ggml.h"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "oasiskv_gpu_compat.cuh"  // CUDA / ROCm-HIP headers, oasis_bf16, 32-lane warp helpers
 
 #include <algorithm>
 #include <atomic>
@@ -214,7 +211,7 @@ struct ScopedCudaDevice {
 
     ~ScopedCudaDevice() {
         if (switched && prev_device >= 0) {
-            cudaSetDevice(prev_device);
+            (void) cudaSetDevice(prev_device);
         }
     }
 
@@ -235,7 +232,7 @@ __device__ __forceinline__ float to_f32<__half>(__half x) {
 }
 
 template <>
-__device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 x) {
+__device__ __forceinline__ float to_f32<oasis_bf16>(oasis_bf16 x) {
     return __bfloat162float(x);
 }
 
@@ -253,7 +250,7 @@ __device__ __forceinline__ __half from_f32<__half>(float x) {
 }
 
 template <>
-__device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float x) {
+__device__ __forceinline__ oasis_bf16 from_f32<oasis_bf16>(float x) {
     return __float2bfloat16(x);
 }
 
@@ -289,9 +286,9 @@ __device__ __forceinline__ float2 load_pair_f32<__half>(const __half* ptr) {
 }
 
 template <>
-__device__ __forceinline__ float2 load_pair_f32<__nv_bfloat16>(const __nv_bfloat16* ptr) {
+__device__ __forceinline__ float2 load_pair_f32<oasis_bf16>(const oasis_bf16* ptr) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u) {
-        __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(ptr);
+        oasis_bf162 b2 = *reinterpret_cast<const oasis_bf162*>(ptr);
         return __bfloat1622float2(b2);
     }
     return make_float2(__bfloat162float(ptr[0]), __bfloat162float(ptr[1]));
@@ -308,7 +305,7 @@ __device__ __forceinline__ float2 load_pair_f32<float>(const float* ptr) {
 __device__ __forceinline__ float warp_sum_f32(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
+        v += oasis_shfl_down_32(v, offset);
     }
     return v;
 }
@@ -316,7 +313,7 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
 __device__ __forceinline__ float warp_max_all_f32(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        float other = __shfl_xor_sync(0xffffffffu, v, offset);
+        float other = oasis_shfl_xor_32(v, offset);
         if (isnan(other) || other > v) v = other;
     }
     return v;
@@ -345,7 +342,7 @@ __device__ __forceinline__ void warp_wht_inplace(float* v, int lane) {
         #pragma unroll
         for (int i = 0; i < 2 * C; ++i) {
             float x = v[i];
-            float other = __shfl_xor_sync(0xffffffffu, x, mask);
+            float other = oasis_shfl_xor_32(x, mask);
             v[i] = hi ? (other - x) : (x + other);
         }
     }
@@ -665,7 +662,7 @@ __device__ __forceinline__ void seal_int8_index_one_head(
         }
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            float o = __shfl_xor_sync(0xffffffffu, mx, offset);
+            float o = oasis_shfl_xor_32(mx, offset);
             if (o > mx) mx = o;
         }
         float scale = fmaxf(mx * kQuestInt8ScaleFactor, 1e-30f);
@@ -685,7 +682,7 @@ __device__ __forceinline__ void seal_int8_index_one_head(
         }
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            float o = __shfl_xor_sync(0xffffffffu, mx, offset);
+            float o = oasis_shfl_xor_32(mx, offset);
             if (o > mx) mx = o;
         }
         float scale = fmaxf(mx * kQuestInt8ScaleFactor, 1e-30f);
@@ -724,8 +721,8 @@ __device__ __forceinline__ void quantize_token_to_int8_warp(
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        float ok = __shfl_xor_sync(0xffffffffu, mk, offset);
-        float ov = __shfl_xor_sync(0xffffffffu, mv, offset);
+        float ok = oasis_shfl_xor_32(mk, offset);
+        float ov = oasis_shfl_xor_32(mv, offset);
         if (ok > mk) mk = ok;
         if (ov > mv) mv = ov;
     }
@@ -881,9 +878,9 @@ __device__ __forceinline__ void dequantize_token_from_wht_int4_warp(
 // 1. Bank-Conflict-Free Shrunk-Box Quest Scorer (Fast Path: D in {128, 256})
 // ----------------------------------------------------------------------------
 // Grid: ((M + 31) / 32, H_kv), Block: 256 (8 warps, 4 blocks/warp = 32 blocks/CTA)
-// Supports Q_T in {__half, __nv_bfloat16, float}.
+// Supports Q_T in {__half, oasis_bf16, float}.
 template <typename Q_T, int D_CONST>
-__global__ __launch_bounds__(256, 4) void quest_score_int8_fast_kernel(
+__global__ OASIS_LAUNCH_BOUNDS(256, 4) void quest_score_int8_fast_kernel(
     const Q_T* __restrict__ q,              // [H_q, D]
     const int8_t* __restrict__ k_min,       // [H_kv, M, D]
     const int8_t* __restrict__ k_max,       // [H_kv, M, D]
@@ -1022,7 +1019,7 @@ __global__ __launch_bounds__(256, 4) void quest_score_int8_fast_kernel(
             }
             #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                acc += __shfl_down_sync(0xffffffffu, acc, offset);
+                acc += oasis_shfl_down_32(acc, offset);
             }
             if (lane == 0) {
                 if (gqa_reduce_mode == 0) {
@@ -1163,7 +1160,7 @@ __global__ void quest_score_int8_general_kernel(
                         float val = acc[g];
                         #pragma unroll
                         for (int offset = 16; offset > 0; offset >>= 1) {
-                            val += __shfl_down_sync(0xffffffffu, val, offset);
+                            val += oasis_shfl_down_32(val, offset);
                         }
                         if (lane == 0) {
                             if (gqa_reduce_mode == 0) {
@@ -1207,7 +1204,7 @@ __global__ void quest_score_int8_general_kernel(
 // ----------------------------------------------------------------------------
 // Grid: ((M + 63) / 64, H_kv), Block: 256 (8 warps)
 template <typename Q_T, int D_CONST, int MIN_BLOCKS = (D_CONST == 512 ? 2 : 4)>
-__global__ __launch_bounds__(256, MIN_BLOCKS) void sphere_score_blocks_int4_kernel(
+__global__ OASIS_LAUNCH_BOUNDS(256, MIN_BLOCKS) void sphere_score_blocks_int4_kernel(
     const Q_T* __restrict__ q,          // [H_q, D]
     const uint8_t* __restrict__ packed, // [H_kv, M, D/2]
     const float* __restrict__ scale,    // [H_kv, M]
@@ -1281,6 +1278,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void sphere_score_blocks_int4_kern
     const int lane = tid & 31;
     const int subwarp_id = tid / SUBWARP;
     const int gl = tid & (SUBWARP - 1);
+    // CUDA participation mask of this lane's SUBWARP group. Sub-warps diverge on `b` in Stage 2,
+    // so CUDA needs the partial mask; HIP ignores it (see oasis_shfl_xor_width).
     const unsigned int sub_mask =
         ((1u << SUBWARP) - 1u) << ((lane / SUBWARP) * SUBWARP);
 
@@ -1445,8 +1444,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void sphere_score_blocks_int4_kern
                     acc = fmaf(sq_ptr[k * SUBWARP], kv[k], acc);
                 }
                 #pragma unroll
+                // xor tree: lane gl == 0 sums in exactly the same order as the previous
+                // __shfl_down_sync tree ((a0 + a_{w/2}) + ...), so the score is bit-identical.
                 for (int offset = SUBWARP >> 1; offset > 0; offset >>= 1) {
-                    acc += __shfl_down_sync(sub_mask, acc, offset, SUBWARP);
+                    acc += oasis_shfl_xor_width(acc, offset, SUBWARP, sub_mask);
                 }
                 if (gl == 0) {
                     float score = acc * sc;
@@ -1659,7 +1660,7 @@ __global__ void topk_delta_select_evict_rebind_kernel(
                     u = float_to_ordered_u32(sc);
                 }
             }
-            uint32_t wmask = __ballot_sync(0xffffffffu, valid);
+            uint32_t wmask = oasis_ballot_32(valid);
             uint32_t lane_mask = (1u << lane) - 1u;
             int32_t intra = __popc(wmask & lane_mask);
             if (lane == 0) s_warp_gt[warp_id] = __popc(wmask);
@@ -1745,8 +1746,8 @@ __global__ void topk_delta_select_evict_rebind_kernel(
                     is_eq = (u == thresh_u);
                 }
             }
-            uint32_t m_gt = __ballot_sync(0xffffffffu, is_gt);
-            uint32_t m_eq = __ballot_sync(0xffffffffu, is_eq);
+            uint32_t m_gt = oasis_ballot_32(is_gt);
+            uint32_t m_eq = oasis_ballot_32(is_eq);
             uint32_t lane_mask = (1u << lane) - 1u;
             int32_t intra_gt = __popc(m_gt & lane_mask);
             int32_t intra_eq = __popc(m_eq & lane_mask);
@@ -1910,10 +1911,10 @@ __global__ void topk_delta_select_evict_rebind_kernel(
         // Intra-warp reduction
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            int32_t o_rel = __shfl_down_sync(0xffffffffu, my_rel, offset);
-            int32_t o_empty = __shfl_down_sync(0xffffffffu, my_empty, offset);
+            int32_t o_rel = oasis_shfl_down_32(my_rel, offset);
+            int32_t o_empty = oasis_shfl_down_32(my_empty, offset);
             int64_t o_lrs = static_cast<int64_t>(
-                __shfl_down_sync(0xffffffffu, static_cast<long long>(my_lrs), offset)
+                oasis_shfl_down_32(static_cast<long long>(my_lrs), offset)
             );
             if (lrs_victim_better(o_rel, o_empty, o_lrs, my_rel, my_empty, my_lrs)) {
                 my_rel = o_rel;
@@ -5655,10 +5656,10 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
         for (int32_t l = 0; l < static_cast<int32_t>(layers_.size()); ++l) {
             auto& st = layers_[static_cast<size_t>(l)];
             if (st.kv_source_layer == l) {
-                if (st.host_k_i8)    { cudaFreeHost(st.host_k_i8); }
-                if (st.host_v_i8)    { cudaFreeHost(st.host_v_i8); }
-                if (st.host_k_scale) { cudaFreeHost(st.host_k_scale); }
-                if (st.host_v_scale) { cudaFreeHost(st.host_v_scale); }
+                if (st.host_k_i8)    { (void) cudaFreeHost(st.host_k_i8); }
+                if (st.host_v_i8)    { (void) cudaFreeHost(st.host_v_i8); }
+                if (st.host_k_scale) { (void) cudaFreeHost(st.host_k_scale); }
+                if (st.host_v_scale) { (void) cudaFreeHost(st.host_v_scale); }
             }
             st.host_k_i8 = nullptr;
             st.host_v_i8 = nullptr;
@@ -5917,74 +5918,74 @@ void OasisGgmlPool::destroy() {
     }
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (bg_stream_ != nullptr) {
-        cudaStreamSynchronize(bg_stream_);
+        (void) cudaStreamSynchronize(bg_stream_);
     }
     if (bg_copy_stream_ != nullptr) {
-        cudaStreamSynchronize(bg_copy_stream_);
+        (void) cudaStreamSynchronize(bg_copy_stream_);
     }
     if (prefill_scratch_k_) {
-        cudaFree(prefill_scratch_k_);
+        (void) cudaFree(prefill_scratch_k_);
         prefill_scratch_k_ = nullptr;
     }
     if (prefill_scratch_v_) {
-        cudaFree(prefill_scratch_v_);
+        (void) cudaFree(prefill_scratch_v_);
         prefill_scratch_v_ = nullptr;
     }
     prefill_scratch_cap_tokens_ = 0;
     for (int32_t l = 0; l < static_cast<int32_t>(layers_.size()); ++l) {
         auto& st = layers_[static_cast<size_t>(l)];
         const bool owns_backing = (st.kv_source_layer < 0 || st.kv_source_layer == l);
-        if (st.q_ready_event) cudaEventDestroy(st.q_ready_event);
-        if (st.ready_event) cudaEventDestroy(st.ready_event);
+        if (st.q_ready_event) (void) cudaEventDestroy(st.q_ready_event);
+        if (st.ready_event) (void) cudaEventDestroy(st.ready_event);
         if (owns_hot_slabs_) {
-            if (st.hot_k) cudaFree(st.hot_k);
-            if (st.hot_v) cudaFree(st.hot_v);
-            if (st.attn_mask_f16) cudaFree(st.attn_mask_f16);
-            if (st.hot_rel_pos) cudaFree(st.hot_rel_pos);
+            if (st.hot_k) (void) cudaFree(st.hot_k);
+            if (st.hot_v) (void) cudaFree(st.hot_v);
+            if (st.attn_mask_f16) (void) cudaFree(st.attn_mask_f16);
+            if (st.hot_rel_pos) (void) cudaFree(st.hot_rel_pos);
         }
         if (owns_backing) {
-            if (st.host_k_i8) cudaFreeHost(st.host_k_i8);
-            if (st.host_v_i8) cudaFreeHost(st.host_v_i8);
-            if (st.host_k_scale) cudaFreeHost(st.host_k_scale);
-            if (st.host_v_scale) cudaFreeHost(st.host_v_scale);
-            if (st.idx_k_min) cudaFree(st.idx_k_min);
-            if (st.idx_k_max) cudaFree(st.idx_k_max);
-            if (st.idx_k_min_scale) cudaFree(st.idx_k_min_scale);
-            if (st.idx_k_max_scale) cudaFree(st.idx_k_max_scale);
-            if (st.tail_k_min) cudaFree(st.tail_k_min);
-            if (st.tail_k_max) cudaFree(st.tail_k_max);
-            if (st.sphere_packed) cudaFree(st.sphere_packed);
-            if (st.sphere_scale) cudaFree(st.sphere_scale);
-            if (st.sphere_radii) cudaFree(st.sphere_radii);
+            if (st.host_k_i8) (void) cudaFreeHost(st.host_k_i8);
+            if (st.host_v_i8) (void) cudaFreeHost(st.host_v_i8);
+            if (st.host_k_scale) (void) cudaFreeHost(st.host_k_scale);
+            if (st.host_v_scale) (void) cudaFreeHost(st.host_v_scale);
+            if (st.idx_k_min) (void) cudaFree(st.idx_k_min);
+            if (st.idx_k_max) (void) cudaFree(st.idx_k_max);
+            if (st.idx_k_min_scale) (void) cudaFree(st.idx_k_min_scale);
+            if (st.idx_k_max_scale) (void) cudaFree(st.idx_k_max_scale);
+            if (st.tail_k_min) (void) cudaFree(st.tail_k_min);
+            if (st.tail_k_max) (void) cudaFree(st.tail_k_max);
+            if (st.sphere_packed) (void) cudaFree(st.sphere_packed);
+            if (st.sphere_scale) (void) cudaFree(st.sphere_scale);
+            if (st.sphere_radii) (void) cudaFree(st.sphere_radii);
         }
-        if (st.d_seq_len) cudaFree(st.d_seq_len);
-        if (st.d_step) cudaFree(st.d_step);
-        if (st.gpu_to_cpu) cudaFree(st.gpu_to_cpu);
-        if (st.cpu_to_gpu) cudaFree(st.cpu_to_gpu);
-        if (st.last_selected_step) cudaFree(st.last_selected_step);
-        if (st.src_cpu_blocks) cudaFree(st.src_cpu_blocks);
-        if (st.dst_gpu_slots) cudaFree(st.dst_gpu_slots);
-        if (st.admit_valid) cudaFree(st.admit_valid);
-        if (st.topk_blocks) cudaFree(st.topk_blocks);
-        if (st.admitted_counter) cudaFree(st.admitted_counter);
-        if (st.q_staging) cudaFree(st.q_staging);
+        if (st.d_seq_len) (void) cudaFree(st.d_seq_len);
+        if (st.d_step) (void) cudaFree(st.d_step);
+        if (st.gpu_to_cpu) (void) cudaFree(st.gpu_to_cpu);
+        if (st.cpu_to_gpu) (void) cudaFree(st.cpu_to_gpu);
+        if (st.last_selected_step) (void) cudaFree(st.last_selected_step);
+        if (st.src_cpu_blocks) (void) cudaFree(st.src_cpu_blocks);
+        if (st.dst_gpu_slots) (void) cudaFree(st.dst_gpu_slots);
+        if (st.admit_valid) (void) cudaFree(st.admit_valid);
+        if (st.topk_blocks) (void) cudaFree(st.topk_blocks);
+        if (st.admitted_counter) (void) cudaFree(st.admitted_counter);
+        if (st.q_staging) (void) cudaFree(st.q_staging);
     }
     layers_.clear();
 
     if (d_wht_signs_) {
-        cudaFree(d_wht_signs_);
+        (void) cudaFree(d_wht_signs_);
         d_wht_signs_ = nullptr;
     }
     if (shared_scores_scratch_) {
-        cudaFree(shared_scores_scratch_);
+        (void) cudaFree(shared_scores_scratch_);
         shared_scores_scratch_ = nullptr;
     }
 
     auto free_gpu_ptr = [](auto*& p) {
-        if (p) { cudaFree(p); p = nullptr; }
+        if (p) { (void) cudaFree(p); p = nullptr; }
     };
     auto free_host_ptr = [](auto*& p) {
-        if (p) { cudaFreeHost(p); p = nullptr; }
+        if (p) { (void) cudaFreeHost(p); p = nullptr; }
     };
     for (int32_t s = 0; s < kNonUvaRingSlots; ++s) {
         free_gpu_ptr(stage_gather_k_i8_[s]);
@@ -6003,11 +6004,11 @@ void OasisGgmlPool::destroy() {
         free_host_ptr(stage_plan_host_dst_[s]);
         free_host_ptr(stage_plan_host_valid_[s]);
         if (stage_plan_ready_event_[s]) {
-            cudaEventDestroy(stage_plan_ready_event_[s]);
+            (void) cudaEventDestroy(stage_plan_ready_event_[s]);
             stage_plan_ready_event_[s] = nullptr;
         }
         if (stage_slot_done_event_[s]) {
-            cudaEventDestroy(stage_slot_done_event_[s]);
+            (void) cudaEventDestroy(stage_slot_done_event_[s]);
             stage_slot_done_event_[s] = nullptr;
         }
     }
@@ -6026,11 +6027,11 @@ void OasisGgmlPool::destroy() {
     bg_capture_stream_.store(kNoCaptureStream, std::memory_order_release);
 
     if (capture_join_event_) {
-        cudaEventDestroy(capture_join_event_);
+        (void) cudaEventDestroy(capture_join_event_);
         capture_join_event_ = nullptr;
     }
     if (bg_copy_stream_) {
-        cudaStreamDestroy(bg_copy_stream_);
+        (void) cudaStreamDestroy(bg_copy_stream_);
         bg_copy_stream_ = nullptr;
     }
     if (non_uva_pack_tracker_) {
@@ -6040,7 +6041,7 @@ void OasisGgmlPool::destroy() {
         non_uva_pack_tracker_ = nullptr;
     }
     if (bg_stream_) {
-        cudaStreamDestroy(bg_stream_);
+        (void) cudaStreamDestroy(bg_stream_);
         bg_stream_ = nullptr;
     }
     initialized_ = false;
@@ -6425,7 +6426,7 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
         if (cfg_.kv_dtype == OasisGgmlDType::F16) {
             dispatch_truncate_open_slot<__half>(cfg_, st_trunc, open_slot, open_valid, main_stream);
         } else {
-            dispatch_truncate_open_slot<__nv_bfloat16>(cfg_, st_trunc, open_slot, open_valid, main_stream);
+            dispatch_truncate_open_slot<oasis_bf16>(cfg_, st_trunc, open_slot, open_valid, main_stream);
         }
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return set_cuda_error(err, "truncate_open_slot_and_recompute_tail_kernel");
@@ -6527,7 +6528,7 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
         if (cfg_.kv_dtype == OasisGgmlDType::F16) {
             dispatch_reseed_uva<__half>(cfg_, st, d_wht_signs_, M, main_stream);
         } else {
-            dispatch_reseed_uva<__nv_bfloat16>(cfg_, st, d_wht_signs_, M, main_stream);
+            dispatch_reseed_uva<oasis_bf16>(cfg_, st, d_wht_signs_, M, main_stream);
         }
         err = cudaGetLastError();
         if (err != cudaSuccess) return set_cuda_error(err, "reseed_hot_slab_uva_kernel");
@@ -6609,7 +6610,7 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
                     stage_gather_h_[ring], stage_gather_dst_slot_[ring],
                     cur_n, main_stream);
             } else {
-                dispatch_staged_gather<__nv_bfloat16>(
+                dispatch_staged_gather<oasis_bf16>(
                     cfg_, st, d_wht_signs_,
                     stage_gather_k_i8_[ring], stage_gather_v_i8_[ring],
                     stage_gather_k_scale_[ring], stage_gather_v_scale_[ring],
@@ -6631,7 +6632,7 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
     if (cfg_.kv_dtype == OasisGgmlDType::F16) {
         dispatch_truncate_open_slot<__half>(cfg_, st_trunc, open_slot, open_valid, main_stream);
     } else {
-        dispatch_truncate_open_slot<__nv_bfloat16>(cfg_, st_trunc, open_slot, open_valid, main_stream);
+        dispatch_truncate_open_slot<oasis_bf16>(cfg_, st_trunc, open_slot, open_valid, main_stream);
     }
     err = cudaGetLastError();
     if (err != cudaSuccess) return set_cuda_error(err, "truncate_open_slot_and_recompute_tail_kernel");
@@ -6899,7 +6900,7 @@ OasisGgmlStatus OasisGgmlPool::export_state_into(
                     open_slot, open_blk, cpu_M, cpu_dst_blk, -1, -1, -1,
                     nullptr, nullptr, ~0ULL, main_stream);
             } else {
-                dispatch_flush_rotate<__nv_bfloat16>(
+                dispatch_flush_rotate<oasis_bf16>(
                     cfg_, st, d_wht_signs_, flush_k, flush_v, flush_ks, flush_vs,
                     open_slot, open_blk, cpu_M, cpu_dst_blk, -1, -1, -1,
                     nullptr, nullptr, ~0ULL, main_stream);
@@ -7357,7 +7358,7 @@ OasisGgmlStatus OasisGgmlPool::import_state(
                 if (cfg_.kv_dtype == OasisGgmlDType::F16) {
                     dispatch_reseed_uva<__half>(cfg_, st, d_wht_signs_, n_full, main_stream);
                 } else {
-                    dispatch_reseed_uva<__nv_bfloat16>(cfg_, st, d_wht_signs_, n_full, main_stream);
+                    dispatch_reseed_uva<oasis_bf16>(cfg_, st, d_wht_signs_, n_full, main_stream);
                 }
                 err = cudaGetLastError();
                 if (err != cudaSuccess) return set_cuda_error(err, "reseed_hot_slab_uva_kernel(import)");
@@ -7409,7 +7410,7 @@ OasisGgmlStatus OasisGgmlPool::import_state(
                             stage_gather_h_[ring], stage_gather_dst_slot_[ring],
                             cur_n, main_stream);
                     } else {
-                        dispatch_staged_gather<__nv_bfloat16>(
+                        dispatch_staged_gather<oasis_bf16>(
                             cfg_, st, d_wht_signs_,
                             stage_gather_k_i8_[ring], stage_gather_v_i8_[ring],
                             stage_gather_k_scale_[ring], stage_gather_v_scale_[ring],
@@ -7542,9 +7543,9 @@ OasisGgmlStatus OasisGgmlPool::begin_new_block(
                 prev_slot, prev_blk, ring_slot, new_slot, new_blk, st.step,
                 nullptr, nullptr, st.retrieval_head_mask, cfg_.effective_local_only_blocks());
         } else {
-            rotate_zero_rebind_shared_kernel<__nv_bfloat16><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
-                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
-                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
+            rotate_zero_rebind_shared_kernel<oasis_bf16><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
+                reinterpret_cast<oasis_bf16*>(st.hot_k),
+                reinterpret_cast<oasis_bf16*>(st.hot_v),
                 st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
                 cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
                 cfg_.max_seq_len, cfg_.sink_blocks, cfg_.local_blocks, cfg_.local_slot_start(),
@@ -7573,7 +7574,7 @@ OasisGgmlStatus OasisGgmlPool::begin_new_block(
             prev_slot, prev_blk, cpu_M, cpu_dst_blk, ring_slot, new_slot, new_blk,
             nullptr, nullptr, st.retrieval_head_mask, main_stream);
     } else {
-        dispatch_flush_rotate<__nv_bfloat16>(
+        dispatch_flush_rotate<oasis_bf16>(
             cfg_, st, d_wht_signs_, flush_k, flush_v, flush_ks, flush_vs,
             prev_slot, prev_blk, cpu_M, cpu_dst_blk, ring_slot, new_slot, new_blk,
             nullptr, nullptr, st.retrieval_head_mask, main_stream);
@@ -7687,11 +7688,11 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_impl(
                 cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
                 blk, off, dst_slot, st.step);
         } else {
-            append_decode_token_shared_kernel<__nv_bfloat16><<<blocks, threads, 0, main_stream>>>(
-                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
-                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
-                reinterpret_cast<const __nv_bfloat16*>(src.hot_k),
-                reinterpret_cast<const __nv_bfloat16*>(src.hot_v),
+            append_decode_token_shared_kernel<oasis_bf16><<<blocks, threads, 0, main_stream>>>(
+                reinterpret_cast<oasis_bf16*>(st.hot_k),
+                reinterpret_cast<oasis_bf16*>(st.hot_v),
+                reinterpret_cast<const oasis_bf16*>(src.hot_k),
+                reinterpret_cast<const oasis_bf16*>(src.hot_v),
                 st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
                 cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.head_dim,
                 cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride(),
@@ -7713,15 +7714,15 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_impl(
         } else if (input_dtype == OasisGgmlDType::F16) {
             dispatch_append_decode<__half, __half>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
         } else {
-            dispatch_append_decode<__half, __nv_bfloat16>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
+            dispatch_append_decode<__half, oasis_bf16>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
         }
     } else {
         if (input_dtype == OasisGgmlDType::F32) {
-            dispatch_append_decode<__nv_bfloat16, float>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
+            dispatch_append_decode<oasis_bf16, float>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
         } else if (input_dtype == OasisGgmlDType::BF16) {
-            dispatch_append_decode<__nv_bfloat16, __nv_bfloat16>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
+            dispatch_append_decode<oasis_bf16, oasis_bf16>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
         } else {
-            dispatch_append_decode<__nv_bfloat16, __half>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
+            dispatch_append_decode<oasis_bf16, __half>(cfg_, st, k_new_dev, v_new_dev, blk, off, dst_slot, blocks, threads, main_stream);
         }
     }
 
@@ -7777,9 +7778,9 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_graph_impl(
                 -1, -1, -1, -1, -1, 0,
                 st.d_seq_len, st.d_step, st.retrieval_head_mask, cfg_.effective_local_only_blocks());
         } else {
-            rotate_zero_rebind_shared_kernel<__nv_bfloat16><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
-                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
-                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
+            rotate_zero_rebind_shared_kernel<oasis_bf16><<<static_cast<unsigned int>(cfg_.n_head_kv), 256, 0, main_stream>>>(
+                reinterpret_cast<oasis_bf16*>(st.hot_k),
+                reinterpret_cast<oasis_bf16*>(st.hot_v),
                 st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
                 cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
                 cfg_.max_seq_len, cfg_.sink_blocks, cfg_.local_blocks, cfg_.local_slot_start(),
@@ -7802,11 +7803,11 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_graph_impl(
                 cfg_.max_seq_len, cfg_.sink_blocks,
                 cfg_.hot_head_stride(), cfg_.hot_slot_stride(), cfg_.hot_tok_stride());
         } else {
-            append_decode_token_shared_dynamic_kernel<__nv_bfloat16><<<1, 256, 0, main_stream>>>(
-                reinterpret_cast<__nv_bfloat16*>(st.hot_k),
-                reinterpret_cast<__nv_bfloat16*>(st.hot_v),
-                reinterpret_cast<const __nv_bfloat16*>(src.hot_k),
-                reinterpret_cast<const __nv_bfloat16*>(src.hot_v),
+            append_decode_token_shared_dynamic_kernel<oasis_bf16><<<1, 256, 0, main_stream>>>(
+                reinterpret_cast<oasis_bf16*>(st.hot_k),
+                reinterpret_cast<oasis_bf16*>(st.hot_v),
+                reinterpret_cast<const oasis_bf16*>(src.hot_k),
+                reinterpret_cast<const oasis_bf16*>(src.hot_v),
                 st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
                 st.d_seq_len, st.d_step,
                 cfg_.n_head_kv, cfg_.resident_blocks(), cfg_.max_blocks(), cfg_.block_size, cfg_.head_dim,
@@ -7829,7 +7830,7 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_graph_impl(
             -1, -1, cfg_.max_blocks(), -1, -1, -1, -1,
             st.d_seq_len, st.d_step, st.retrieval_head_mask, main_stream);
     } else {
-        dispatch_flush_rotate<__nv_bfloat16>(
+        dispatch_flush_rotate<oasis_bf16>(
             cfg_, st, d_wht_signs_,
             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
             -1, -1, cfg_.max_blocks(), -1, -1, -1, -1,
@@ -7845,15 +7846,15 @@ OasisGgmlStatus OasisGgmlPool::append_decode_token_graph_impl(
         } else if (input_dtype == OasisGgmlDType::F16) {
             dispatch_append_decode_dynamic<__half, __half>(cfg_, st, k_new_dev, v_new_dev, main_stream);
         } else {
-            dispatch_append_decode_dynamic<__half, __nv_bfloat16>(cfg_, st, k_new_dev, v_new_dev, main_stream);
+            dispatch_append_decode_dynamic<__half, oasis_bf16>(cfg_, st, k_new_dev, v_new_dev, main_stream);
         }
     } else {
         if (input_dtype == OasisGgmlDType::F32) {
-            dispatch_append_decode_dynamic<__nv_bfloat16, float>(cfg_, st, k_new_dev, v_new_dev, main_stream);
+            dispatch_append_decode_dynamic<oasis_bf16, float>(cfg_, st, k_new_dev, v_new_dev, main_stream);
         } else if (input_dtype == OasisGgmlDType::BF16) {
-            dispatch_append_decode_dynamic<__nv_bfloat16, __nv_bfloat16>(cfg_, st, k_new_dev, v_new_dev, main_stream);
+            dispatch_append_decode_dynamic<oasis_bf16, oasis_bf16>(cfg_, st, k_new_dev, v_new_dev, main_stream);
         } else {
-            dispatch_append_decode_dynamic<__nv_bfloat16, __half>(cfg_, st, k_new_dev, v_new_dev, main_stream);
+            dispatch_append_decode_dynamic<oasis_bf16, __half>(cfg_, st, k_new_dev, v_new_dev, main_stream);
         }
     }
     err = cudaGetLastError();
@@ -8069,7 +8070,7 @@ OasisGgmlStatus OasisGgmlPool::append_prefill_chunk_impl(
                     hd_blocks, hd_threads, main_stream
                 );
             } else {
-                dispatch_append_partial<__half, __nv_bfloat16>(
+                dispatch_append_partial<__half, oasis_bf16>(
                     cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                     in_tok_start, blk, off_start, count, dst_slot, zero_tail,
                     hd_blocks, hd_threads, main_stream
@@ -8077,19 +8078,19 @@ OasisGgmlStatus OasisGgmlPool::append_prefill_chunk_impl(
             }
         } else {
             if (input_dtype == OasisGgmlDType::F32) {
-                dispatch_append_partial<__nv_bfloat16, float>(
+                dispatch_append_partial<oasis_bf16, float>(
                     cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                     in_tok_start, blk, off_start, count, dst_slot, zero_tail,
                     hd_blocks, hd_threads, main_stream
                 );
             } else if (input_dtype == OasisGgmlDType::BF16) {
-                dispatch_append_partial<__nv_bfloat16, __nv_bfloat16>(
+                dispatch_append_partial<oasis_bf16, oasis_bf16>(
                     cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                     in_tok_start, blk, off_start, count, dst_slot, zero_tail,
                     hd_blocks, hd_threads, main_stream
                 );
             } else {
-                dispatch_append_partial<__nv_bfloat16, __half>(
+                dispatch_append_partial<oasis_bf16, __half>(
                     cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                     in_tok_start, blk, off_start, count, dst_slot, zero_tail,
                     hd_blocks, hd_threads, main_stream
@@ -8153,7 +8154,7 @@ OasisGgmlStatus OasisGgmlPool::append_prefill_chunk_impl(
                         tok_start, idx_b0, cpu_b0, count_blks, main_stream
                     );
                 } else {
-                    dispatch_prefill_full<__nv_bfloat16>(
+                    dispatch_prefill_full<oasis_bf16>(
                         cfg_, st, d_wht_signs_, dst_k, dst_v, dst_ks, dst_vs, cpu_M,
                         k_dev, v_dev, in_head_stride, in_tok_stride,
                         tok_start, idx_b0, cpu_b0, count_blks, main_stream
@@ -8222,24 +8223,24 @@ OasisGgmlStatus OasisGgmlPool::append_prefill_chunk_impl(
                         in_off, b_first, n_full, final_n_blks, trail, main_stream
                     );
                 } else {
-                    dispatch_prefill_populate<__half, __nv_bfloat16>(
+                    dispatch_prefill_populate<__half, oasis_bf16>(
                         cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                         in_off, b_first, n_full, final_n_blks, trail, main_stream
                     );
                 }
             } else {
                 if (input_dtype == OasisGgmlDType::F32) {
-                    dispatch_prefill_populate<__nv_bfloat16, float>(
+                    dispatch_prefill_populate<oasis_bf16, float>(
                         cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                         in_off, b_first, n_full, final_n_blks, trail, main_stream
                     );
                 } else if (input_dtype == OasisGgmlDType::BF16) {
-                    dispatch_prefill_populate<__nv_bfloat16, __nv_bfloat16>(
+                    dispatch_prefill_populate<oasis_bf16, oasis_bf16>(
                         cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                         in_off, b_first, n_full, final_n_blks, trail, main_stream
                     );
                 } else {
-                    dispatch_prefill_populate<__nv_bfloat16, __half>(
+                    dispatch_prefill_populate<oasis_bf16, __half>(
                         cfg_, st, k_dev, v_dev, in_head_stride, in_tok_stride,
                         in_off, b_first, n_full, final_n_blks, trail, main_stream
                     );
@@ -8287,11 +8288,11 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_scratch(
             cudaError_t sync_err = cudaDeviceSynchronize();
             if (sync_err != cudaSuccess) return set_cuda_error(sync_err, "cudaDeviceSynchronize(grow_prefill_scratch)");
             if (prefill_scratch_k_) {
-                cudaFree(prefill_scratch_k_);
+                (void) cudaFree(prefill_scratch_k_);
                 prefill_scratch_k_ = nullptr;
             }
             if (prefill_scratch_v_) {
-                cudaFree(prefill_scratch_v_);
+                (void) cudaFree(prefill_scratch_v_);
                 prefill_scratch_v_ = nullptr;
             }
             prefill_scratch_cap_tokens_ = 0;
@@ -8304,7 +8305,7 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_scratch(
         if (err != cudaSuccess) return set_cuda_error(err, "cudaMalloc(prefill_scratch_k)");
         err = cudaMalloc(&new_v, bytes);
         if (err != cudaSuccess) {
-            cudaFree(new_k);
+            (void) cudaFree(new_k);
             return set_cuda_error(err, "cudaMalloc(prefill_scratch_v)");
         }
         prefill_scratch_k_ = new_k;
@@ -8327,16 +8328,16 @@ void OasisGgmlPool::release_prefill_scratch(cudaStream_t stream) {
     }
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (stream != nullptr) {
-        cudaStreamSynchronize(stream);
+        (void) cudaStreamSynchronize(stream);
     } else {
-        cudaDeviceSynchronize();
+        (void) cudaDeviceSynchronize();
     }
     if (prefill_scratch_k_) {
-        cudaFree(prefill_scratch_k_);
+        (void) cudaFree(prefill_scratch_k_);
         prefill_scratch_k_ = nullptr;
     }
     if (prefill_scratch_v_) {
-        cudaFree(prefill_scratch_v_);
+        (void) cudaFree(prefill_scratch_v_);
         prefill_scratch_v_ = nullptr;
     }
     prefill_scratch_cap_tokens_ = 0;
@@ -8437,7 +8438,7 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
                 in_head_stride, in_tok_stride,
                 dst_k_dev, dst_v_dev, main_stream);
         } else {
-            dispatch_prefill_materialize<__nv_bfloat16, float>(
+            dispatch_prefill_materialize<oasis_bf16, float>(
                 cfg_, *read_st, d_wht_signs_, k_cur_dev, v_cur_dev,
                 mat_start_pos, mat_n_tokens, total_kv_len,
                 full_prefix_tokens, open_slot,
@@ -8488,7 +8489,7 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
                 cfg_, d_wht_signs_, stage_tile_k_i8_, stage_tile_v_i8_, stage_tile_k_scale_, stage_tile_v_scale_,
                 cur_n, tb * B, total_kv_len, dst_k_dev, dst_v_dev, main_stream);
         } else {
-            dispatch_dequant_prefix_tile<__nv_bfloat16>(
+            dispatch_dequant_prefix_tile<oasis_bf16>(
                 cfg_, d_wht_signs_, stage_tile_k_i8_, stage_tile_v_i8_, stage_tile_k_scale_, stage_tile_v_scale_,
                 cur_n, tb * B, total_kv_len, dst_k_dev, dst_v_dev, main_stream);
         }
@@ -8502,7 +8503,7 @@ OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
             full_prefix_tokens, mat_start_pos, mat_n_tokens, total_kv_len, open_slot,
             in_head_stride, in_tok_stride, dst_k_dev, dst_v_dev, main_stream);
     } else {
-        dispatch_materialize_tail_and_cur<__nv_bfloat16, float>(
+        dispatch_materialize_tail_and_cur<oasis_bf16, float>(
             cfg_, *read_st, k_cur_dev, v_cur_dev,
             full_prefix_tokens, mat_start_pos, mat_n_tokens, total_kv_len, open_slot,
             in_head_stride, in_tok_stride, dst_k_dev, dst_v_dev, main_stream);
@@ -8554,7 +8555,7 @@ OasisGgmlStatus OasisGgmlPool::score_layer_index_impl(
         } else if (q_dtype == OasisGgmlDType::F16) {
             dispatch_sphere_score<__half>(cfg_, st, d_wht_signs_, q_dev, scores_out_dev, elig_start, elig_end, d_seq_len_ptr, gqa_mode, stream);
         } else {
-            dispatch_sphere_score<__nv_bfloat16>(cfg_, st, d_wht_signs_, q_dev, scores_out_dev, elig_start, elig_end, d_seq_len_ptr, gqa_mode, stream);
+            dispatch_sphere_score<oasis_bf16>(cfg_, st, d_wht_signs_, q_dev, scores_out_dev, elig_start, elig_end, d_seq_len_ptr, gqa_mode, stream);
         }
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return set_cuda_error(err, "sphere_score_blocks_int4_kernel");
@@ -8566,7 +8567,7 @@ OasisGgmlStatus OasisGgmlPool::score_layer_index_impl(
     } else if (q_dtype == OasisGgmlDType::F16) {
         dispatch_quest_score<__half>(cfg_, st, q_dev, scores_out_dev, elig_start, elig_end, d_seq_len_ptr, gqa_mode, stream);
     } else {
-        dispatch_quest_score<__nv_bfloat16>(cfg_, st, q_dev, scores_out_dev, elig_start, elig_end, d_seq_len_ptr, gqa_mode, stream);
+        dispatch_quest_score<oasis_bf16>(cfg_, st, q_dev, scores_out_dev, elig_start, elig_end, d_seq_len_ptr, gqa_mode, stream);
     }
 
     cudaError_t err = cudaGetLastError();
@@ -8776,7 +8777,7 @@ OasisGgmlStatus OasisGgmlPool::submit_lookahead_impl(
         if (cfg_.kv_dtype == OasisGgmlDType::F16) {
             dispatch_uva_gather<__half>(cfg_, st, d_wht_signs_, eff_cap, bg_stream_);
         } else {
-            dispatch_uva_gather<__nv_bfloat16>(cfg_, st, d_wht_signs_, eff_cap, bg_stream_);
+            dispatch_uva_gather<oasis_bf16>(cfg_, st, d_wht_signs_, eff_cap, bg_stream_);
         }
         err = cudaGetLastError();
         if (err != cudaSuccess) return set_cuda_error(err, "uva_gather_hot_slab_kernel");
@@ -8881,7 +8882,7 @@ OasisGgmlStatus OasisGgmlPool::submit_lookahead_impl(
             stage_gather_h_[ring], stage_gather_dst_slot_[ring],
             n_h2d_tasks, bg_copy_stream_);
     } else {
-        dispatch_staged_gather<__nv_bfloat16>(
+        dispatch_staged_gather<oasis_bf16>(
             cfg_, st, d_wht_signs_,
             stage_gather_k_i8_[ring], stage_gather_v_i8_[ring],
             stage_gather_k_scale_[ring], stage_gather_v_scale_[ring],
@@ -8963,9 +8964,9 @@ OasisGgmlStatus OasisGgmlPool::submit_lookahead_graph_impl(
             st.d_step
         );
     } else {
-        stage_q_and_inc_step_kernel<__nv_bfloat16><<<1, 256, 0, main_stream>>>(
-            reinterpret_cast<__nv_bfloat16*>(st.q_staging),
-            reinterpret_cast<const __nv_bfloat16*>(q_dev),
+        stage_q_and_inc_step_kernel<oasis_bf16><<<1, 256, 0, main_stream>>>(
+            reinterpret_cast<oasis_bf16*>(st.q_staging),
+            reinterpret_cast<const oasis_bf16*>(q_dev),
             q_elems,
             st.d_step
         );
@@ -9024,7 +9025,7 @@ OasisGgmlStatus OasisGgmlPool::submit_lookahead_graph_impl(
     if (cfg_.kv_dtype == OasisGgmlDType::F16) {
         dispatch_uva_gather<__half>(cfg_, st, d_wht_signs_, eff_cap, bg_stream_);
     } else {
-        dispatch_uva_gather<__nv_bfloat16>(cfg_, st, d_wht_signs_, eff_cap, bg_stream_);
+        dispatch_uva_gather<oasis_bf16>(cfg_, st, d_wht_signs_, eff_cap, bg_stream_);
     }
     err = cudaGetLastError();
     if (err != cudaSuccess) return set_cuda_error(err, "uva_gather_hot_slab_kernel(graph)");
@@ -9548,14 +9549,14 @@ void OasisGgmlMultiSlotPool::destroy() {
         !stacked_rel_pos_.empty() || decode_gather_k_ != nullptr || decode_gather_v_ != nullptr ||
         decode_gather_mask_ != nullptr || decode_gather_rel_pos_ != nullptr) {
         ScopedCudaDevice dev_guard(cfg_.device_id);
-        for (void* p : stacked_hot_k_) { if (p) cudaFree(p); }
-        for (void* p : stacked_hot_v_) { if (p) cudaFree(p); }
-        for (void* p : stacked_mask_) { if (p) cudaFree(p); }
-        for (int32_t* p : stacked_rel_pos_) { if (p) cudaFree(p); }
-        if (decode_gather_k_) cudaFree(decode_gather_k_);
-        if (decode_gather_v_) cudaFree(decode_gather_v_);
-        if (decode_gather_mask_) cudaFree(decode_gather_mask_);
-        if (decode_gather_rel_pos_) cudaFree(decode_gather_rel_pos_);
+        for (void* p : stacked_hot_k_) { if (p) (void) cudaFree(p); }
+        for (void* p : stacked_hot_v_) { if (p) (void) cudaFree(p); }
+        for (void* p : stacked_mask_) { if (p) (void) cudaFree(p); }
+        for (int32_t* p : stacked_rel_pos_) { if (p) (void) cudaFree(p); }
+        if (decode_gather_k_) (void) cudaFree(decode_gather_k_);
+        if (decode_gather_v_) (void) cudaFree(decode_gather_v_);
+        if (decode_gather_mask_) (void) cudaFree(decode_gather_mask_);
+        if (decode_gather_rel_pos_) (void) cudaFree(decode_gather_rel_pos_);
     }
     stacked_hot_k_.clear();
     stacked_hot_v_.clear();
@@ -9804,10 +9805,10 @@ OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_decode_gather(
             !alloc_g(&decode_gather_v_, kv_bytes, "cudaMalloc(decode_gather_v)") ||
             (cfg_.enable_mask && !alloc_g(&decode_gather_mask_, mask_bytes, "cudaMalloc(decode_gather_mask)")) ||
             (cfg_.n_relative_extent > 0 && !alloc_g(reinterpret_cast<void**>(&decode_gather_rel_pos_), rel_bytes, "cudaMalloc(decode_gather_rel_pos)"))) {
-            if (decode_gather_k_) { cudaFree(decode_gather_k_); decode_gather_k_ = nullptr; }
-            if (decode_gather_v_) { cudaFree(decode_gather_v_); decode_gather_v_ = nullptr; }
-            if (decode_gather_mask_) { cudaFree(decode_gather_mask_); decode_gather_mask_ = nullptr; }
-            if (decode_gather_rel_pos_) { cudaFree(decode_gather_rel_pos_); decode_gather_rel_pos_ = nullptr; }
+            if (decode_gather_k_) { (void) cudaFree(decode_gather_k_); decode_gather_k_ = nullptr; }
+            if (decode_gather_v_) { (void) cudaFree(decode_gather_v_); decode_gather_v_ = nullptr; }
+            if (decode_gather_mask_) { (void) cudaFree(decode_gather_mask_); decode_gather_mask_ = nullptr; }
+            if (decode_gather_rel_pos_) { (void) cudaFree(decode_gather_rel_pos_); decode_gather_rel_pos_ = nullptr; }
             return OasisGgmlStatus::CUDA_ERROR;
         }
     }

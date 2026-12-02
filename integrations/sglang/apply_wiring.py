@@ -2,8 +2,30 @@
 import re, sys
 from pathlib import Path
 
+# Usage: apply_wiring.py <sglang-checkout> [<oasiskv-sglang-src-dir>]
+# The runtime modules live in src/oasiskv/integrations/sglang/. The files next to this script are
+# 5-line `OASISKV_REPO_SHIM` aliases, so a legacy `integrations/sglang` argument (or none) is
+# resolved to the real sources; copying a shim into SGLang would break the server.
+_REAL_SRC = Path(__file__).resolve().parents[2] / "src/oasiskv/integrations/sglang"
+
+
+def _resolve_src(arg):
+    src = Path(arg) if arg else _REAL_SRC
+    probe = src / "oasiskv_backend.py"
+    if probe.is_file() and "OASISKV_REPO_SHIM" in probe.read_text():
+        src = _REAL_SRC
+    for name in ("oasiskv_memory_pool.py", "oasiskv_draft_ring.py", "oasiskv_coordinator.py", "oasiskv_backend.py"):
+        f = src / name
+        if not f.is_file():
+            raise FileNotFoundError(f"missing OasisKV SGLang source {f}")
+        if "OASISKV_REPO_SHIM" in f.read_text():
+            raise RuntimeError(f"refusing to copy repo shim {f} into SGLang")
+    return src
+
+
 SG = Path(sys.argv[1]) / "python/sglang/srt"
-SRC = Path(sys.argv[2])  # integrations/sglang
+SRC = _resolve_src(sys.argv[2] if len(sys.argv) > 2 else None)
+print(f"OasisKV SGLang sources: {SRC}")
 
 
 def edit(rel, old, new, count=1):

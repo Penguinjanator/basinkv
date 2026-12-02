@@ -158,20 +158,35 @@ index 22724e8..e339546 100644
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
      bool verbose_prompt    = false; // print prompt tokens before generation
      bool display_prompt    = true;  // print prompt before generation
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index 7f365b4..40aa6ac 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -337,6 +337,7 @@ set(GGML_PUBLIC_HEADERS
+     include/ggml-cann.h
+     include/ggml-cpp.h
+     include/ggml-cuda.h
++    include/ggml-oasiskv.h
+     include/ggml-opt.h
+     include/ggml-metal.h
+     include/ggml-rpc.h
 diff --git a/ggml/include/ggml-oasiskv.h b/ggml/include/ggml-oasiskv.h
 new file mode 100644
-index 0000000..be4f314
+index 0000000..dca4e43
 --- /dev/null
 +++ b/ggml/include/ggml-oasiskv.h
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,185 @@
 +#pragma once
 +
 +// ============================================================================
-+// ggml-oasiskv.h — Pure C/C++17 ABI bridge between libllama and ggml-cuda
++// ggml-oasiskv.h — Pure C/C++17 ABI bridge between libllama and a GPU backend
 +// ============================================================================
-+// Retrieved dynamically via ggml_backend_reg_get_proc_address(reg, "ggml_cuda_oasiskv_get_api")
-+// so libllama has zero link-time dependency on ggml-cuda (compatible with CPU-only
-+// builds, static CUDA builds, and dynamic backend plugins).
++// Retrieved dynamically via ggml_backend_reg_get_proc_address(reg, "ggml_backend_oasiskv_get_api")
++// so libllama has zero link-time dependency on any GPU backend (compatible with CPU-only
++// builds, static backend builds, and dynamic backend plugins). Every backend that
++// implements OasisKV (CUDA and ROCm/HIP today; Metal/Vulkan later) exports the same
++// symbol. The legacy CUDA-only name "ggml_cuda_oasiskv_get_api" is still exported by
++// ggml-cuda as an alias for one release.
 +
 +#include "ggml.h"
 +#include "ggml-backend.h"
@@ -187,6 +202,7 @@ index 0000000..be4f314
 +// to identify OasisKV GPU-only custom ops without colliding with CPU custom ops.
 +#define GGML_OASISKV_CUSTOM_MAGIC 0x4F415349  // 'OASI'
 +#define GGML_OASISKV_MAX_BATCH_SLOTS 256      // matches LLAMA_MAX_SEQ
++#define GGML_OASISKV_API_VERSION     7u       // bump on any ggml_oasiskv_api / struct layout change
 +
 +enum ggml_oasiskv_op_kind {
 +    GGML_OASISKV_OP_DECODE_APPEND        = 1,  // wait_layer_ready + append decode token(s) directly into stacked hot_k/v/mask/rel_pos
@@ -210,6 +226,8 @@ index 0000000..be4f314
 +    int32_t decode_positions[GGML_OASISKV_MAX_BATCH_SLOTS];
 +};
 +
++struct ggml_oasiskv_api;
++
 +// Per-layer, per-op descriptor passed via ggml_custom_op_params::userdata.
 +// Owned by llama_kv_cache for the lifetime of the cache.
 +struct ggml_oasiskv_op_desc {
@@ -217,6 +235,8 @@ index 0000000..be4f314
 +    int32_t  op_kind;
 +    int32_t  device_id;
 +    int32_t  oasis_layer;
++    const struct ggml_oasiskv_api * owner_api;
++    ggml_backend_dev_t              owner_dev;
 +    void *   pool;
 +    const struct ggml_oasiskv_step_state * step;
 +};
@@ -283,8 +303,9 @@ index 0000000..be4f314
 +struct ggml_oasiskv_api {
 +    uint32_t version;
 +
-+    // Resolve CUDA device index from a ggml_backend_dev_t; returns -1 if not a CUDA device.
-+    int32_t (* dev_get_cuda_index)(ggml_backend_dev_t dev);
++    // Resolve the backend-local device index (CUDA/ROCm ordinal, ...) from a ggml_backend_dev_t;
++    // returns -1 if `dev` does not belong to this backend or does not support OasisKV.
++    int32_t (* dev_get_index)(ggml_backend_dev_t dev);
 +
 +    // Analytical memory estimator (safe to call without allocating).
 +    void (* estimate_footprint)(const struct ggml_oasiskv_config * cfg, struct ggml_oasiskv_footprint * out_fp);
@@ -326,15 +347,16 @@ index 0000000..be4f314
 +    void (* state_free)(uint8_t * data);
 +    bool (* state_import_slot)(void * pool, int32_t slot_id, const uint8_t * data, size_t size, char * err_buf, size_t err_buf_size);
 +
-+    // Wrap an existing non-owned CUDA device pointer as a ggml_backend_buffer_t on `device_id`.
-+    // Freeing the returned buffer via ggml_backend_buffer_free does NOT call cudaFree(dev_ptr).
++    // Wrap an existing non-owned device pointer as a ggml_backend_buffer_t on `device_id`.
++    // Freeing the returned buffer via ggml_backend_buffer_free does NOT free dev_ptr.
 +    ggml_backend_buffer_t (* wrap_dev_ptr)(int32_t device_id, void * dev_ptr, size_t size);
 +
-+    // Abort-guard callback placed in ggml_custom_op_params::fun in case a non-CUDA backend ever invokes it.
++    // Abort-guard callback placed in ggml_custom_op_params::fun in case the CPU backend ever invokes it.
 +    ggml_custom_op_t cpu_abort_guard;
 +};
 +
-+typedef const struct ggml_oasiskv_api * (* ggml_cuda_oasiskv_get_api_t)(void);
++typedef const struct ggml_oasiskv_api * (* ggml_backend_oasiskv_get_api_t)(void);
++typedef ggml_backend_oasiskv_get_api_t ggml_cuda_oasiskv_get_api_t;  // deprecated alias (API v6)
 +
 +#ifdef __cplusplus
 +}
@@ -360,7 +382,7 @@ index ddb86ed..106336b 100644
              return true;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f2b3740..9015dd9 100644
+index f2b3740..babcac7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -72,6 +72,7 @@
@@ -502,11 +524,12 @@ index f2b3740..9015dd9 100644
  // backend reg
  
  struct ggml_backend_cuda_reg_context {
-@@ -4738,6 +4788,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4738,6 +4788,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_get_features") == 0) {
          return (void *)ggml_backend_cuda_get_features;
      }
-+    if (strcmp(name, "ggml_cuda_oasiskv_get_api") == 0) {
++    // Backend-neutral OasisKV API (v7+); legacy CUDA-only name kept as an alias for one release.
++    if (strcmp(name, "ggml_backend_oasiskv_get_api") == 0 || strcmp(name, "ggml_cuda_oasiskv_get_api") == 0) {
 +        return (void *)ggml_cuda_oasiskv_get_api;
 +    }
      return nullptr;
@@ -514,17 +537,14 @@ index f2b3740..9015dd9 100644
  
 diff --git a/ggml/src/ggml-cuda/oasiskv.cu b/ggml/src/ggml-cuda/oasiskv.cu
 new file mode 100644
-index 0000000..45342c9
+index 0000000..9bda272
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/oasiskv.cu
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,753 @@
 +#include "oasiskv.cuh"
 +#include "oasiskv_ggml.h"
 +#include "ggml-impl.h"
-+
-+#include <cuda_bf16.h>
-+#include <cuda_fp16.h>
-+#include <cuda_runtime.h>
++#include "oasiskv_gpu_compat.cuh"  // CUDA / ROCm-HIP runtime + fp16/bf16 headers and missing API maps
 +
 +#include <algorithm>
 +#include <atomic>
@@ -932,24 +952,25 @@ index 0000000..45342c9
 +    return ggml_backend_cuda_buffer_from_ptr(device_id, dev_ptr, size);
 +}
 +
-+static int32_t api_dev_get_cuda_index(ggml_backend_dev_t dev) {
++static int32_t api_dev_get_index(ggml_backend_dev_t dev) {
 +    return ggml_backend_cuda_dev_get_index(dev);
 +}
 +
 +}  // namespace
 +
 +bool ggml_cuda_oasiskv_is_op(const ggml_tensor * op) {
-+    return get_op_desc(op) != nullptr;
++    const auto * desc = get_op_desc(op);
++    return desc != nullptr && desc->owner_api == ggml_cuda_oasiskv_get_api();
 +}
 +
 +bool ggml_cuda_oasiskv_supports_op(int device, const ggml_tensor * op) {
 +    const auto * desc = get_op_desc(op);
-+    return desc != nullptr && desc->device_id == device;
++    return desc != nullptr && desc->owner_api == ggml_cuda_oasiskv_get_api() && desc->device_id == device;
 +}
 +
 +bool ggml_cuda_oasiskv_graph_compatible(const ggml_tensor * op) {
 +    const auto * desc = get_op_desc(op);
-+    if (!desc || !desc->pool) {
++    if (!desc || desc->owner_api != ggml_cuda_oasiskv_get_api() || !desc->pool) {
 +        return false;
 +    }
 +    if (desc->op_kind != GGML_OASISKV_OP_DECODE_APPEND &&
@@ -1041,6 +1062,9 @@ index 0000000..45342c9
 +    ggml_cuda_set_device(ctx.device);
 +    const auto * desc = get_op_desc(dst);
 +    GGML_ASSERT(desc != nullptr);
++    GGML_ASSERT(desc->owner_api == ggml_cuda_oasiskv_get_api());
++    GGML_ASSERT(desc->owner_dev != nullptr);
++    GGML_ASSERT(desc->device_id == ctx.device);
 +    GGML_ASSERT(desc->pool != nullptr);
 +    GGML_ASSERT(desc->step != nullptr);
 +
@@ -1247,8 +1271,8 @@ index 0000000..45342c9
 +
 +const struct ggml_oasiskv_api * ggml_cuda_oasiskv_get_api(void) {
 +    static const ggml_oasiskv_api api = {
-+        /*.version                      =*/ 6u,
-+        /*.dev_get_cuda_index           =*/ api_dev_get_cuda_index,
++        /*.version                      =*/ GGML_OASISKV_API_VERSION,
++        /*.dev_get_index                =*/ api_dev_get_index,
 +        /*.estimate_footprint           =*/ api_estimate_footprint,
 +        /*.pool_create                  =*/ api_pool_create,
 +        /*.pool_destroy                 =*/ api_pool_destroy,
@@ -1456,7 +1480,7 @@ index c71582a..c2add8d 100644
 +    llama_oasiskv_params oasiskv;
  };
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a96577f..df5ad5f 100644
+index a96577f..8db8a7c 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -704,7 +704,9 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
@@ -1685,7 +1709,7 @@ index a96577f..df5ad5f 100644
 +        GGML_ASSERT(k_cur != nullptr && v_cur != nullptr && "OasisKV requires non-null K/V tensors");
 +    }
 +
-+    // Ensure contiguous F32 inputs for OasisKV CUDA kernels
++    // Ensure contiguous F32 inputs for OasisKV GPU kernels
 +    if (!ggml_is_contiguous(q_cur)) {
 +        q_cur = ggml_cont(ctx0, q_cur);
 +    }
@@ -1993,7 +2017,7 @@ index 65aba2a..63141be 100644
      void clear(bool data) override;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c744431..aad39df 100644
+index c744431..47b1c54 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
@@ -2006,7 +2030,7 @@ index c744431..aad39df 100644
      model(model), hparams(hparams), v_trans(v_trans),
      n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
      attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
-@@ -162,6 +163,408 @@ llama_kv_cache::llama_kv_cache(
+@@ -162,6 +163,443 @@ llama_kv_cache::llama_kv_cache(
  
      const bool is_mla = hparams.is_mla();
  
@@ -2024,10 +2048,12 @@ index c744431..aad39df 100644
 +            throw std::runtime_error("OasisKV (--oasiskv) hot slab requires matching F16 or BF16 KV cache types (-ctk f16 -ctv f16 or bf16)");
 +        }
 +
-+        // Group participating full-attention layers by CUDA device
++        // Group participating full-attention layers by backend device (CUDA0 / ROCm0 / ...).
++        // Keyed by ggml_backend_dev_t: the backend-local index alone is ambiguous across backends.
 +        struct dev_group {
 +            int32_t                    device_id = -1;
 +            ggml_backend_dev_t         dev       = nullptr;
++            std::string                dev_name;
 +            ggml_backend_buffer_type_t buft      = nullptr;
 +            const ggml_oasiskv_api   * api       = nullptr;
 +            std::vector<uint32_t>      layer_ids;
@@ -2039,8 +2065,19 @@ index c744431..aad39df 100644
 +            int32_t                    rope_dim  = 0;
 +        };
 +
-+        std::map<int32_t, dev_group> groups;
-+        std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> model_il_to_dev_local;
++        // Insertion-ordered (first layer on each device wins) so pool order is deterministic,
++        // independent of device handle addresses. Linear lookup: a handful of devices at most.
++        std::vector<dev_group> groups;
++        auto get_group = [&groups](ggml_backend_dev_t dev) -> dev_group & {
++            for (auto & g : groups) {
++                if (g.dev == dev) {
++                    return g;
++                }
++            }
++            groups.emplace_back();
++            return groups.back();
++        };
++        std::unordered_map<uint32_t, std::pair<ggml_backend_dev_t, int32_t>> model_il_to_dev_local;
 +        for (uint32_t il = 0; il < n_layer; ++il) {
 +            if (filter && !filter(il)) {
 +                continue;
@@ -2057,22 +2094,25 @@ index c744431..aad39df 100644
 +
 +            auto * dev = model.dev_layer(il);
 +            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-+            auto get_api = reg ? (ggml_cuda_oasiskv_get_api_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_oasiskv_get_api") : nullptr;
++            auto get_api = reg ? (ggml_backend_oasiskv_get_api_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_oasiskv_get_api") : nullptr;
 +            if (!get_api) {
 +                throw std::runtime_error(format(
-+                    "OasisKV (--oasiskv) requires CUDA backend with OasisKV support (layer %u assigned to '%s')",
++                    "OasisKV (--oasiskv) requires a GPU backend with OasisKV support (CUDA or ROCm); layer %u assigned to '%s'",
 +                    il, dev ? ggml_backend_dev_name(dev) : "none"));
 +            }
++            const char * dev_name = ggml_backend_dev_name(dev);
 +            const ggml_oasiskv_api * api = get_api();
-+            if (!api || api->version != 6u) {
-+                throw std::runtime_error("OasisKV CUDA backend API version mismatch");
++            if (!api || api->version != GGML_OASISKV_API_VERSION) {
++                throw std::runtime_error(format(
++                    "OasisKV backend API version mismatch on %s (libllama expects v%u, backend provides v%u)",
++                    dev_name, (unsigned) GGML_OASISKV_API_VERSION, api ? (unsigned) api->version : 0u));
 +            }
 +
-+            const int32_t device_id = api->dev_get_cuda_index(dev);
++            const int32_t device_id = api->dev_get_index(dev);
 +            if (device_id < 0) {
 +                throw std::runtime_error(format(
-+                    "OasisKV (--oasiskv) layer %u is not on a CUDA device ('%s')",
-+                    il, ggml_backend_dev_name(dev)));
++                    "OasisKV (--oasiskv) layer %u is on device '%s', which does not support OasisKV",
++                    il, dev_name));
 +            }
 +
 +            const int32_t h_q  = (int32_t) hparams.n_head(il);
@@ -2087,7 +2127,7 @@ index c744431..aad39df 100644
 +                ? std::clamp<int32_t>((int32_t) hparams.n_rot(il), 0, d_k)
 +                : 0;
 +
-+            auto & g = groups[device_id];
++            auto & g = get_group(dev);
 +            int32_t src_local = (int32_t) g.layer_ids.size();
 +            int32_t src_il    = -1;
 +            if (is_shared_il) {
@@ -2097,10 +2137,10 @@ index c744431..aad39df 100644
 +                        "OasisKV (--oasiskv) shared KV layer %u references source layer %d outside this KV cache",
 +                        il, il_reuse));
 +                }
-+                if (it_src->second.first != device_id) {
++                if (it_src->second.first != dev) {
 +                    throw std::runtime_error(format(
-+                        "OasisKV (--oasiskv) shared KV layer %u (CUDA%d) must reside on the same GPU as source layer %d (CUDA%d)",
-+                        il, device_id, il_reuse, it_src->second.first));
++                        "OasisKV (--oasiskv) shared KV layer %u (%s) must reside on the same GPU as source layer %d (%s)",
++                        il, dev_name, il_reuse, ggml_backend_dev_name(it_src->second.first)));
 +                }
 +                src_local = it_src->second.second;
 +                if (g.layer_kv_source[src_local] != src_local) {
@@ -2113,6 +2153,7 @@ index c744431..aad39df 100644
 +            if (g.layer_ids.empty()) {
 +                g.device_id = device_id;
 +                g.dev       = dev;
++                g.dev_name  = dev_name;
 +                g.buft      = ggml_backend_dev_buffer_type(dev);
 +                g.api       = api;
 +                g.n_head_q  = h_q;
@@ -2121,21 +2162,34 @@ index c744431..aad39df 100644
 +                g.rope_dim  = r_dim;
 +            } else if (g.n_head_q != h_q || g.n_head_kv != h_kv || g.head_dim != d_k || g.rope_dim != r_dim) {
 +                throw std::runtime_error(format(
-+                    "OasisKV (--oasiskv) requires uniform (H_q, H_kv, D, n_rot) across full-attention layers on CUDA%d", device_id));
++                    "OasisKV (--oasiskv) requires uniform (H_q, H_kv, D, n_rot) across full-attention layers on %s", dev_name));
 +            }
 +            const int32_t cur_local = (int32_t) g.layer_ids.size();
 +            g.layer_ids.push_back(il);
 +            g.layer_kv_source.push_back(src_local);
 +            g.layer_kv_source_il.push_back(src_il);
-+            model_il_to_dev_local[il] = { device_id, cur_local };
++            model_il_to_dev_local[il] = { dev, cur_local };
 +        }
 +
 +        if (groups.empty()) {
 +            throw std::runtime_error("OasisKV (--oasiskv): no full-attention layers found");
 +        }
 +
++        // Canonical deterministic order: backend registry name, then ascending device ordinal.
++        // Preserves legacy v6 multi-GPU OKVS/OKV2 snapshot pool ordering (e.g. CUDA0 before CUDA1
++        // even under --device CUDA1,CUDA0) while staying address-independent across mixed backends.
++        std::sort(groups.begin(), groups.end(), [](const dev_group & a, const dev_group & b) {
++            const char * reg_a = ggml_backend_reg_name(ggml_backend_dev_backend_reg(a.dev));
++            const char * reg_b = ggml_backend_reg_name(ggml_backend_dev_backend_reg(b.dev));
++            const int cmp = std::strcmp(reg_a ? reg_a : "", reg_b ? reg_b : "");
++            if (cmp != 0) {
++                return cmp < 0;
++            }
++            return a.device_id < b.device_id;
++        });
++
 +        int32_t total_full_layers = 0;
-+        for (const auto & [_, g] : groups) {
++        for (const auto & g : groups) {
 +            total_full_layers += (int32_t) g.layer_ids.size();
 +        }
 +        int32_t resolved_resident = oasiskv.resident_tokens;
@@ -2197,9 +2251,12 @@ index c744431..aad39df 100644
 +        size_t total_gpu_bytes = 0;
 +        size_t total_host_i8   = 0;
 +
-+        for (auto & [dev_id, g] : groups) {
++        for (auto & g : groups) {
++            const int32_t dev_id = g.device_id;
 +            auto dp = std::make_unique<oasis_dev_pool>();
 +            dp->device_id = dev_id;
++            dp->dev       = g.dev;
++            dp->dev_name  = g.dev_name;
 +            dp->no_alloc  = no_alloc;
 +            dp->buft      = g.buft;
 +            dp->api       = g.api;
@@ -2254,7 +2311,7 @@ index c744431..aad39df 100644
 +                char err_buf[512] = {};
 +                dp->pool = g.api->pool_create(&dp->cfg, err_buf, sizeof(err_buf));
 +                if (!dp->pool) {
-+                    throw std::runtime_error(format("OasisKV pool_create(CUDA%d) failed: %s", dev_id, err_buf));
++                    throw std::runtime_error(format("OasisKV pool_create(%s) failed: %s", g.dev_name.c_str(), err_buf));
 +                }
 +            }
 +
@@ -2357,6 +2414,8 @@ index c744431..aad39df 100644
 +                        /*.op_kind     =*/ kind,
 +                        /*.device_id   =*/ dev_id,
 +                        /*.oasis_layer =*/ local_l,
++                        /*.owner_api   =*/ g.api,
++                        /*.owner_dev   =*/ g.dev,
 +                        /*.pool        =*/ dp_raw->pool,
 +                        /*.step        =*/ &oasis_step,
 +                    };
@@ -2389,7 +2448,7 @@ index c744431..aad39df 100644
 +        const bool is_sphere_idx = (oasiskv.index_mode == LLAMA_OASISKV_INDEX_SPHERE_INT4);
 +        const bool is_wht4_host  = (oasiskv.host_quant == LLAMA_OASISKV_HOST_QUANT_WHT_INT4);
 +        const int32_t log_rope_dim = oasis_pools.empty() ? 0 : oasis_pools[0]->cfg.rope_dim;
-+        LLAMA_LOG_INFO("%s: OasisKV enabled (%zu full-attn layers across %zu CUDA device(s), n_slots=%u, n_ctx_seq=%u, hot=%d tokens/slot [sink=%d, sparse=%d, local=%d, B=%d], C=%d, index=%s%s, host_quant=%s, dtype=%s)\n",
++        LLAMA_LOG_INFO("%s: OasisKV enabled (%zu full-attn layers across %zu GPU device(s), n_slots=%u, n_ctx_seq=%u, hot=%d tokens/slot [sink=%d, sparse=%d, local=%d, B=%d], C=%d, index=%s%s, host_quant=%s, dtype=%s)\n",
 +                __func__, layers.size(), oasis_pools.size(), n_seq_max, kv_size, oasis_hot_kv_len,
 +                sink_blocks, sparse_blocks, local_blocks, B, oasiskv.transfer_cap,
 +                is_sphere_idx ? "sphere-int4" : "quest-int8",
@@ -2415,12 +2474,12 @@ index c744431..aad39df 100644
      for (uint32_t il = 0; il < n_layer; il++) {
          if (!hparams.has_kv(il)) {
              LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
-@@ -373,6 +776,166 @@ llama_kv_cache::llama_kv_cache(
+@@ -373,6 +811,166 @@ llama_kv_cache::llama_kv_cache(
      debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
  }
  
 +llama_kv_cache::~llama_kv_cache() {
-+    // Release non-owning ggml buffer wrappers & tensor contexts BEFORE destroying CUDA pools
++    // Release non-owning ggml buffer wrappers & tensor contexts BEFORE destroying backend pools
 +    // (also guaranteed by member declaration order: oasis_pools precedes oasis_layers/oasis_ctxs/oasis_ext_bufs)
 +    oasis_layers.clear();
 +    oasis_ext_bufs.clear();
@@ -2458,7 +2517,7 @@ index c744431..aad39df 100644
 +            if (dp->pool && dp->api) {
 +                char err_buf[512] = {};
 +                if (!dp->api->pool_reset_all(dp->pool, err_buf, sizeof(err_buf))) {
-+                    LLAMA_LOG_ERROR("%s: OasisKV pool_reset_all(CUDA%d) failed: %s\n", __func__, dp->device_id, err_buf);
++                    LLAMA_LOG_ERROR("%s: OasisKV pool_reset_all(%s) failed: %s\n", __func__, dp->dev_name.c_str(), err_buf);
 +                    ok = false;
 +                }
 +            }
@@ -2487,8 +2546,8 @@ index c744431..aad39df 100644
 +            if (dp->pool && dp->api) {
 +                char err_buf[512] = {};
 +                if (!dp->api->pool_reset_slot(dp->pool, slot_id, err_buf, sizeof(err_buf))) {
-+                    LLAMA_LOG_ERROR("%s: OasisKV pool_reset_slot(CUDA%d, slot=%d) failed: %s\n",
-+                            __func__, dp->device_id, slot_id, err_buf);
++                    LLAMA_LOG_ERROR("%s: OasisKV pool_reset_slot(%s, slot=%d) failed: %s\n",
++                            __func__, dp->dev_name.c_str(), slot_id, err_buf);
 +                    ok = false;
 +                }
 +            }
@@ -2526,8 +2585,8 @@ index c744431..aad39df 100644
 +            if (dp->pool && dp->api) {
 +                char err_buf[512] = {};
 +                if (!dp->api->pool_truncate_slot(dp->pool, slot_id, new_seq_len, err_buf, sizeof(err_buf))) {
-+                    LLAMA_LOG_ERROR("%s: OasisKV pool_truncate_slot(CUDA%d, slot=%d, len=%d) failed: %s\n",
-+                            __func__, dp->device_id, slot_id, new_seq_len, err_buf);
++                    LLAMA_LOG_ERROR("%s: OasisKV pool_truncate_slot(%s, slot=%d, len=%d) failed: %s\n",
++                            __func__, dp->dev_name.c_str(), slot_id, new_seq_len, err_buf);
 +                    ok = false;
 +                }
 +            }
@@ -2563,8 +2622,8 @@ index c744431..aad39df 100644
 +            if (dp->pool && dp->api) {
 +                char err_buf[512] = {};
 +                if (!dp->api->pool_copy_slot(dp->pool, src_slot, dst_slot, max_copy_len, err_buf, sizeof(err_buf))) {
-+                    LLAMA_LOG_ERROR("%s: OasisKV pool_copy_slot(CUDA%d, %d -> %d, len=%d) failed: %s\n",
-+                            __func__, dp->device_id, src_slot, dst_slot, max_copy_len, err_buf);
++                    LLAMA_LOG_ERROR("%s: OasisKV pool_copy_slot(%s, %d -> %d, len=%d) failed: %s\n",
++                            __func__, dp->dev_name.c_str(), src_slot, dst_slot, max_copy_len, err_buf);
 +                    ok = false;
 +                }
 +            }
@@ -2582,7 +2641,7 @@ index c744431..aad39df 100644
  void llama_kv_cache::init_rotation(const char * name_tag) {
      if (!(n_rot_k || n_rot_v) || layers.empty()) {
          return;
-@@ -427,6 +990,12 @@ void llama_kv_cache::clear(bool data) {
+@@ -427,6 +1025,12 @@ void llama_kv_cache::clear(bool data) {
          v_heads[s] = 0;
      }
  
@@ -2595,7 +2654,7 @@ index c744431..aad39df 100644
      if (data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
-@@ -451,6 +1020,102 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -451,6 +1055,102 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
          p1 = std::numeric_limits<llama_pos>::max();
      }
  
@@ -2698,7 +2757,7 @@ index c744431..aad39df 100644
      if (seq_id >= 0) {
          auto & cells = v_cells[seq_to_stream[seq_id]];
          auto & head  = v_heads[seq_to_stream[seq_id]];
-@@ -503,6 +1168,68 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+@@ -503,6 +1203,68 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
      const auto s0 = seq_to_stream[seq_id_src];
      const auto s1 = seq_to_stream[seq_id_dst];
  
@@ -2767,7 +2826,7 @@ index c744431..aad39df 100644
      if (s0 == s1) {
          // since both sequences are in the same stream, no data copy is necessary
          // we just have to update the cells meta data
-@@ -591,6 +1318,21 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+@@ -591,6 +1353,21 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
  
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
@@ -2789,7 +2848,7 @@ index c744431..aad39df 100644
      auto & cells = v_cells[seq_to_stream[seq_id]];
      auto & head  = v_heads[seq_to_stream[seq_id]];
  
-@@ -726,6 +1468,21 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+@@ -726,6 +1503,21 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
  }
  
  std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
@@ -2811,7 +2870,7 @@ index c744431..aad39df 100644
      auto ret = ctxs_bufs.memory_breakdown();
  
      for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
-@@ -740,22 +1497,32 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+@@ -740,22 +1532,32 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
              uint32_t n_ubatch,
              bool embd_all) {
      do {
@@ -2824,13 +2883,13 @@ index c744431..aad39df 100644
 -            if (ubatch.n_tokens == 0) {
 +        if (oasis_enabled && n_seq_max > 1) {
 +            if (!split_oasis_ubatches(balloc, n_ubatch, ubatches)) {
-                 break;
-             }
++                break;
++            }
 +        } else {
 +            if (oasis_enabled && is_oasis_slot_poisoned(0)) {
 +                LLAMA_LOG_ERROR("%s: OasisKV slot 0 is poisoned after an earlier backend failure; clear or reset the cache before reuse\n", __func__);
-+                break;
-+            }
+                 break;
+             }
 +            balloc.split_reset();
  
 -            ubatches.push_back(std::move(ubatch)); // NOLINT
@@ -2855,7 +2914,7 @@ index c744431..aad39df 100644
          }
  
          auto sinfos = prepare(ubatches);
-@@ -783,6 +1550,24 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
+@@ -783,6 +1585,24 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
  }
  
  llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
@@ -2880,7 +2939,7 @@ index c744431..aad39df 100644
      llama_kv_cache::slot_info_vec_t res;
  
      struct state_t {
-@@ -1223,6 +2008,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1223,6 +2043,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -2890,7 +2949,7 @@ index c744431..aad39df 100644
      // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
      if (model.arch == LLM_ARCH_STEP35) {
          return false;
-@@ -1295,6 +2083,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+@@ -1295,6 +2118,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
  }
  
  uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -2901,7 +2960,7 @@ index c744431..aad39df 100644
      uint32_t result = 0;
  
      // pad the n_kv value so that the graph remains constant across batches and can be reused
-@@ -1374,6 +2166,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
+@@ -1374,6 +2201,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
  }
  
  uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -2911,7 +2970,7 @@ index c744431..aad39df 100644
      if (n_stream != 1) {
          return 0;
      }
-@@ -1503,71 +2298,622 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
+@@ -1503,71 +2333,622 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
      if (n_stream > 1) {
          const int64_t kv_size = get_size();
  
@@ -3387,8 +3446,8 @@ index c744431..aad39df 100644
 +                dp->pool, &k_ptr, &v_ptr, &m_ptr, &r_ptr,
 +                &kv_bytes, &mask_bytes, &rel_bytes,
 +                err_buf, sizeof(err_buf))) {
-+            throw std::runtime_error(format("OasisKV pool_ensure_decode_gather(CUDA%d) failed: %s",
-+                    dp->device_id, err_buf));
++            throw std::runtime_error(format("OasisKV pool_ensure_decode_gather(%s) failed: %s",
++                    dp->dev_name.c_str(), err_buf));
 +        }
 +        if (!dp->gather_k_buf || k_ptr != dp->gather_k_ptr) {
 +            dp->gather_k_buf.reset(dp->api->wrap_dev_ptr(dp->device_id, k_ptr, kv_bytes));
@@ -3479,8 +3538,8 @@ index c744431..aad39df 100644
 +                dp->pool, (int32_t) total_kv_len,
 +                &k_ptr, &v_ptr, &buf_bytes, &cap_tokens,
 +                err_buf, sizeof(err_buf))) {
-+            throw std::runtime_error(format("OasisKV pool_ensure_prefill_scratch(CUDA%d, %lld) failed: %s",
-+                    dp->device_id, (long long) total_kv_len, err_buf));
++            throw std::runtime_error(format("OasisKV pool_ensure_prefill_scratch(%s, %lld) failed: %s",
++                    dp->dev_name.c_str(), (long long) total_kv_len, err_buf));
 +        }
  
 -    return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
@@ -3574,7 +3633,7 @@ index c744431..aad39df 100644
  }
  
  ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-@@ -2359,6 +3705,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2359,6 +3740,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -3586,7 +3645,7 @@ index c744431..aad39df 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2417,7 +3768,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2417,7 +3803,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          }
  
          state_write_meta(io, cr, seq_id);
@@ -3595,7 +3654,7 @@ index c744431..aad39df 100644
      }
  }
  
-@@ -2440,6 +3791,11 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2440,6 +3826,11 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -3607,7 +3666,7 @@ index c744431..aad39df 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -2451,50 +3807,69 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2451,50 +3842,69 @@ const slot_info_vec_t *   sinfos_in) {
          throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
      }
  
@@ -3710,7 +3769,7 @@ index c744431..aad39df 100644
          }
      }
  }
-@@ -2532,7 +3907,101 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+@@ -2532,7 +3942,101 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
      }
  }
  
@@ -3734,8 +3793,8 @@ index c744431..aad39df 100644
 +                        if (slot_id >= 0 && (size_t) slot_id < oasis_slot_poisoned.size()) {
 +                            oasis_slot_poisoned[slot_id] = 1;
 +                        }
-+                        throw std::runtime_error(format("OasisKV state_export_slot_size(CUDA%d, slot=%d) failed: %s",
-+                                dp->device_id, slot_id, err_buf));
++                        throw std::runtime_error(format("OasisKV state_export_slot_size(%s, slot=%d) failed: %s",
++                                dp->dev_name.c_str(), slot_id, err_buf));
 +                    }
 +                    const uint64_t blob_size_u64 = (uint64_t) blob_size;
 +                    io.write(&blob_size_u64, sizeof(blob_size_u64));
@@ -3750,8 +3809,8 @@ index c744431..aad39df 100644
 +                    if (slot_id >= 0 && (size_t) slot_id < oasis_slot_poisoned.size()) {
 +                        oasis_slot_poisoned[slot_id] = 1;
 +                    }
-+                    throw std::runtime_error(format("OasisKV state_export_slot(CUDA%d, slot=%d) failed: %s",
-+                            dp->device_id, slot_id, err_buf));
++                    throw std::runtime_error(format("OasisKV state_export_slot(%s, slot=%d) failed: %s",
++                            dp->dev_name.c_str(), slot_id, err_buf));
 +                }
 +                const uint64_t blob_size_u64 = (uint64_t) blob_size;
 +                try {
@@ -3813,7 +3872,7 @@ index c744431..aad39df 100644
      const auto & cells = v_cells[cr.strm];
  
      const uint32_t v_trans = this->v_trans ? 1 : 0;
-@@ -2644,7 +4113,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2644,7 +4148,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
              return false;
          }
  
@@ -3825,7 +3884,7 @@ index c744431..aad39df 100644
  
          llama_batch_allocr balloc(hparams.n_pos_per_embd());
  
-@@ -2670,6 +4142,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2670,6 +4177,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                  return false;
              }
  
@@ -3837,7 +3896,7 @@ index c744431..aad39df 100644
              if (has_cell_ext()) {
                  llama_kv_cell_ext ext;
                  io.read(&ext, sizeof(ext));
-@@ -2774,6 +4251,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2774,6 +4286,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
              io.read(&pos,      sizeof(pos));
              io.read(&n_seq_id, sizeof(n_seq_id));
  
@@ -3849,7 +3908,7 @@ index c744431..aad39df 100644
              cells.pos_set(i, pos);
  
              if (has_cell_ext()) {
-@@ -2811,7 +4293,115 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2811,7 +4328,115 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
      return true;
  }
  
@@ -3889,8 +3948,8 @@ index c744431..aad39df 100644
 +
 +                char err_buf[512] = {};
 +                if (!dp->api->state_import_slot(dp->pool, slot_id, buf.data(), buf.size(), err_buf, sizeof(err_buf))) {
-+                    LLAMA_LOG_ERROR("%s: OasisKV state_import_slot(CUDA%d, slot=%d) failed: %s\n",
-+                            __func__, dp->device_id, slot_id, err_buf);
++                    LLAMA_LOG_ERROR("%s: OasisKV state_import_slot(%s, slot=%d) failed: %s\n",
++                            __func__, dp->dev_name.c_str(), slot_id, err_buf);
 +                    if ((size_t) slot_id < oasis_slot_poisoned.size()) {
 +                        oasis_slot_poisoned[slot_id] = 1;
 +                    }
@@ -3966,7 +4025,7 @@ index c744431..aad39df 100644
      auto & cells = v_cells[strm];
  
      // batch the scatter reads per contiguous run of destination indices
-@@ -3015,6 +4605,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3015,6 +4640,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
          clear(true);
          return;
      }
@@ -3978,7 +4037,7 @@ index c744431..aad39df 100644
  
      seq_rm(seq_id, -1, -1);
  
-@@ -3095,10 +4690,15 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
+@@ -3095,10 +4725,15 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
  
  llama_kv_cache_context::llama_kv_cache_context(
          llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
@@ -3997,7 +4056,7 @@ index c744431..aad39df 100644
  
      const uint32_t n_stream = kv->get_n_stream();
  
-@@ -3208,6 +4808,77 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
+@@ -3208,6 +4843,77 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
      return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
  }
  
@@ -4076,18 +4135,20 @@ index c744431..aad39df 100644
      return kv->build_input_k_idxs(ctx, ubatch);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e..2f36646 100644
+index acff46e..5ea1cfe 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -4,6 +4,7 @@
+@@ -4,7 +4,9 @@
  #include "llama-graph.h"
  #include "llama-kv-cells.h"
  #include "llama-memory.h"
 +#include "ggml-oasiskv.h"
  
++#include <string>
  #include <unordered_map>
  #include <vector>
-@@ -116,9 +117,11 @@ public:
+ 
+@@ -116,9 +118,11 @@ public:
          // a model can hold more than one cache, so the tensor names have to stay unique
                   const char *   name_tag = "",
          // lightning indexer keys are rotated with the indexer RoPE parameters
@@ -4101,7 +4162,7 @@ index acff46e..2f36646 100644
  
      //
      // llama_memory_i
-@@ -214,6 +217,33 @@ public:
+@@ -214,6 +218,33 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
  
@@ -4135,13 +4196,15 @@ index acff46e..2f36646 100644
      //
      // preparation API
      //
-@@ -351,6 +381,95 @@ private:
+@@ -351,6 +382,97 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
 +    // OasisKV runtime state (active only when --oasiskv is enabled)
 +    struct oasis_dev_pool {
-+        int32_t                    device_id = -1;
++        int32_t                    device_id = -1;      // backend-local index (CUDA/ROCm ordinal)
++        ggml_backend_dev_t         dev       = nullptr; // owning backend device (pool group key)
++        std::string                dev_name;            // ggml_backend_dev_name(dev): CUDA0 / ROCm0 / MTL0 ...
 +        bool                       no_alloc  = false;
 +        ggml_backend_buffer_type_t buft      = nullptr;
 +        const ggml_oasiskv_api   * api       = nullptr;
@@ -4231,7 +4294,7 @@ index acff46e..2f36646 100644
      size_t total_size() const;
  
      size_t size_k_bytes() const;
-@@ -375,11 +494,11 @@ private:
+@@ -375,11 +497,11 @@ private:
      };
  
      void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
@@ -4245,7 +4308,7 @@ index acff46e..2f36646 100644
  
      void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
  };
-@@ -448,6 +567,29 @@ public:
+@@ -448,6 +570,29 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
  

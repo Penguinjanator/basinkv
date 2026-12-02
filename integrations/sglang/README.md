@@ -112,11 +112,11 @@ Unknown keys are rejected at startup. Defaults come from `src/oasiskv/config.py`
 
 | File | Role |
 |---|---|
-| [`apply_wiring.py`](apply_wiring.py) | Exact-anchor installer that copies the 4 runtime modules into an SGLang checkout and patches upstream hooks. |
-| [`oasiskv_memory_pool.py`](oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, and `OKVP1` snapshot/spill support. |
-| [`oasiskv_draft_ring.py`](oasiskv_draft_ring.py) | Static O(R x W_draft) ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP speculative decoding. |
-| [`oasiskv_coordinator.py`](oasiskv_coordinator.py) | Prefill staging admission, block-boundary tail rotation, async `bg_stream` lookahead prefetch, speculative commit, and warmup restore. |
-| [`oasiskv_backend.py`](oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, graph-safe SWA delegation, Gemma 4 `scaling = 1.0` & `D = 512`, `logit_cap`, `sinks`, Inkling 2 `rel_bias`, and streaming/sparse prefill). |
+| [`apply_wiring.py`](apply_wiring.py) | Exact-anchor installer that copies the 4 runtime modules (from `src/oasiskv/integrations/sglang/`) into an SGLang checkout and patches upstream hooks. |
+| [`oasiskv_memory_pool.py`](../../src/oasiskv/integrations/sglang/oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, and `OKVP1` snapshot/spill support. |
+| [`oasiskv_draft_ring.py`](../../src/oasiskv/integrations/sglang/oasiskv_draft_ring.py) | Static O(R x W_draft) ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP speculative decoding. |
+| [`oasiskv_coordinator.py`](../../src/oasiskv/integrations/sglang/oasiskv_coordinator.py) | Prefill staging admission, block-boundary tail rotation, async `bg_stream` lookahead prefetch, speculative commit, and warmup restore. |
+| [`oasiskv_backend.py`](../../src/oasiskv/integrations/sglang/oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, graph-safe SWA delegation, Gemma 4 `scaling = 1.0` & `D = 512`, `logit_cap`, `sinks`, Inkling 2 `rel_bias`, and streaming/sparse prefill). |
 | [`WIRING_PATCH.md`](WIRING_PATCH.md) | File-by-file upstream hook map, runtime lifecycle contract, validation status, and known scope limits. |
 
 ---

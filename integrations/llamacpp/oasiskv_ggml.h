@@ -69,7 +69,17 @@
 #include <string>
 #include <vector>
 
-#if defined(__CUDACC__) || defined(OASISKV_GGML_INCLUDE_CUDA)
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(GGML_USE_HIP)
+// ROCm/HIP (clang -x hip does not define __CUDACC__). Map to the HIP handle types with the same
+// #define spelling as ggml-cuda/vendors/hip.h, so this header is safe before or after it.
+#include <hip/hip_runtime_api.h>
+#ifndef cudaStream_t
+#define cudaStream_t hipStream_t
+#endif
+#ifndef cudaEvent_t
+#define cudaEvent_t hipEvent_t
+#endif
+#elif defined(__CUDACC__) || defined(OASISKV_GGML_INCLUDE_CUDA)
 #include <cuda_runtime_api.h>
 #else
 struct CUstream_st;

@@ -2115,8 +2115,11 @@ def get_sphere_extension(device: torch.device | int | None = None) -> _SphereLib
         if cached is not None:
             return cached
 
-        from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll
+        from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll, require_nvidia_cuda
 
+        # Miss path only (a HIP process never populates the cache): HIP reports NVIDIA-looking
+        # capabilities (gfx90a -> (9, 0)), so never JIT an sm_XX build there.
+        require_nvidia_cuda("SphereIndex CUDA extension")
         arch = f"sm_{cc_major}{cc_minor}"
         sig = hashlib.sha256((_CUDA_SRC + arch).encode()).hexdigest()[:12]
         so_path = build_or_load_cuda_so(

@@ -3,33 +3,71 @@ name = "basinkv"
 version = "0.1.0"
 description = "Bounded-VRAM sparse KV serving (SphereIndex, WHT-INT4, tiered RAM/NVMe prefix caches, and 1-hop successor co-fetch) for llama.cpp, SGLang, and vLLM V1"
 readme = "README.md"
-license = { text = "Apache-2.0" }
-requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Zellige AI" }]
+keywords = [
+    "llm",
+    "inference",
+    "kv-cache",
+    "vllm",
+    "sglang",
+    "sparse-attention",
+    "quantization",
+    "long-context",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+# torch is a loose floor on purpose: vLLM/SGLang pin their own torch (incl. +cuXXX / +rocmX.Y builds).
+# vLLM is never a hard dependency; the `vllm` extra is for convenience only.
 dependencies = [
     "numpy>=1.26",
     "torch>=2.4",
 ]
 
 [project.optional-dependencies]
+vllm = ["vllm>=0.19.1"]
 dev = [
     "pytest>=8.0",
     "matplotlib>=3.8",
+    "setuptools>=77",
 ]
 
 [project.urls]
 Homepage = "https://zellige.ai"
 Repository = "https://github.com/zellige-ai/basinkv"
+Documentation = "https://github.com/zellige-ai/basinkv/tree/main/docs"
+Issues = "https://github.com/zellige-ai/basinkv/issues"
 
+# vLLM calls this in the API server, EngineCore and worker processes. It registers
+# `OasisKVConnector` by name, so `--kv-transfer-config '{"kv_connector":"OasisKVConnector",...}'`
+# needs no `kv_connector_module_path` or PYTHONPATH after `pip install basinkv`.
 [project.entry-points."vllm.general_plugins"]
-oasiskv = "integrations.vllm:register"
+oasiskv = "oasiskv.integrations.vllm:register"
 
 [build-system]
-requires = ["setuptools>=69.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
+# Only the `oasiskv` namespace ships. The repo-level `integrations/` tree (back-compat shims,
+# SGLang/llama.cpp patch installers), `tests/`, `benchmarks/` and `scripts/` stay out of the wheel.
 [tool.setuptools.packages.find]
-where = ["src", "."]
-include = ["oasiskv*", "integrations*"]
+where = ["src"]
+include = ["oasiskv*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

@@ -109,12 +109,11 @@ Config key reference and more presets: [`integrations/sglang/README.md`](integra
 ### vLLM V1 (zero-fork prefix cache)
 
 ```bash
-pip install -e .
+pip install basinkv   # or `pip install -e .` from a checkout; registers the vLLM plugin entry point
 
 # Qwen3-8B, RAM + NVMe tiered prefix cache (verified on vLLM 0.19.1)
 vllm serve Qwen/Qwen3-8B --no-enable-prefix-caching --kv-transfer-config '{
   "kv_connector": "OasisKVConnector",
-  "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
     "cache_mode": "mixed", "pcie_quant": "int8",
@@ -126,7 +125,6 @@ vllm serve Qwen/Qwen3-8B --no-enable-prefix-caching --kv-transfer-config '{
 # Gemma 4 / Gemma 3 multi-group SWA + full attention (SupportsHMA, verified on vLLM 0.34.0)
 vllm serve google/gemma-4-26B-A4B-it --no-enable-prefix-caching --kv-transfer-config '{
   "kv_connector": "OasisKVConnector",
-  "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
     "cache_mode": "nvme", "pcie_quant": "wht_int4",

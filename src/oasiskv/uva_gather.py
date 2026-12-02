@@ -6083,7 +6083,9 @@ def get_uva_extension() -> _UvaLibWrapper:
     if _UVA_LIB is not None:
         return _UVA_LIB
 
-    from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll
+    from ._cuda_ext_cache import build_or_load_cuda_so, load_verified_cuda_cdll, require_nvidia_cuda
+
+    require_nvidia_cuda("UVA gather CUDA extension")
 
     cc_major, cc_minor = torch.cuda.get_device_capability()
     arch = f"sm_{cc_major}{cc_minor}"

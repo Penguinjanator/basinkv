@@ -2,7 +2,7 @@
 
 **Target:** `sgl-project/sglang` @ `a3f0bff5babfe18d3862e134449cd8fd11fcb84a` (main, 2026-11-25 10:28 PT, "[Fix] kernel_plugins: ... (#53150)").
 **Design base:** Merged HiSparse path (PR #20343), extended from MLA/DSA to GQA/MHA, hybrid GDN/Mamba + full-attention, SWA, and Shared-KV models.
-**Installer:** [`apply_wiring.py`](apply_wiring.py) (`python3 integrations/sglang/apply_wiring.py <sglang-checkout> integrations/sglang`). It copies the four `integrations/sglang/` runtime modules into the SGLang checkout, applies exact-anchor hook edits, and fails loudly if upstream drifts. This document describes what that script does; when the two disagree, the script is authoritative and this file should be updated.
+**Installer:** [`apply_wiring.py`](apply_wiring.py) (`python3 integrations/sglang/apply_wiring.py <sglang-checkout> integrations/sglang`). It copies the four runtime modules from `src/oasiskv/integrations/sglang/` into the SGLang checkout (the optional second argument may name that directory; the legacy `integrations/sglang` argument is redirected there, because the files next to the script are repo-only import shims), applies exact-anchor hook edits, and fails loudly if upstream drifts. This document describes what that script does; when the two disagree, the script is authoritative and this file should be updated.
 
 For launch presets, the `--oasiskv-config` key reference, and user-facing setup, see [`README.md`](README.md), [`../README.md`](../README.md), and [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md).
 
@@ -34,10 +34,10 @@ Modern SGLang splits server arguments, KV pool construction, CUDA graph replay, 
 
 | In-tree path (`python/sglang/srt/`) | Source | Role |
 |---|---|---|
-| `mem_cache/oasiskv_memory_pool.py` | [`oasiskv_memory_pool.py`](oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, Shared-KV `layer_kv_source` aliasing, `OKVP1` prefix/session cache hooks |
-| `mem_cache/oasiskv_draft_ring.py` | [`oasiskv_draft_ring.py`](oasiskv_draft_ring.py) | Static ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP (`draft_ring_window` / `draft_ring_sink`) |
-| `managers/oasiskv_coordinator.py` | [`oasiskv_coordinator.py`](oasiskv_coordinator.py) | Prefill staging, tail rotation, `bg_stream` lookahead prefetch, release, spec commit, warmup reset, and `OKVP1` save/restore |
-| `layers/attention/oasiskv_backend.py` | [`oasiskv_backend.py`](oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, SWA delegation, `D = 512`, `logit_cap`, `sinks`, `rel_bias`, streaming/sparse prefill) |
+| `mem_cache/oasiskv_memory_pool.py` | [`oasiskv_memory_pool.py`](../../src/oasiskv/integrations/sglang/oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, Shared-KV `layer_kv_source` aliasing, `OKVP1` prefix/session cache hooks |
+| `mem_cache/oasiskv_draft_ring.py` | [`oasiskv_draft_ring.py`](../../src/oasiskv/integrations/sglang/oasiskv_draft_ring.py) | Static ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP (`draft_ring_window` / `draft_ring_sink`) |
+| `managers/oasiskv_coordinator.py` | [`oasiskv_coordinator.py`](../../src/oasiskv/integrations/sglang/oasiskv_coordinator.py) | Prefill staging, tail rotation, `bg_stream` lookahead prefetch, release, spec commit, warmup reset, and `OKVP1` save/restore |
+| `layers/attention/oasiskv_backend.py` | [`oasiskv_backend.py`](../../src/oasiskv/integrations/sglang/oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, SWA delegation, `D = 512`, `logit_cap`, `sinks`, `rel_bias`, streaming/sparse prefill) |
 
 ## Surgical Edits to Existing Files (in `python/sglang/srt/`)
 
