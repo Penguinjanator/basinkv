@@ -4061,6 +4061,306 @@ void test_shared_kv_layers() {
     std::printf("PASS\n");
 }
 
+void test_multi_slot_parallel() {
+    std::printf("[Test 16] Parallel multi-slot pool (lazy alloc, batched decode, gather, copy_slot, isolation, Shared-KV)... ");
+    std::fflush(stdout);
+
+    auto fill_random = [](std::vector<float>& vec, uint32_t seed, float scale) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-scale, scale);
+        for (float& x : vec) {
+            x = dist(rng);
+        }
+    };
+
+    auto make_cfg = [](bool shared_kv) {
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers = shared_kv ? 3 : 2;
+        cfg.n_head_q = 4;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 6;  // W = 16 -> 256 hot tokens
+        cfg.max_seq_len = 1024;
+        cfg.transfer_cap_c = 4;
+        cfg.quest_alpha = 1.0f;
+        cfg.kv_dtype = OasisGgmlDType::F16;
+        cfg.layout = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask = true;
+        if (shared_kv) {
+            cfg.layer_kv_source = {0, 1, 1};
+        }
+        return cfg;
+    };
+
+    // --- Part A: 4-slot parity vs 4 independent single-slot pools ---
+    {
+        const OasisGgmlConfig cfg = make_cfg(false);
+        const int32_t n_slots = 4;
+        const int32_t L = cfg.n_full_layers;
+        const int32_t H_q = cfg.n_head_q;
+        const int32_t H_kv = cfg.n_head_kv;
+        const int32_t D = cfg.head_dim;
+        const int32_t prompt_lens[4] = {160, 200, 144, 176};
+        const size_t kv_slice_bytes = static_cast<size_t>(cfg.hot_slab_bytes());
+        const size_t mask_slice_bytes = static_cast<size_t>(cfg.hot_kv_len()) * sizeof(uint16_t);
+
+        OasisGgmlMultiSlotPool mpool;
+        CHECK_OK(mpool.init(cfg, n_slots));
+        REQUIRE(mpool.n_slots() == n_slots, "n_slots mismatch");
+        REQUIRE(mpool.allocated_slot_count() == 1, "only slot 0 should be eagerly allocated");
+        REQUIRE(mpool.is_slot_allocated(0) && !mpool.is_slot_allocated(1) && !mpool.is_slot_allocated(2),
+                "unexpected eager slot allocation");
+
+        // Reference single-slot pools
+        OasisGgmlPool refs[4];
+        for (int32_t s = 0; s < n_slots; ++s) {
+            CHECK_OK(refs[s].init(cfg));
+        }
+
+        // Prefill each slot with distinct deterministic data
+        for (int32_t s = 0; s < n_slots; ++s) {
+            const int32_t plen = prompt_lens[s];
+            for (int32_t l = 0; l < L; ++l) {
+                std::vector<float> h_k(static_cast<size_t>(plen * H_kv * D));
+                std::vector<float> h_v(static_cast<size_t>(plen * H_kv * D));
+                std::vector<float> h_q(static_cast<size_t>(H_q * D));
+                fill_random(h_k, 1000u + static_cast<uint32_t>(s * 31 + l * 7), 0.7f);
+                fill_random(h_v, 2000u + static_cast<uint32_t>(s * 31 + l * 7), 0.7f);
+                fill_random(h_q, 3000u + static_cast<uint32_t>(s * 31 + l * 7), 0.7f);
+
+                float* d_k = nullptr;
+                float* d_v = nullptr;
+                float* d_q = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
+                CHECK_CUDA(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
+                CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+                CHECK_CUDA(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                CHECK_OK(mpool.append_prefill_chunk_slot_f32(s, l, d_k, d_v, 0, plen, OasisGgmlLayout::GGML_NHD));
+                CHECK_OK(mpool.submit_lookahead_slot_f32(s, l, d_q, nullptr, 8));
+                CHECK_OK(refs[s].append_prefill_chunk_f32(l, d_k, d_v, 0, plen, OasisGgmlLayout::GGML_NHD));
+                CHECK_OK(refs[s].submit_lookahead_f32(l, d_q, nullptr, 8));
+
+                CHECK_CUDA(cudaFree(d_k));
+                CHECK_CUDA(cudaFree(d_v));
+                CHECK_CUDA(cudaFree(d_q));
+            }
+        }
+        REQUIRE(mpool.allocated_slot_count() == n_slots, "all 4 slots should now be allocated");
+
+        // Duplicate slot_id must fail closed
+        {
+            const int32_t dup_ids[2] = {1, 1};
+            const int32_t dup_pos[2] = {prompt_lens[1], prompt_lens[1]};
+            float* d_tmp = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_tmp, static_cast<size_t>(2 * H_kv * D) * sizeof(float)));
+            REQUIRE(mpool.decode_append_batch_f32(0, dup_ids, dup_pos, 2, d_tmp, d_tmp, nullptr, nullptr, nullptr, nullptr) ==
+                    OasisGgmlStatus::INVALID_ARGUMENT,
+                    "duplicate slot_id must return INVALID_ARGUMENT");
+            CHECK_CUDA(cudaFree(d_tmp));
+        }
+
+        // Run 20 contiguous 4-slot batched decode steps and compare bit-for-bit against refs[0..3]
+        int32_t cur_pos[4] = {prompt_lens[0], prompt_lens[1], prompt_lens[2], prompt_lens[3]};
+        float* d_kb = nullptr;
+        float* d_vb = nullptr;
+        float* d_qb = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_kb, static_cast<size_t>(n_slots * H_kv * D) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_vb, static_cast<size_t>(n_slots * H_kv * D) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_qb, static_cast<size_t>(n_slots * H_q * D) * sizeof(float)));
+
+        for (int32_t step = 0; step < 20; ++step) {
+            const int32_t slot_ids[4] = {0, 1, 2, 3};
+            for (int32_t l = 0; l < L; ++l) {
+                std::vector<float> h_kb(static_cast<size_t>(n_slots * H_kv * D));
+                std::vector<float> h_vb(static_cast<size_t>(n_slots * H_kv * D));
+                std::vector<float> h_qb(static_cast<size_t>(n_slots * H_q * D));
+                fill_random(h_kb, 5000u + static_cast<uint32_t>(step * 17 + l), 0.6f);
+                fill_random(h_vb, 6000u + static_cast<uint32_t>(step * 17 + l), 0.6f);
+                fill_random(h_qb, 7000u + static_cast<uint32_t>(step * 17 + l), 0.6f);
+                CHECK_CUDA(cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_vb, h_vb.data(), h_vb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_qb, h_qb.data(), h_qb.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                CHECK_OK(mpool.decode_append_batch_f32(
+                    l, slot_ids, cur_pos, n_slots, d_kb, d_vb, nullptr, nullptr, nullptr, nullptr));
+                CHECK_OK(mpool.decode_lookahead_batch_f32(l, slot_ids, n_slots, d_qb));
+
+                for (int32_t s = 0; s < n_slots; ++s) {
+                    CHECK_OK(refs[s].wait_layer_ready(l));
+                    CHECK_OK(refs[s].append_decode_token_f32(
+                        l, d_kb + static_cast<size_t>(s * H_kv * D), d_vb + static_cast<size_t>(s * H_kv * D), cur_pos[s]));
+                    CHECK_OK(refs[s].submit_lookahead_f32(l, d_qb + static_cast<size_t>(s * H_q * D)));
+                }
+            }
+            for (int32_t s = 0; s < n_slots; ++s) cur_pos[s]++;
+        }
+
+        CHECK_OK(mpool.sync_background());
+        for (int32_t s = 0; s < n_slots; ++s) CHECK_OK(refs[s].sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // Verify stacked hot slabs + masks match each independent reference pool byte-for-byte
+        std::vector<uint8_t> got_k(kv_slice_bytes), ref_k(kv_slice_bytes);
+        std::vector<uint8_t> got_v(kv_slice_bytes), ref_v(kv_slice_bytes);
+        std::vector<uint8_t> got_m(mask_slice_bytes), ref_m(mask_slice_bytes);
+        for (int32_t l = 0; l < L; ++l) {
+            OasisGgmlHotKvView mv{};
+            CHECK_OK(mpool.get_hot_kv_ptrs(l, &mv));
+            REQUIRE(mv.ne[3] == n_slots && mv.mask_ne[3] == n_slots, "stacked hot view ne[3] mismatch");
+            for (int32_t s = 0; s < n_slots; ++s) {
+                OasisGgmlHotKvView rv{};
+                CHECK_OK(refs[s].get_hot_kv_ptrs(l, &rv));
+                CHECK_CUDA(cudaMemcpy(got_k.data(), static_cast<const uint8_t*>(mv.k_data) + static_cast<size_t>(s) * kv_slice_bytes, kv_slice_bytes, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ref_k.data(), rv.k_data, kv_slice_bytes, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(got_v.data(), static_cast<const uint8_t*>(mv.v_data) + static_cast<size_t>(s) * kv_slice_bytes, kv_slice_bytes, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ref_v.data(), rv.v_data, kv_slice_bytes, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(got_m.data(), static_cast<const uint8_t*>(mv.mask_f16_data) + static_cast<size_t>(s) * mask_slice_bytes, mask_slice_bytes, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(ref_m.data(), rv.mask_f16_data, mask_slice_bytes, cudaMemcpyDeviceToHost));
+                REQUIRE(got_k == ref_k, "multi-slot hot_k differs from single-slot reference");
+                REQUIRE(got_v == ref_v, "multi-slot hot_v differs from single-slot reference");
+                REQUIRE(got_m == ref_m, "multi-slot mask differs from single-slot reference");
+            }
+        }
+
+        // Non-contiguous gather batch {0, 2}
+        void* gk = nullptr;
+        void* gv = nullptr;
+        void* gm = nullptr;
+        int32_t* gr = nullptr;
+        size_t gkv_b = 0, gm_b = 0, gr_b = 0;
+        CHECK_OK(mpool.ensure_decode_gather(&gk, &gv, &gm, &gr, &gkv_b, &gm_b, &gr_b));
+        {
+            const int32_t nc_ids[2] = {0, 2};
+            const int32_t nc_pos[2] = {cur_pos[0], cur_pos[2]};
+            for (int32_t l = 0; l < L; ++l) {
+                std::vector<float> h_kb(static_cast<size_t>(2 * H_kv * D));
+                std::vector<float> h_vb(static_cast<size_t>(2 * H_kv * D));
+                fill_random(h_kb, 8100u + static_cast<uint32_t>(l), 0.5f);
+                fill_random(h_vb, 8200u + static_cast<uint32_t>(l), 0.5f);
+                CHECK_CUDA(cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_vb, h_vb.data(), h_vb.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                CHECK_OK(mpool.decode_append_batch_f32(l, nc_ids, nc_pos, 2, d_kb, d_vb, gk, gv, gm, nullptr));
+                CHECK_OK(refs[0].wait_layer_ready(l));
+                CHECK_OK(refs[0].append_decode_token_f32(l, d_kb, d_vb, nc_pos[0]));
+                CHECK_OK(refs[2].wait_layer_ready(l));
+                CHECK_OK(refs[2].append_decode_token_f32(l, d_kb + H_kv * D, d_vb + H_kv * D, nc_pos[1]));
+                CHECK_CUDA(cudaDeviceSynchronize());
+
+                for (int32_t bi = 0; bi < 2; ++bi) {
+                    const int32_t sid = nc_ids[bi];
+                    OasisGgmlHotKvView rv{};
+                    CHECK_OK(refs[sid].get_hot_kv_ptrs(l, &rv));
+                    CHECK_CUDA(cudaMemcpy(got_k.data(), static_cast<const uint8_t*>(gk) + static_cast<size_t>(bi) * kv_slice_bytes, kv_slice_bytes, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(ref_k.data(), rv.k_data, kv_slice_bytes, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(got_m.data(), static_cast<const uint8_t*>(gm) + static_cast<size_t>(bi) * mask_slice_bytes, mask_slice_bytes, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(ref_m.data(), rv.mask_f16_data, mask_slice_bytes, cudaMemcpyDeviceToHost));
+                    REQUIRE(got_k == ref_k, "non-contiguous gather hot_k mismatch");
+                    REQUIRE(got_m == ref_m, "non-contiguous gather mask mismatch");
+                }
+            }
+            cur_pos[0]++;
+            cur_pos[2]++;
+        }
+
+        // Isolation test: reset slot 1 and truncate slot 2 while verifying slots 0 & 3 are untouched
+        CHECK_OK(mpool.reset_slot(1));
+        CHECK_OK(mpool.truncate_slot(2, 100));
+        CHECK_OK(refs[2].truncate_all(100));
+        REQUIRE(mpool.slot_pool(1)->layer_state(0).seq_len == 0, "reset_slot(1) failed");
+        REQUIRE(mpool.slot_pool(2)->layer_state(0).seq_len == 100, "truncate_slot(2) failed");
+        REQUIRE(mpool.slot_pool(0)->layer_state(0).seq_len == cur_pos[0], "slot 0 disturbed by sibling reset/truncate");
+        REQUIRE(mpool.slot_pool(3)->layer_state(0).seq_len == cur_pos[3], "slot 3 disturbed by sibling reset/truncate");
+
+        // copy_slot(0 -> 3 full) and copy_slot(0 -> 1 prefix 90)
+        CHECK_OK(mpool.copy_slot(0, 3, -1));
+        CHECK_OK(mpool.copy_slot(0, 1, 90));
+        REQUIRE(mpool.slot_pool(3)->layer_state(0).seq_len == cur_pos[0], "copy_slot full seq_len mismatch");
+        REQUIRE(mpool.slot_pool(1)->layer_state(0).seq_len == 90, "copy_slot prefix seq_len mismatch");
+        for (int32_t l = 0; l < L; ++l) {
+            OasisGgmlHotKvView mv{};
+            CHECK_OK(mpool.get_hot_kv_ptrs(l, &mv));
+            CHECK_CUDA(cudaMemcpy(ref_k.data(), static_cast<const uint8_t*>(mv.k_data), kv_slice_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_k.data(), static_cast<const uint8_t*>(mv.k_data) + 3u * kv_slice_bytes, kv_slice_bytes, cudaMemcpyDeviceToHost));
+            REQUIRE(got_k == ref_k, "copy_slot(0 -> 3) hot_k differs");
+        }
+
+        // Per-slot OKVS1 export/import: export slot 0 -> import into slot 1, leaving slot 2 untouched
+        std::vector<uint8_t> slot0_blob;
+        CHECK_OK(mpool.export_slot_state(0, slot0_blob));
+        CHECK_OK(mpool.import_slot_state(1, slot0_blob.data(), slot0_blob.size()));
+        REQUIRE(mpool.slot_pool(1)->layer_state(0).seq_len == cur_pos[0], "import_slot_state seq_len mismatch");
+        REQUIRE(mpool.slot_pool(2)->layer_state(0).seq_len == 100, "import_slot_state disturbed slot 2");
+
+        CHECK_CUDA(cudaFree(d_kb));
+        CHECK_CUDA(cudaFree(d_vb));
+        CHECK_CUDA(cudaFree(d_qb));
+        for (int32_t s = 0; s < n_slots; ++s) refs[s].destroy();
+        mpool.destroy();
+    }
+
+    // --- Part B: Shared-KV + multi-slot (`layer_kv_source = {0, 1, 1}`, 3 slots) ---
+    {
+        const OasisGgmlConfig cfg = make_cfg(true);
+        const int32_t H_kv = cfg.n_head_kv;
+        const int32_t H_q = cfg.n_head_q;
+        const int32_t D = cfg.head_dim;
+
+        OasisGgmlMultiSlotPool mpool;
+        CHECK_OK(mpool.init(cfg, 3));
+
+        const int32_t plen = 144;
+        std::vector<float> h_k(static_cast<size_t>(plen * H_kv * D));
+        std::vector<float> h_v(static_cast<size_t>(plen * H_kv * D));
+        fill_random(h_k, 9101u, 0.5f);
+        fill_random(h_v, 9102u, 0.5f);
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, static_cast<size_t>(3 * H_q * D) * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(0, 0, d_k, d_v, 0, plen, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(0, 1, d_k, d_v, 0, plen, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(0, 2, nullptr, nullptr, 0, plen, OasisGgmlLayout::GGML_NHD));
+
+        // Clone slot 0 -> slot 1 (full) and slot 2 (prefix 100) with Shared-KV
+        CHECK_OK(mpool.copy_slot(0, 1, -1));
+        CHECK_OK(mpool.copy_slot(0, 2, 100));
+        REQUIRE(mpool.slot_pool(1)->layer_state(2).seq_len == plen, "Shared-KV copy_slot full failed");
+        REQUIRE(mpool.slot_pool(2)->layer_state(2).seq_len == 100, "Shared-KV copy_slot prefix failed");
+
+        // Batched decode across all 3 slots including shared layer 2
+        const int32_t ids[3] = {0, 1, 2};
+        const int32_t pos[3] = {plen, plen, 100};
+        CHECK_OK(mpool.decode_append_batch_f32(0, ids, pos, 3, d_k, d_v, nullptr, nullptr, nullptr, nullptr));
+        CHECK_OK(mpool.decode_append_batch_f32(1, ids, pos, 3, d_k, d_v, nullptr, nullptr, nullptr, nullptr));
+        CHECK_OK(mpool.decode_append_batch_f32(2, ids, pos, 3, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr));
+        CHECK_OK(mpool.decode_lookahead_batch_f32(0, ids, 3, d_q));
+        CHECK_OK(mpool.decode_lookahead_batch_f32(1, ids, 3, d_q));
+        CHECK_OK(mpool.decode_lookahead_batch_f32(2, ids, 3, d_q));
+        CHECK_OK(mpool.sync_background());
+        REQUIRE(mpool.slot_pool(0)->layer_state(2).seq_len == plen + 1, "Shared-KV slot 0 decode seq_len mismatch");
+        REQUIRE(mpool.slot_pool(2)->layer_state(2).seq_len == 101, "Shared-KV slot 2 decode seq_len mismatch");
+
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_q));
+        mpool.destroy();
+    }
+
+    std::printf("PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4091,6 +4391,7 @@ int main() {
     test_two_group_head_aware_ring_skip();
     test_broad_model_support_d512_and_rel_pos();
     test_shared_kv_layers();
+    test_multi_slot_parallel();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

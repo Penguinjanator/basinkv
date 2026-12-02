@@ -5392,6 +5392,42 @@ inline bool validate_config(const OasisGgmlConfig& cfg, std::string& err) {
             }
         }
     }
+    const bool any_ext = !cfg.external_hot_k.empty() ||
+                         !cfg.external_hot_v.empty() ||
+                         !cfg.external_attn_mask_f16.empty() ||
+                         !cfg.external_hot_rel_pos.empty();
+    if (any_ext) {
+        if (static_cast<int32_t>(cfg.external_hot_k.size()) != cfg.n_full_layers ||
+            static_cast<int32_t>(cfg.external_hot_v.size()) != cfg.n_full_layers) {
+            err = "external_hot_k and external_hot_v must have length n_full_layers when provided";
+            return false;
+        }
+        if (cfg.enable_mask &&
+            static_cast<int32_t>(cfg.external_attn_mask_f16.size()) != cfg.n_full_layers) {
+            err = "external_attn_mask_f16 must have length n_full_layers when enable_mask is true";
+            return false;
+        }
+        if (cfg.n_relative_extent > 0 &&
+            static_cast<int32_t>(cfg.external_hot_rel_pos.size()) != cfg.n_full_layers) {
+            err = "external_hot_rel_pos must have length n_full_layers when n_relative_extent > 0";
+            return false;
+        }
+        for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+            const size_t idx = static_cast<size_t>(l);
+            if (cfg.external_hot_k[idx] == nullptr || cfg.external_hot_v[idx] == nullptr) {
+                err = "external_hot_k and external_hot_v entries must be non-null";
+                return false;
+            }
+            if (cfg.enable_mask && cfg.external_attn_mask_f16[idx] == nullptr) {
+                err = "external_attn_mask_f16 entries must be non-null when enable_mask is true";
+                return false;
+            }
+            if (cfg.n_relative_extent > 0 && cfg.external_hot_rel_pos[idx] == nullptr) {
+                err = "external_hot_rel_pos entries must be non-null when n_relative_extent > 0";
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -5526,6 +5562,7 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
     if (cfg_.rope_dim < 0) {
         cfg_.rope_dim = cfg_.head_dim;
     }
+    owns_hot_slabs_ = cfg_.external_hot_k.empty();
 
     // Create dedicated non-blocking background stream and capture-join event for async lookahead
     err = cudaStreamCreateWithFlags(&bg_stream_, cudaStreamNonBlocking);
@@ -5813,10 +5850,22 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
                 alloc_gpu(reinterpret_cast<void**>(&st.tail_k_min), tail_bytes, "cudaMalloc(tail_k_min)") &&
                 alloc_gpu(reinterpret_cast<void**>(&st.tail_k_max), tail_bytes, "cudaMalloc(tail_k_max)");
         }
-        if (!alloc_gpu(&st.hot_k, hot_bytes, "cudaMalloc(hot_k)") ||
-            !alloc_gpu(&st.hot_v, hot_bytes, "cudaMalloc(hot_v)") ||
-            (cfg_.enable_mask && !alloc_gpu(&st.attn_mask_f16, mask_bytes, "cudaMalloc(attn_mask_f16)")) ||
-            (cfg_.n_relative_extent > 0 && !alloc_gpu(reinterpret_cast<void**>(&st.hot_rel_pos), rel_pos_bytes, "cudaMalloc(hot_rel_pos)")) ||
+        bool hot_ok = false;
+        if (!owns_hot_slabs_) {
+            const size_t idx = static_cast<size_t>(l);
+            st.hot_k = cfg_.external_hot_k[idx];
+            st.hot_v = cfg_.external_hot_v[idx];
+            st.attn_mask_f16 = cfg_.enable_mask ? cfg_.external_attn_mask_f16[idx] : nullptr;
+            st.hot_rel_pos = (cfg_.n_relative_extent > 0) ? cfg_.external_hot_rel_pos[idx] : nullptr;
+            hot_ok = true;
+        } else {
+            hot_ok =
+                alloc_gpu(&st.hot_k, hot_bytes, "cudaMalloc(hot_k)") &&
+                alloc_gpu(&st.hot_v, hot_bytes, "cudaMalloc(hot_v)") &&
+                (!cfg_.enable_mask || alloc_gpu(&st.attn_mask_f16, mask_bytes, "cudaMalloc(attn_mask_f16)")) &&
+                (cfg_.n_relative_extent <= 0 || alloc_gpu(reinterpret_cast<void**>(&st.hot_rel_pos), rel_pos_bytes, "cudaMalloc(hot_rel_pos)"));
+        }
+        if (!hot_ok ||
             !idx_ok ||
             !alloc_gpu(reinterpret_cast<void**>(&st.d_seq_len), sizeof(int32_t), "cudaMalloc(d_seq_len)") ||
             !alloc_gpu(reinterpret_cast<void**>(&st.d_step), sizeof(int64_t), "cudaMalloc(d_step)") ||
@@ -5887,10 +5936,12 @@ void OasisGgmlPool::destroy() {
         const bool owns_backing = (st.kv_source_layer < 0 || st.kv_source_layer == l);
         if (st.q_ready_event) cudaEventDestroy(st.q_ready_event);
         if (st.ready_event) cudaEventDestroy(st.ready_event);
-        if (st.hot_k) cudaFree(st.hot_k);
-        if (st.hot_v) cudaFree(st.hot_v);
-        if (st.attn_mask_f16) cudaFree(st.attn_mask_f16);
-        if (st.hot_rel_pos) cudaFree(st.hot_rel_pos);
+        if (owns_hot_slabs_) {
+            if (st.hot_k) cudaFree(st.hot_k);
+            if (st.hot_v) cudaFree(st.hot_v);
+            if (st.attn_mask_f16) cudaFree(st.attn_mask_f16);
+            if (st.hot_rel_pos) cudaFree(st.hot_rel_pos);
+        }
         if (owns_backing) {
             if (st.host_k_i8) cudaFreeHost(st.host_k_i8);
             if (st.host_v_i8) cudaFreeHost(st.host_v_i8);
@@ -5971,6 +6022,7 @@ void OasisGgmlPool::destroy() {
     free_gpu_ptr(stage_tile_v_scale_);
     prefill_tile_blocks_ = 0;
     use_uva_ = true;
+    owns_hot_slabs_ = true;
     bg_capture_stream_.store(kNoCaptureStream, std::memory_order_release);
 
     if (capture_join_event_) {
@@ -6398,8 +6450,59 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
     std::vector<int32_t> slot_to_blk_ret, slot_to_blk_loc;
     build_head_slot_maps(cfg_, final_n_blks, new_last_blk, slot_to_blk_ret, slot_to_blk_loc);
 
+    // Snapshot previous per-head resident sparse blocks BEFORE clearing gpu_to_cpu so
+    // suffix rollbacks (e.g., llama-server exact prefix reuse + 1-token re-eval) keep
+    // already-retrieved sparse blocks hot in the GPU slab immediately on token 0!
+    std::vector<int32_t> old_g2c(static_cast<size_t>(H_kv) * W, -1);
+    cudaError_t err = cudaMemcpyAsync(
+        old_g2c.data(), st.gpu_to_cpu, old_g2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream);
+    if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(truncate_old_g2c)");
+    err = cudaStreamSynchronize(main_stream);
+    if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamSynchronize(truncate_old_g2c)");
+
+    const int32_t ring_cap = cfg_.local_blocks - 1;
+    const int32_t ring_start_blk = std::max<int32_t>(cfg_.sink_blocks, new_last_blk - ring_cap);
+
+    std::vector<int32_t> h_g2c(static_cast<size_t>(H_kv) * W, -1);
+    for (int32_t h = 0; h < H_kv; ++h) {
+        int32_t* dst_row = h_g2c.data() + static_cast<size_t>(h) * W;
+        if (!is_retrieval_head(st.retrieval_head_mask, h)) {
+            std::memcpy(dst_row, slot_to_blk_loc.data(), static_cast<size_t>(W) * sizeof(int32_t));
+            continue;
+        }
+        std::memcpy(dst_row, slot_to_blk_ret.data(), static_cast<size_t>(W) * sizeof(int32_t));
+        const int32_t elig_count = ring_start_blk - cfg_.sink_blocks;
+        if (cfg_.sparse_blocks > 0 && elig_count > cfg_.sparse_blocks) {
+            // Sparse regime: preserve valid previously retrieved blocks in [sink_blocks, ring_start_blk),
+            // then fill remaining sparse slots with the most recent eligible blocks (preserving uniform occupancy).
+            const int32_t s_begin = cfg_.sink_blocks;
+            const int32_t s_end   = cfg_.local_slot_start();
+            std::vector<int32_t> kept;
+            kept.reserve(static_cast<size_t>(cfg_.sparse_blocks));
+            const int32_t* prev_row = old_g2c.data() + static_cast<size_t>(h) * W;
+            for (int32_t s = s_begin; s < s_end; ++s) {
+                const int32_t b = prev_row[s];
+                if (b >= cfg_.sink_blocks && b < ring_start_blk &&
+                    std::find(kept.begin(), kept.end(), b) == kept.end()) {
+                    kept.push_back(b);
+                }
+            }
+            for (int32_t b = ring_start_blk - 1;
+                 b >= cfg_.sink_blocks && static_cast<int32_t>(kept.size()) < cfg_.sparse_blocks;
+                 --b) {
+                if (std::find(kept.begin(), kept.end(), b) == kept.end()) {
+                    kept.push_back(b);
+                }
+            }
+            for (int32_t s = s_begin; s < s_end; ++s) {
+                const int32_t ki = s - s_begin;
+                dst_row[s] = (ki < static_cast<int32_t>(kept.size())) ? kept[static_cast<size_t>(ki)] : -1;
+            }
+        }
+    }
+
     // Clear hot slab and rebuild gpu_to_cpu / cpu_to_gpu / last_selected_step
-    cudaError_t err = cudaMemsetAsync(st.hot_k, 0, static_cast<size_t>(cfg_.hot_slab_bytes()), main_stream);
+    err = cudaMemsetAsync(st.hot_k, 0, static_cast<size_t>(cfg_.hot_slab_bytes()), main_stream);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaMemsetAsync(truncate_hot_k)");
     err = cudaMemsetAsync(st.hot_v, 0, static_cast<size_t>(cfg_.hot_slab_bytes()), main_stream);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaMemsetAsync(truncate_hot_v)");
@@ -6407,13 +6510,6 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
     if (err != cudaSuccess) return set_cuda_error(err, "cudaMemsetAsync(truncate_lrs)");
     launch_fill_i32(st.cpu_to_gpu, static_cast<int64_t>(H_kv) * M, -1, main_stream);
 
-    std::vector<int32_t> h_g2c(static_cast<size_t>(H_kv) * W);
-    for (int32_t h = 0; h < H_kv; ++h) {
-        const auto& row_map = is_retrieval_head(st.retrieval_head_mask, h)
-            ? slot_to_blk_ret
-            : slot_to_blk_loc;
-        std::memcpy(h_g2c.data() + static_cast<size_t>(h) * W, row_map.data(), static_cast<size_t>(W) * sizeof(int32_t));
-    }
     err = cudaMemcpyAsync(st.gpu_to_cpu, h_g2c.data(), h_g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(truncate_g2c)");
     // Ensure pageable h_g2c is consumed before leaving scope
@@ -6445,11 +6541,9 @@ OasisGgmlStatus OasisGgmlPool::truncate_layer(
         std::vector<ReseedTask> tasks;
         tasks.reserve(static_cast<size_t>(H_kv) * W);
         for (int32_t h = 0; h < H_kv; ++h) {
-            const auto& row_map = is_retrieval_head(st.retrieval_head_mask, h)
-                ? slot_to_blk_ret
-                : slot_to_blk_loc;
+            const int32_t* row_map = h_g2c.data() + static_cast<size_t>(h) * W;
             for (int32_t s = 0; s < W; ++s) {
-                int32_t b = row_map[static_cast<size_t>(s)];
+                int32_t b = row_map[s];
                 if (b >= 0 && b < M) {
                     tasks.push_back({h, s, b});
                 }
@@ -6584,7 +6678,7 @@ namespace {
 
 struct Okvs1Header {
     char     magic[8];       // "OKVS1\0\0\0"
-    uint32_t version;        // 2 (includes wht_seed + rope_dim validation)
+    uint32_t version;        // 2 (standard) or 3 (Shared-KV layer_kv_source table)
     int32_t  n_full_layers;
     int32_t  n_head_kv;
     int32_t  head_dim;
@@ -9069,6 +9163,946 @@ OasisGgmlStatus OasisGgmlPool::get_hot_kv_ptrs(
         for (int i = 0; i < 4; ++i) {
             out_view->rel_pos_ne[i] = 0;
             out_view->rel_pos_nb[i] = 0;
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisGgmlPool::copy_from(
+    OasisGgmlPool& src,
+    int32_t max_copy_len,
+    cudaStream_t main_stream
+) {
+    if (!initialized_ || !src.initialized_) {
+        last_error_ = "copy_from: pool not initialized";
+        return OasisGgmlStatus::NOT_INITIALIZED;
+    }
+    if (&src == this) {
+        if (max_copy_len >= 0) {
+            return truncate_all(max_copy_len, main_stream);
+        }
+        return OasisGgmlStatus::OK;
+    }
+    const auto& scfg = src.cfg_;
+    if (cfg_.n_full_layers != scfg.n_full_layers ||
+        cfg_.n_head_q != scfg.n_head_q ||
+        cfg_.n_head_kv != scfg.n_head_kv ||
+        cfg_.head_dim != scfg.head_dim ||
+        cfg_.block_size != scfg.block_size ||
+        cfg_.sink_blocks != scfg.sink_blocks ||
+        cfg_.sparse_blocks != scfg.sparse_blocks ||
+        cfg_.local_blocks != scfg.local_blocks ||
+        cfg_.max_seq_len != scfg.max_seq_len ||
+        cfg_.index_mode != scfg.index_mode ||
+        cfg_.host_quant != scfg.host_quant ||
+        cfg_.kv_dtype != scfg.kv_dtype ||
+        cfg_.layout != scfg.layout ||
+        cfg_.enable_mask != scfg.enable_mask ||
+        cfg_.mask_n_q_pad != scfg.mask_n_q_pad ||
+        cfg_.n_relative_extent != scfg.n_relative_extent ||
+        cfg_.rope_dim != scfg.rope_dim ||
+        cfg_.wht_seed != scfg.wht_seed ||
+        cfg_.has_per_head_mask() != scfg.has_per_head_mask() ||
+        cfg_.layer_retrieval_head_masks != scfg.layer_retrieval_head_masks ||
+        cfg_.local_only_window != scfg.local_only_window ||
+        cfg_.device_id != scfg.device_id ||
+        cfg_.layer_kv_source != scfg.layer_kv_source) {
+        last_error_ = "copy_from: incompatible OasisGgmlConfig between source and destination pools";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(copy_from)");
+
+    // Drain background lookahead and host scalar mirrors on both pools before cloning.
+    OasisGgmlStatus st = src.sync_background();
+    if (st != OasisGgmlStatus::OK) {
+        last_error_ = "copy_from(src.sync_background): " + src.last_error();
+        return st;
+    }
+    st = src.sync_host_state(main_stream);
+    if (st != OasisGgmlStatus::OK) {
+        last_error_ = "copy_from(src.sync_host_state): " + src.last_error();
+        return st;
+    }
+    st = sync_background();
+    if (st != OasisGgmlStatus::OK) return st;
+    st = sync_host_state(main_stream);
+    if (st != OasisGgmlStatus::OK) return st;
+
+    // Ensure all prior GPU UVA writes to src's pinned host tier are visible on CPU.
+    cudaError_t err = (main_stream == nullptr) ? cudaDeviceSynchronize() : cudaStreamSynchronize(main_stream);
+    if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamSynchronize(copy_from_pre)");
+
+    if (max_copy_len == 0) {
+        return reset_all(main_stream);
+    }
+
+    const int64_t H_kv = cfg_.n_head_kv;
+    const int64_t D = cfg_.head_dim;
+    const int64_t B = cfg_.block_size;
+    const int64_t W = cfg_.resident_blocks();
+    const int64_t M = cfg_.max_blocks();
+    const int64_t HK_DIM = cfg_.host_kv_dim();
+    const bool is_sphere = (cfg_.index_mode == OasisIndexMode::SPHERE_INT4);
+    const size_t hot_bytes = static_cast<size_t>(cfg_.hot_slab_bytes());
+    const size_t mask_bytes = static_cast<size_t>(cfg_.mask_head_count() * cfg_.mask_n_q_pad * W * B) * sizeof(uint16_t);
+    const size_t rel_pos_bytes = static_cast<size_t>(W * B) * sizeof(int32_t);
+    const size_t tail_bytes = static_cast<size_t>(H_kv * D) * sizeof(float);
+
+    bool need_truncate = false;
+    for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
+        const auto& src_st = src.layers_[static_cast<size_t>(l)];
+        auto& dst_st = layers_[static_cast<size_t>(l)];
+
+        if (src_st.seq_len <= 0) {
+            st = reset_layer(l, main_stream);
+            if (st != OasisGgmlStatus::OK) return st;
+            continue;
+        }
+        if (max_copy_len > 0 && max_copy_len < src_st.seq_len) {
+            need_truncate = true;
+        }
+
+        // Copy owner layer host KV + GPU index only for populated flushed blocks [0 .. fb).
+        if (dst_st.kv_source_layer == l) {
+            const int32_t fb = std::max<int32_t>(0, std::min<int32_t>(src_st.flushed_blks, static_cast<int32_t>(M)));
+            if (fb > 0) {
+                const size_t head_kv_stride = static_cast<size_t>(M * B * HK_DIM);
+                const size_t copy_kv_bytes = static_cast<size_t>(fb) * static_cast<size_t>(B * HK_DIM);
+                const size_t head_sc_stride = static_cast<size_t>(M * B);
+                const size_t copy_sc_bytes = static_cast<size_t>(fb) * static_cast<size_t>(B) * sizeof(float);
+                for (int64_t h = 0; h < H_kv; ++h) {
+                    const size_t kv_off = static_cast<size_t>(h) * head_kv_stride;
+                    const size_t sc_off = static_cast<size_t>(h) * head_sc_stride;
+                    std::memcpy(dst_st.host_k_i8 + kv_off, src_st.host_k_i8 + kv_off, copy_kv_bytes);
+                    std::memcpy(dst_st.host_v_i8 + kv_off, src_st.host_v_i8 + kv_off, copy_kv_bytes);
+                    std::memcpy(dst_st.host_k_scale + sc_off, src_st.host_k_scale + sc_off, copy_sc_bytes);
+                    std::memcpy(dst_st.host_v_scale + sc_off, src_st.host_v_scale + sc_off, copy_sc_bytes);
+
+                    if (is_sphere) {
+                        const size_t sp_stride = static_cast<size_t>(M * (D / 2));
+                        const size_t sp_copy = static_cast<size_t>(fb) * static_cast<size_t>(D / 2);
+                        const size_t sc_idx_stride = static_cast<size_t>(M);
+                        const size_t sc_idx_copy = static_cast<size_t>(fb) * sizeof(float);
+                        const size_t rad_stride = static_cast<size_t>(M * 2) * sizeof(uint16_t);
+                        const size_t rad_copy = static_cast<size_t>(fb * 2) * sizeof(uint16_t);
+                        err = cudaMemcpyAsync(
+                            dst_st.sphere_packed + static_cast<size_t>(h) * sp_stride,
+                            src_st.sphere_packed + static_cast<size_t>(h) * sp_stride,
+                            sp_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_sphere_packed)");
+                        err = cudaMemcpyAsync(
+                            dst_st.sphere_scale + static_cast<size_t>(h) * sc_idx_stride,
+                            src_st.sphere_scale + static_cast<size_t>(h) * sc_idx_stride,
+                            sc_idx_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_sphere_scale)");
+                        err = cudaMemcpyAsync(
+                            static_cast<uint8_t*>(dst_st.sphere_radii) + static_cast<size_t>(h) * rad_stride,
+                            static_cast<const uint8_t*>(src_st.sphere_radii) + static_cast<size_t>(h) * rad_stride,
+                            rad_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_sphere_radii)");
+                    } else {
+                        const size_t idx_stride = static_cast<size_t>(M * D);
+                        const size_t idx_copy = static_cast<size_t>(fb) * static_cast<size_t>(D);
+                        const size_t sc_idx_stride = static_cast<size_t>(M);
+                        const size_t sc_idx_copy = static_cast<size_t>(fb) * sizeof(float);
+                        err = cudaMemcpyAsync(
+                            dst_st.idx_k_min + static_cast<size_t>(h) * idx_stride,
+                            src_st.idx_k_min + static_cast<size_t>(h) * idx_stride,
+                            idx_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_idx_k_min)");
+                        err = cudaMemcpyAsync(
+                            dst_st.idx_k_max + static_cast<size_t>(h) * idx_stride,
+                            src_st.idx_k_max + static_cast<size_t>(h) * idx_stride,
+                            idx_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_idx_k_max)");
+                        err = cudaMemcpyAsync(
+                            dst_st.idx_k_min_scale + static_cast<size_t>(h) * sc_idx_stride,
+                            src_st.idx_k_min_scale + static_cast<size_t>(h) * sc_idx_stride,
+                            sc_idx_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_idx_k_min_scale)");
+                        err = cudaMemcpyAsync(
+                            dst_st.idx_k_max_scale + static_cast<size_t>(h) * sc_idx_stride,
+                            src_st.idx_k_max_scale + static_cast<size_t>(h) * sc_idx_stride,
+                            sc_idx_copy, cudaMemcpyDeviceToDevice, main_stream);
+                        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_idx_k_max_scale)");
+                    }
+                }
+            }
+            if (!is_sphere) {
+                err = cudaMemcpyAsync(dst_st.tail_k_min, src_st.tail_k_min, tail_bytes, cudaMemcpyDeviceToDevice, main_stream);
+                if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_tail_k_min)");
+                err = cudaMemcpyAsync(dst_st.tail_k_max, src_st.tail_k_max, tail_bytes, cudaMemcpyDeviceToDevice, main_stream);
+                if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_tail_k_max)");
+            }
+        }
+
+        // Copy hot slabs, masks, page tables, and device scalars for all layers (owner and shared).
+        err = cudaMemcpyAsync(dst_st.hot_k, src_st.hot_k, hot_bytes, cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_hot_k)");
+        err = cudaMemcpyAsync(dst_st.hot_v, src_st.hot_v, hot_bytes, cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_hot_v)");
+        if (cfg_.enable_mask && dst_st.attn_mask_f16 != nullptr && src_st.attn_mask_f16 != nullptr) {
+            err = cudaMemcpyAsync(dst_st.attn_mask_f16, src_st.attn_mask_f16, mask_bytes, cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_mask)");
+        }
+        if (cfg_.n_relative_extent > 0 && dst_st.hot_rel_pos != nullptr && src_st.hot_rel_pos != nullptr) {
+            err = cudaMemcpyAsync(dst_st.hot_rel_pos, src_st.hot_rel_pos, rel_pos_bytes, cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_rel_pos)");
+        }
+        err = cudaMemcpyAsync(dst_st.gpu_to_cpu, src_st.gpu_to_cpu, static_cast<size_t>(H_kv * W) * sizeof(int32_t), cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_gpu_to_cpu)");
+        err = cudaMemcpyAsync(dst_st.cpu_to_gpu, src_st.cpu_to_gpu, static_cast<size_t>(H_kv * M) * sizeof(int32_t), cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_cpu_to_gpu)");
+        err = cudaMemcpyAsync(dst_st.last_selected_step, src_st.last_selected_step, static_cast<size_t>(H_kv * W) * sizeof(int64_t), cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_lrs)");
+        err = cudaMemcpyAsync(dst_st.d_seq_len, src_st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_d_seq_len)");
+        err = cudaMemcpyAsync(dst_st.d_step, src_st.d_step, sizeof(int64_t), cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_d_step)");
+        err = cudaMemcpyAsync(dst_st.admitted_counter, src_st.admitted_counter, sizeof(uint64_t), cudaMemcpyDeviceToDevice, main_stream);
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(copy_admitted_counter)");
+
+        dst_st.seq_len = src_st.seq_len;
+        dst_st.flushed_blks = src_st.flushed_blks;
+        dst_st.step = src_st.step;
+        dst_st.retrieval_head_mask = src_st.retrieval_head_mask;
+        dst_st.lookahead_pending = false;
+        dst_st.device_state_dirty = false;
+    }
+
+    if (need_truncate) {
+        st = truncate_all(max_copy_len, main_stream);
+        if (st != OasisGgmlStatus::OK) return st;
+    } else if (main_stream == nullptr) {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaDeviceSynchronize(copy_from_post)");
+    }
+    return OasisGgmlStatus::OK;
+}
+
+// ============================================================================
+// OasisGgmlMultiSlotPool Implementation
+// ============================================================================
+
+OasisGgmlMultiSlotPool::OasisGgmlMultiSlotPool() = default;
+
+OasisGgmlMultiSlotPool::~OasisGgmlMultiSlotPool() {
+    destroy();
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::set_cuda_error(int cuda_err, const char* context) {
+    last_error_ = std::string(context) + ": " +
+                  cudaGetErrorString(static_cast<cudaError_t>(cuda_err));
+    return OasisGgmlStatus::CUDA_ERROR;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::validate_slot(int32_t slot_id) const {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (slot_id < 0 || slot_id >= n_slots_) return OasisGgmlStatus::OUT_OF_RANGE;
+    return OasisGgmlStatus::OK;
+}
+
+size_t OasisGgmlMultiSlotPool::hot_slab_slice_bytes() const noexcept {
+    return static_cast<size_t>(cfg_.hot_slab_bytes());
+}
+
+size_t OasisGgmlMultiSlotPool::mask_slice_bytes() const noexcept {
+    if (!cfg_.enable_mask) return 0u;
+    const size_t mask_heads = static_cast<size_t>(std::max<int32_t>(1, cfg_.mask_head_count()));
+    const size_t mask_pad = static_cast<size_t>(std::max<int32_t>(1, cfg_.mask_n_q_pad));
+    return mask_heads * mask_pad * static_cast<size_t>(cfg_.hot_kv_len()) * sizeof(uint16_t);
+}
+
+size_t OasisGgmlMultiSlotPool::rel_pos_slice_bytes() const noexcept {
+    if (cfg_.n_relative_extent <= 0) return 0u;
+    return static_cast<size_t>(cfg_.hot_kv_len()) * sizeof(int32_t);
+}
+
+OasisGgmlMemoryFootprint OasisGgmlMultiSlotPool::estimate_memory_footprint(
+    const OasisGgmlConfig& cfg,
+    int32_t n_slots
+) noexcept {
+    const size_t ns = static_cast<size_t>(std::max<int32_t>(1, n_slots));
+    OasisGgmlMemoryFootprint fp = OasisGgmlPool::estimate_memory_footprint(cfg);
+    fp.gpu_hot_kv_bytes *= ns;
+    fp.gpu_index_bytes *= ns;
+    fp.gpu_metadata_bytes *= ns;
+    if (ns > 1u) {
+        // Account for the lazily allocated 1-layer decode gather scratch (used for non-contiguous slot batches)
+        const size_t hot_slice = static_cast<size_t>(std::max<int64_t>(0, cfg.hot_slab_bytes()));
+        const size_t mask_heads = static_cast<size_t>(std::max<int32_t>(1, cfg.mask_head_count()));
+        const size_t mask_pad = static_cast<size_t>(std::max<int32_t>(1, cfg.mask_n_q_pad));
+        const size_t hot_len = static_cast<size_t>(std::max<int32_t>(0, cfg.hot_kv_len()));
+        const size_t mask_slice = cfg.enable_mask ? (mask_heads * mask_pad * hot_len * sizeof(uint16_t)) : 0u;
+        const size_t rel_slice = (cfg.n_relative_extent > 0) ? (hot_len * sizeof(int32_t)) : 0u;
+        fp.gpu_metadata_bytes += ns * (2u * hot_slice + mask_slice + rel_slice);
+    }
+    fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_metadata_bytes;
+    fp.host_pinned_kv_bytes *= ns;
+    return fp;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::init(const OasisGgmlConfig& cfg, int32_t n_slots) {
+    destroy();
+    last_error_.clear();
+
+    if (n_slots < 1 || n_slots > kMaxSlots) {
+        last_error_ = "OasisGgmlMultiSlotPool::init: n_slots must be in [1, 256]";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (!validate_config(cfg, last_error_)) {
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (!cfg.external_hot_k.empty() || !cfg.external_hot_v.empty() ||
+        !cfg.external_attn_mask_f16.empty() || !cfg.external_hot_rel_pos.empty()) {
+        last_error_ = "OasisGgmlMultiSlotPool::init: external_hot_* must be empty";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    cfg_ = cfg;
+    if (cfg_.rope_dim < 0) {
+        cfg_.rope_dim = cfg_.head_dim;
+    }
+    n_slots_ = n_slots;
+    slots_.resize(static_cast<size_t>(n_slots_));
+
+    if (n_slots_ == 1) {
+        auto p0 = std::make_unique<OasisGgmlPool>();
+        const OasisGgmlStatus st = p0->init(cfg_);
+        if (st != OasisGgmlStatus::OK) {
+            last_error_ = p0->last_error();
+            destroy();
+            return st;
+        }
+        slots_[0] = std::move(p0);
+        initialized_ = true;
+        return OasisGgmlStatus::OK;
+    }
+
+    ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(MultiSlotPool::init)");
+
+    const int32_t L = cfg_.n_full_layers;
+    const size_t ns = static_cast<size_t>(n_slots_);
+    const size_t kv_slice = hot_slab_slice_bytes();
+    const size_t mask_slice = mask_slice_bytes();
+    const size_t rel_slice = rel_pos_slice_bytes();
+
+    stacked_hot_k_.assign(static_cast<size_t>(L), nullptr);
+    stacked_hot_v_.assign(static_cast<size_t>(L), nullptr);
+    if (cfg_.enable_mask) {
+        stacked_mask_.assign(static_cast<size_t>(L), nullptr);
+    }
+    if (cfg_.n_relative_extent > 0) {
+        stacked_rel_pos_.assign(static_cast<size_t>(L), nullptr);
+    }
+
+    auto alloc_zero = [&](void** ptr, size_t bytes, const char* name) -> bool {
+        cudaError_t e = cudaMalloc(ptr, bytes);
+        if (e != cudaSuccess) {
+            set_cuda_error(e, name);
+            return false;
+        }
+        e = cudaMemset(*ptr, 0, bytes);
+        if (e != cudaSuccess) {
+            set_cuda_error(e, name);
+            return false;
+        }
+        return true;
+    };
+
+    for (int32_t l = 0; l < L; ++l) {
+        const size_t idx = static_cast<size_t>(l);
+        if (!alloc_zero(&stacked_hot_k_[idx], ns * kv_slice, "cudaMalloc(stacked_hot_k)") ||
+            !alloc_zero(&stacked_hot_v_[idx], ns * kv_slice, "cudaMalloc(stacked_hot_v)") ||
+            (cfg_.enable_mask && !alloc_zero(&stacked_mask_[idx], ns * mask_slice, "cudaMalloc(stacked_mask)")) ||
+            (cfg_.n_relative_extent > 0 && !alloc_zero(reinterpret_cast<void**>(&stacked_rel_pos_[idx]), ns * rel_slice, "cudaMalloc(stacked_rel_pos)"))) {
+            destroy();
+            return OasisGgmlStatus::CUDA_ERROR;
+        }
+    }
+
+    // Initialize slot 0 eagerly so UVA detection and config sanity happen up front.
+    initialized_ = true;
+    const OasisGgmlStatus st0 = ensure_slot(0);
+    if (st0 != OasisGgmlStatus::OK) {
+        destroy();
+        return st0;
+    }
+    return OasisGgmlStatus::OK;
+}
+
+void OasisGgmlMultiSlotPool::destroy() {
+    // Destroy child pools FIRST while stacked buffers are still valid (children do not free them).
+    for (auto& sp : slots_) {
+        if (sp) {
+            sp->destroy();
+            sp.reset();
+        }
+    }
+    slots_.clear();
+
+    if (!stacked_hot_k_.empty() || !stacked_hot_v_.empty() || !stacked_mask_.empty() ||
+        !stacked_rel_pos_.empty() || decode_gather_k_ != nullptr || decode_gather_v_ != nullptr ||
+        decode_gather_mask_ != nullptr || decode_gather_rel_pos_ != nullptr) {
+        ScopedCudaDevice dev_guard(cfg_.device_id);
+        for (void* p : stacked_hot_k_) { if (p) cudaFree(p); }
+        for (void* p : stacked_hot_v_) { if (p) cudaFree(p); }
+        for (void* p : stacked_mask_) { if (p) cudaFree(p); }
+        for (int32_t* p : stacked_rel_pos_) { if (p) cudaFree(p); }
+        if (decode_gather_k_) cudaFree(decode_gather_k_);
+        if (decode_gather_v_) cudaFree(decode_gather_v_);
+        if (decode_gather_mask_) cudaFree(decode_gather_mask_);
+        if (decode_gather_rel_pos_) cudaFree(decode_gather_rel_pos_);
+    }
+    stacked_hot_k_.clear();
+    stacked_hot_v_.clear();
+    stacked_mask_.clear();
+    stacked_rel_pos_.clear();
+    decode_gather_k_ = nullptr;
+    decode_gather_v_ = nullptr;
+    decode_gather_mask_ = nullptr;
+    decode_gather_rel_pos_ = nullptr;
+    n_slots_ = 0;
+    initialized_ = false;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_slot(int32_t slot_id) {
+    const OasisGgmlStatus vs = validate_slot(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    if (slots_[static_cast<size_t>(slot_id)] != nullptr) {
+        return OasisGgmlStatus::OK;
+    }
+
+    OasisGgmlConfig scfg = cfg_;
+    const int32_t L = cfg_.n_full_layers;
+    const size_t s_idx = static_cast<size_t>(slot_id);
+    const size_t kv_slice = hot_slab_slice_bytes();
+    const size_t mask_slice = mask_slice_bytes();
+    const size_t rel_slice = rel_pos_slice_bytes();
+
+    scfg.external_hot_k.resize(static_cast<size_t>(L));
+    scfg.external_hot_v.resize(static_cast<size_t>(L));
+    if (cfg_.enable_mask) {
+        scfg.external_attn_mask_f16.resize(static_cast<size_t>(L));
+    }
+    if (cfg_.n_relative_extent > 0) {
+        scfg.external_hot_rel_pos.resize(static_cast<size_t>(L));
+    }
+    for (int32_t l = 0; l < L; ++l) {
+        const size_t li = static_cast<size_t>(l);
+        scfg.external_hot_k[li] = static_cast<uint8_t*>(stacked_hot_k_[li]) + s_idx * kv_slice;
+        scfg.external_hot_v[li] = static_cast<uint8_t*>(stacked_hot_v_[li]) + s_idx * kv_slice;
+        if (cfg_.enable_mask) {
+            scfg.external_attn_mask_f16[li] = static_cast<uint8_t*>(stacked_mask_[li]) + s_idx * mask_slice;
+        }
+        if (cfg_.n_relative_extent > 0) {
+            scfg.external_hot_rel_pos[li] = reinterpret_cast<int32_t*>(
+                reinterpret_cast<uint8_t*>(stacked_rel_pos_[li]) + s_idx * rel_slice);
+        }
+    }
+
+    auto sp = std::make_unique<OasisGgmlPool>();
+    const OasisGgmlStatus st = sp->init(scfg);
+    if (st != OasisGgmlStatus::OK) {
+        last_error_ = "ensure_slot(" + std::to_string(slot_id) + "): " + sp->last_error();
+        return st;
+    }
+    slots_[s_idx] = std::move(sp);
+    return OasisGgmlStatus::OK;
+}
+
+bool OasisGgmlMultiSlotPool::is_slot_allocated(int32_t slot_id) const noexcept {
+    return initialized_ && slot_id >= 0 && slot_id < n_slots_ && slots_[static_cast<size_t>(slot_id)] != nullptr;
+}
+
+int32_t OasisGgmlMultiSlotPool::allocated_slot_count() const noexcept {
+    int32_t cnt = 0;
+    for (const auto& sp : slots_) {
+        if (sp != nullptr) ++cnt;
+    }
+    return cnt;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::reset_all(cudaStream_t main_stream) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    for (int32_t s = 0; s < n_slots_; ++s) {
+        if (slots_[static_cast<size_t>(s)] != nullptr) {
+            const OasisGgmlStatus st = slots_[static_cast<size_t>(s)]->reset_all(main_stream);
+            if (st != OasisGgmlStatus::OK) {
+                last_error_ = slots_[static_cast<size_t>(s)]->last_error();
+                return st;
+            }
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::reset_slot(int32_t slot_id, cudaStream_t main_stream) {
+    const OasisGgmlStatus vs = validate_slot(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    if (!sp) return OasisGgmlStatus::OK;
+    const OasisGgmlStatus st = sp->reset_all(main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::truncate_slot(
+    int32_t slot_id,
+    int32_t new_seq_len,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus vs = validate_slot(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    if (!sp) return OasisGgmlStatus::OK;
+    const OasisGgmlStatus st = sp->truncate_all(new_seq_len, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::copy_slot(
+    int32_t src_slot,
+    int32_t dst_slot,
+    int32_t max_copy_len,
+    cudaStream_t main_stream
+) {
+    OasisGgmlStatus vs = validate_slot(src_slot);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    vs = validate_slot(dst_slot);
+    if (vs != OasisGgmlStatus::OK) return vs;
+
+    if (src_slot == dst_slot) {
+        if (max_copy_len >= 0 && slots_[static_cast<size_t>(src_slot)] != nullptr) {
+            return truncate_slot(src_slot, max_copy_len, main_stream);
+        }
+        return OasisGgmlStatus::OK;
+    }
+
+    auto* src = slots_[static_cast<size_t>(src_slot)].get();
+    if (!src || max_copy_len == 0) {
+        return reset_slot(dst_slot, main_stream);
+    }
+
+    const OasisGgmlStatus es = ensure_slot(dst_slot);
+    if (es != OasisGgmlStatus::OK) return es;
+
+    auto* dst = slots_[static_cast<size_t>(dst_slot)].get();
+    const OasisGgmlStatus st = dst->copy_from(*src, max_copy_len, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = dst->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::export_slot_state_size(
+    int32_t slot_id,
+    size_t* out_size,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->export_state_size(out_size, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::export_slot_state_into(
+    int32_t slot_id,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->export_state_into(out_buf, out_cap, out_written, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::export_slot_state(
+    int32_t slot_id,
+    std::vector<uint8_t>& out_bytes,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->export_state(out_bytes, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::import_slot_state(
+    int32_t slot_id,
+    const uint8_t* data,
+    size_t size,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->import_state(data, size, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_prefill_scratch(
+    int32_t min_tokens,
+    void** out_k,
+    void** out_v,
+    int32_t* out_cap_tokens
+) {
+    if (!initialized_ || !slots_[0]) return OasisGgmlStatus::NOT_INITIALIZED;
+    const OasisGgmlStatus st = slots_[0]->ensure_prefill_scratch(min_tokens, out_k, out_v, out_cap_tokens);
+    if (st != OasisGgmlStatus::OK) last_error_ = slots_[0]->last_error();
+    return st;
+}
+
+void OasisGgmlMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
+    if (initialized_ && slots_[0]) {
+        slots_[0]->release_prefill_scratch(stream);
+    }
+}
+
+bool OasisGgmlMultiSlotPool::has_prefill_scratch() const noexcept {
+    return initialized_ && slots_[0] && slots_[0]->has_prefill_scratch();
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_decode_gather(
+    void** out_k,
+    void** out_v,
+    void** out_mask,
+    int32_t** out_rel_pos,
+    size_t* out_kv_bytes,
+    size_t* out_mask_bytes,
+    size_t* out_rel_pos_bytes
+) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    const size_t ns = static_cast<size_t>(n_slots_);
+    const size_t kv_bytes = ns * hot_slab_slice_bytes();
+    const size_t mask_bytes = ns * mask_slice_bytes();
+    const size_t rel_bytes = ns * rel_pos_slice_bytes();
+
+    if (decode_gather_k_ == nullptr) {
+        ScopedCudaDevice dev_guard(cfg_.device_id);
+        if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(ensure_decode_gather)");
+
+        auto alloc_g = [&](void** ptr, size_t bytes, const char* name) -> bool {
+            cudaError_t e = cudaMalloc(ptr, bytes);
+            if (e != cudaSuccess) {
+                set_cuda_error(e, name);
+                return false;
+            }
+            return true;
+        };
+        if (!alloc_g(&decode_gather_k_, kv_bytes, "cudaMalloc(decode_gather_k)") ||
+            !alloc_g(&decode_gather_v_, kv_bytes, "cudaMalloc(decode_gather_v)") ||
+            (cfg_.enable_mask && !alloc_g(&decode_gather_mask_, mask_bytes, "cudaMalloc(decode_gather_mask)")) ||
+            (cfg_.n_relative_extent > 0 && !alloc_g(reinterpret_cast<void**>(&decode_gather_rel_pos_), rel_bytes, "cudaMalloc(decode_gather_rel_pos)"))) {
+            if (decode_gather_k_) { cudaFree(decode_gather_k_); decode_gather_k_ = nullptr; }
+            if (decode_gather_v_) { cudaFree(decode_gather_v_); decode_gather_v_ = nullptr; }
+            if (decode_gather_mask_) { cudaFree(decode_gather_mask_); decode_gather_mask_ = nullptr; }
+            if (decode_gather_rel_pos_) { cudaFree(decode_gather_rel_pos_); decode_gather_rel_pos_ = nullptr; }
+            return OasisGgmlStatus::CUDA_ERROR;
+        }
+    }
+
+    if (out_k) *out_k = decode_gather_k_;
+    if (out_v) *out_v = decode_gather_v_;
+    if (out_mask) *out_mask = decode_gather_mask_;
+    if (out_rel_pos) *out_rel_pos = decode_gather_rel_pos_;
+    if (out_kv_bytes) *out_kv_bytes = kv_bytes;
+    if (out_mask_bytes) *out_mask_bytes = mask_bytes;
+    if (out_rel_pos_bytes) *out_rel_pos_bytes = rel_bytes;
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::prefill_materialize_slot_f32(
+    int32_t slot_id,
+    int32_t layer,
+    const float* k_cur_dev,
+    const float* v_cur_dev,
+    int32_t start_pos,
+    int32_t n_tokens,
+    int32_t total_kv_len,
+    OasisGgmlLayout input_layout,
+    void* dst_k_dev,
+    void* dst_v_dev,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->prefill_materialize_layer_f32(
+        layer, k_cur_dev, v_cur_dev, start_pos, n_tokens, total_kv_len,
+        input_layout, dst_k_dev, dst_v_dev, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::append_prefill_chunk_slot_f32(
+    int32_t slot_id,
+    int32_t layer,
+    const float* k_dev,
+    const float* v_dev,
+    int32_t start_pos,
+    int32_t n_tokens,
+    OasisGgmlLayout input_layout,
+    cudaStream_t main_stream
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->append_prefill_chunk_f32(
+        layer, k_dev, v_dev, start_pos, n_tokens, input_layout, main_stream);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::submit_lookahead_slot_f32(
+    int32_t slot_id,
+    int32_t layer,
+    const float* q_dev,
+    cudaStream_t main_stream,
+    int32_t cap_override
+) {
+    const OasisGgmlStatus es = ensure_slot(slot_id);
+    if (es != OasisGgmlStatus::OK) return es;
+    auto* sp = slots_[static_cast<size_t>(slot_id)].get();
+    const OasisGgmlStatus st = sp->submit_lookahead_f32(layer, q_dev, main_stream, cap_override);
+    if (st != OasisGgmlStatus::OK) last_error_ = sp->last_error();
+    return st;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::decode_append_batch_f32(
+    int32_t layer,
+    const int32_t* slot_ids,
+    const int32_t* positions,
+    int32_t n_tokens,
+    const float* k_cur_dev,
+    const float* v_cur_dev,
+    void* gather_k,
+    void* gather_v,
+    void* gather_mask,
+    int32_t* gather_rel_pos,
+    cudaStream_t main_stream
+) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
+    if (!slot_ids || !positions || n_tokens < 1 || n_tokens > n_slots_) {
+        last_error_ = "decode_append_batch_f32: invalid slot_ids, positions, or n_tokens";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    bool seen[kMaxSlots] = {};
+    for (int32_t b = 0; b < n_tokens; ++b) {
+        const int32_t s = slot_ids[b];
+        if (s < 0 || s >= n_slots_) {
+            last_error_ = "decode_append_batch_f32: slot_id out of range";
+            return OasisGgmlStatus::OUT_OF_RANGE;
+        }
+        if (seen[s]) {
+            last_error_ = "decode_append_batch_f32: duplicate slot_id in decode batch";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+        seen[s] = true;
+    }
+
+    if (has_prefill_scratch()) {
+        release_prefill_scratch(main_stream);
+    }
+
+    const int64_t kv_tok_stride = static_cast<int64_t>(cfg_.n_head_kv) * cfg_.head_dim;
+    for (int32_t b = 0; b < n_tokens; ++b) {
+        const int32_t s = slot_ids[b];
+        const OasisGgmlStatus es = ensure_slot(s);
+        if (es != OasisGgmlStatus::OK) return es;
+
+        auto* sp = slots_[static_cast<size_t>(s)].get();
+        OasisGgmlStatus st = sp->wait_layer_ready(layer, main_stream);
+        if (st != OasisGgmlStatus::OK) {
+            last_error_ = sp->last_error();
+            return st;
+        }
+        const float* k_b = (k_cur_dev != nullptr) ? (k_cur_dev + static_cast<int64_t>(b) * kv_tok_stride) : nullptr;
+        const float* v_b = (v_cur_dev != nullptr) ? (v_cur_dev + static_cast<int64_t>(b) * kv_tok_stride) : nullptr;
+        st = sp->append_decode_token_f32(layer, k_b, v_b, positions[b], main_stream);
+        if (st != OasisGgmlStatus::OK) {
+            last_error_ = sp->last_error();
+            return st;
+        }
+    }
+
+    if (gather_k != nullptr) {
+        if (gather_v == nullptr ||
+            (cfg_.enable_mask && gather_mask == nullptr) ||
+            (cfg_.n_relative_extent > 0 && gather_rel_pos == nullptr)) {
+            last_error_ = "decode_append_batch_f32: incomplete gather output pointers";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+        ScopedCudaDevice dev_guard(cfg_.device_id);
+        if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(decode_gather)");
+
+        const size_t kv_slice = hot_slab_slice_bytes();
+        const size_t mask_slice = mask_slice_bytes();
+        const size_t rel_slice = rel_pos_slice_bytes();
+        const size_t li = static_cast<size_t>(layer);
+        const void* base_k = (n_slots_ == 1) ? slots_[0]->layer_state(layer).hot_k : stacked_hot_k_[li];
+        const void* base_v = (n_slots_ == 1) ? slots_[0]->layer_state(layer).hot_v : stacked_hot_v_[li];
+        const void* base_m = (n_slots_ == 1) ? slots_[0]->layer_state(layer).attn_mask_f16
+                                             : (cfg_.enable_mask ? stacked_mask_[li] : nullptr);
+        const void* base_r = (n_slots_ == 1) ? static_cast<const void*>(slots_[0]->layer_state(layer).hot_rel_pos)
+                                             : (cfg_.n_relative_extent > 0 ? static_cast<const void*>(stacked_rel_pos_[li]) : nullptr);
+
+        for (int32_t b = 0; b < n_tokens; ++b) {
+            const size_t s_idx = static_cast<size_t>(slot_ids[b]);
+            const size_t b_idx = static_cast<size_t>(b);
+            cudaError_t err = cudaMemcpyAsync(
+                static_cast<uint8_t*>(gather_k) + b_idx * kv_slice,
+                static_cast<const uint8_t*>(base_k) + s_idx * kv_slice,
+                kv_slice, cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(gather_k)");
+            err = cudaMemcpyAsync(
+                static_cast<uint8_t*>(gather_v) + b_idx * kv_slice,
+                static_cast<const uint8_t*>(base_v) + s_idx * kv_slice,
+                kv_slice, cudaMemcpyDeviceToDevice, main_stream);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(gather_v)");
+            if (cfg_.enable_mask) {
+                err = cudaMemcpyAsync(
+                    static_cast<uint8_t*>(gather_mask) + b_idx * mask_slice,
+                    static_cast<const uint8_t*>(base_m) + s_idx * mask_slice,
+                    mask_slice, cudaMemcpyDeviceToDevice, main_stream);
+                if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(gather_mask)");
+            }
+            if (cfg_.n_relative_extent > 0) {
+                err = cudaMemcpyAsync(
+                    reinterpret_cast<uint8_t*>(gather_rel_pos) + b_idx * rel_slice,
+                    static_cast<const uint8_t*>(base_r) + s_idx * rel_slice,
+                    rel_slice, cudaMemcpyDeviceToDevice, main_stream);
+                if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpyAsync(gather_rel_pos)");
+            }
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::decode_lookahead_batch_f32(
+    int32_t layer,
+    const int32_t* slot_ids,
+    int32_t n_tokens,
+    const float* q_cur_dev,
+    cudaStream_t main_stream,
+    int32_t cap_override
+) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
+    if (!slot_ids || !q_cur_dev || n_tokens < 1 || n_tokens > n_slots_) {
+        last_error_ = "decode_lookahead_batch_f32: invalid arguments";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    const int64_t q_tok_stride = static_cast<int64_t>(cfg_.n_head_q) * cfg_.head_dim;
+    for (int32_t b = 0; b < n_tokens; ++b) {
+        const int32_t s = slot_ids[b];
+        const OasisGgmlStatus vs = validate_slot(s);
+        if (vs != OasisGgmlStatus::OK) return vs;
+        auto* sp = slots_[static_cast<size_t>(s)].get();
+        if (!sp) return OasisGgmlStatus::NOT_INITIALIZED;
+        const float* q_b = q_cur_dev + static_cast<int64_t>(b) * q_tok_stride;
+        const OasisGgmlStatus st = sp->submit_lookahead_f32(layer, q_b, main_stream, cap_override);
+        if (st != OasisGgmlStatus::OK) {
+            last_error_ = sp->last_error();
+            return st;
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::join_all_pending_to_stream(cudaStream_t main_stream) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    for (auto& sp : slots_) {
+        if (sp && sp->has_pending_lookahead()) {
+            const OasisGgmlStatus st = sp->join_all_pending_to_stream(main_stream);
+            if (st != OasisGgmlStatus::OK) {
+                last_error_ = sp->last_error();
+                return st;
+            }
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::join_bg_in_capture(cudaStream_t main_stream) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (n_slots_ == 1 && slots_[0] && slots_[0]->has_bg_forked_in_capture()) {
+        const OasisGgmlStatus st = slots_[0]->join_bg_in_capture(main_stream);
+        if (st != OasisGgmlStatus::OK) {
+            last_error_ = slots_[0]->last_error();
+            return st;
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+void OasisGgmlMultiSlotPool::mark_device_state_dirty() noexcept {
+    for (auto& sp : slots_) {
+        if (sp) sp->mark_device_state_dirty();
+    }
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::sync_background() {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    for (auto& sp : slots_) {
+        if (sp) {
+            const OasisGgmlStatus st = sp->sync_background();
+            if (st != OasisGgmlStatus::OK) {
+                last_error_ = sp->last_error();
+                return st;
+            }
+        }
+    }
+    return OasisGgmlStatus::OK;
+}
+
+bool OasisGgmlMultiSlotPool::has_pending_lookahead() const noexcept {
+    for (const auto& sp : slots_) {
+        if (sp && sp->has_pending_lookahead()) return true;
+    }
+    return false;
+}
+
+bool OasisGgmlMultiSlotPool::has_bg_forked_in_capture() const noexcept {
+    return n_slots_ == 1 && slots_[0] && slots_[0]->has_bg_forked_in_capture();
+}
+
+OasisGgmlStatus OasisGgmlMultiSlotPool::get_hot_kv_ptrs(
+    int32_t layer,
+    OasisGgmlHotKvView* out_view
+) const {
+    if (!initialized_ || !slots_[0]) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
+    if (!out_view) return OasisGgmlStatus::INVALID_ARGUMENT;
+
+    const OasisGgmlStatus st = slots_[0]->get_hot_kv_ptrs(layer, out_view);
+    if (st != OasisGgmlStatus::OK) return st;
+
+    if (n_slots_ > 1) {
+        const size_t li = static_cast<size_t>(layer);
+        out_view->k_data = stacked_hot_k_[li];
+        out_view->v_data = stacked_hot_v_[li];
+        out_view->mask_f16_data = cfg_.enable_mask ? stacked_mask_[li] : nullptr;
+        out_view->rel_pos_data = (cfg_.n_relative_extent > 0) ? stacked_rel_pos_[li] : nullptr;
+        out_view->ne[3] = n_slots_;
+        if (cfg_.enable_mask) {
+            out_view->mask_ne[3] = n_slots_;
+        }
+        if (cfg_.n_relative_extent > 0 && out_view->rel_pos_data != nullptr) {
+            out_view->rel_pos_ne[1] = n_slots_;
         }
     }
     return OasisGgmlStatus::OK;

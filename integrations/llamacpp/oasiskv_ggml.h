@@ -65,6 +65,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -193,6 +194,15 @@ struct OasisGgmlConfig {
     //   dependent shared layers (`l > src`) must execute on the same CUDA `main_stream` (with
     //   owner before dependents), or be externally synchronized between owner and dependent calls.
     std::vector<int32_t>  layer_kv_source;
+
+    // Optional caller-owned GPU hot-slab pointers (length == n_full_layers when set).
+    // Used by `OasisGgmlMultiSlotPool` so all slots' hot slabs live contiguously along
+    // `ne[3]` for zero-copy batched `ggml_flash_attn_ext`. When empty, `OasisGgmlPool`
+    // allocates and frees its own hot slabs.
+    std::vector<void*>    external_hot_k;
+    std::vector<void*>    external_hot_v;
+    std::vector<void*>    external_attn_mask_f16;
+    std::vector<int32_t*> external_hot_rel_pos;
 
     // Derived geometry helpers
     int32_t kv_source_layer(int32_t l) const noexcept {
@@ -423,6 +433,14 @@ public:
     //     extrema, and refreshes the GQA attention mask (works in both UVA and non-UVA modes).
     OasisGgmlStatus truncate_all(int32_t new_seq_len, cudaStream_t main_stream = nullptr);
     OasisGgmlStatus truncate_layer(int32_t layer, int32_t new_seq_len, cudaStream_t main_stream = nullptr);
+
+    // Clone full state (or prefix `[0 .. max_copy_len)`) from another compatible `OasisGgmlPool`.
+    // Used by parallel slots `seq_cp` (e.g., sharing a cached system prompt across slots).
+    OasisGgmlStatus copy_from(
+        OasisGgmlPool& src,
+        int32_t max_copy_len = -1,
+        cudaStream_t main_stream = nullptr
+    );
 
     // Export / import compact compressed `OKVS1` binary snapshot of the entire pool
     // (compressed host KV + scales + compressed GPU index + exact open-tail block + CRC32).
@@ -762,6 +780,7 @@ private:
     OasisGgmlConfig cfg_{};
     bool initialized_          = false;
     bool use_uva_              = true;
+    bool owns_hot_slabs_       = true;
     static constexpr uintptr_t kNoCaptureStream = ~static_cast<uintptr_t>(0);
     std::atomic<uintptr_t> bg_capture_stream_{kNoCaptureStream};
     int32_t prefill_tile_blocks_ = 0;
@@ -809,6 +828,209 @@ private:
     float*   stage_tile_v_scale_    = nullptr;  // GPU [H_kv, prefill_tile_blocks_, B]
 
     std::vector<OasisGgmlLayerState> layers_;
+    std::string last_error_;
+};
+
+// ============================================================================
+// OasisGgmlMultiSlotPool — Parallel-Slot Wrapper (`-np >= 1` / `n_seq_max >= 1`)
+// ============================================================================
+// Manages `n_slots` independent `OasisGgmlPool` sequences backed by contiguous
+// per-layer stacked hot slabs (`ne = [D, W*B, H_kv, n_slots]`, mask
+// `[W*B, mask_n_q_pad, mask_heads, n_slots]`, optional rel_pos `[W*B, n_slots]`).
+//
+// - `n_slots == 1`: zero extra allocations; delegates straight to `slots_[0]`
+//   with full CUDA-graph capture/replay parity.
+// - `n_slots > 1`: `slots_[0]` is initialized eagerly; `slots_[1..n_slots-1]`
+//   are lazily allocated on first touch (`ensure_slot(s)`) so idle slots consume
+//   zero pinned host KV RAM and zero GPU index VRAM.
+// - Contiguous active decode slot runs `[s0..s0+B_dec)` feed directly into
+//   unmodified `ggml_flash_attn_ext` via zero-copy `ne[3]` views; non-contiguous
+//   subsets (e.g., `{0, 2}`) gather asynchronously into a single shared 1-layer
+//   scratch buffer.
+// ============================================================================
+class OasisGgmlMultiSlotPool {
+public:
+    static constexpr int32_t kMaxSlots = 256;
+
+    OasisGgmlMultiSlotPool();
+    ~OasisGgmlMultiSlotPool();
+
+    OasisGgmlMultiSlotPool(const OasisGgmlMultiSlotPool&) = delete;
+    OasisGgmlMultiSlotPool& operator=(const OasisGgmlMultiSlotPool&) = delete;
+    OasisGgmlMultiSlotPool(OasisGgmlMultiSlotPool&&) = delete;
+    OasisGgmlMultiSlotPool& operator=(OasisGgmlMultiSlotPool&&) = delete;
+
+    OasisGgmlStatus init(const OasisGgmlConfig& cfg, int32_t n_slots);
+    void destroy();
+
+    // Ensure slot `slot_id` is initialized (no-op if already active).
+    OasisGgmlStatus ensure_slot(int32_t slot_id);
+    bool is_slot_allocated(int32_t slot_id) const noexcept;
+    int32_t allocated_slot_count() const noexcept;
+
+    // Reset / truncate / clone slots
+    OasisGgmlStatus reset_all(cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus reset_slot(int32_t slot_id, cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus truncate_slot(int32_t slot_id, int32_t new_seq_len, cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus copy_slot(
+        int32_t src_slot,
+        int32_t dst_slot,
+        int32_t max_copy_len = -1,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Per-slot OKVS1 export/import
+    OasisGgmlStatus export_slot_state_size(int32_t slot_id, size_t* out_size, cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus export_slot_state_into(
+        int32_t slot_id,
+        uint8_t* out_buf,
+        size_t out_cap,
+        size_t* out_written,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus export_slot_state(
+        int32_t slot_id,
+        std::vector<uint8_t>& out_bytes,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus import_slot_state(
+        int32_t slot_id,
+        const uint8_t* data,
+        size_t size,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Shared 1-layer prefill scratch (reused across all slots and layers)
+    OasisGgmlStatus ensure_prefill_scratch(
+        int32_t min_tokens,
+        void** out_k,
+        void** out_v,
+        int32_t* out_cap_tokens = nullptr
+    );
+    void release_prefill_scratch(cudaStream_t stream = nullptr);
+    bool has_prefill_scratch() const noexcept;
+
+    // Shared 1-layer decode gather scratch (lazily allocated for non-contiguous active slot subsets)
+    OasisGgmlStatus ensure_decode_gather(
+        void** out_k,
+        void** out_v,
+        void** out_mask,
+        int32_t** out_rel_pos,
+        size_t* out_kv_bytes,
+        size_t* out_mask_bytes,
+        size_t* out_rel_pos_bytes
+    );
+
+    // Single-slot chunked prefill materialize & commit
+    OasisGgmlStatus prefill_materialize_slot_f32(
+        int32_t slot_id,
+        int32_t layer,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        int32_t start_pos,
+        int32_t n_tokens,
+        int32_t total_kv_len,
+        OasisGgmlLayout input_layout,
+        void* dst_k_dev,
+        void* dst_v_dev,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus append_prefill_chunk_slot_f32(
+        int32_t slot_id,
+        int32_t layer,
+        const float* k_dev,
+        const float* v_dev,
+        int32_t start_pos,
+        int32_t n_tokens,
+        OasisGgmlLayout input_layout,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus submit_lookahead_slot_f32(
+        int32_t slot_id,
+        int32_t layer,
+        const float* q_dev,
+        cudaStream_t main_stream = nullptr,
+        int32_t cap_override = -1
+    );
+
+    // Batched multi-slot decode (1 token per distinct slot_id in `slot_ids[0..n_tokens)`)
+    // If `gather_k != nullptr`, also asynchronously gathers active slots' hot slabs/masks/rel_pos
+    // into `gather_k`/`gather_v`/`gather_mask`/`gather_rel_pos` in batch order `[0..n_tokens)`.
+    OasisGgmlStatus decode_append_batch_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        const int32_t* positions,
+        int32_t n_tokens,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        void* gather_k,
+        void* gather_v,
+        void* gather_mask,
+        int32_t* gather_rel_pos,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus decode_lookahead_batch_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        int32_t n_tokens,
+        const float* q_cur_dev,
+        cudaStream_t main_stream = nullptr,
+        int32_t cap_override = -1
+    );
+
+    // Synchronization & CUDA-graph helpers
+    OasisGgmlStatus join_all_pending_to_stream(cudaStream_t main_stream);
+    OasisGgmlStatus join_bg_in_capture(cudaStream_t main_stream);
+    void mark_device_state_dirty() noexcept;
+    OasisGgmlStatus sync_background();
+    bool has_pending_lookahead() const noexcept;
+    bool has_bg_forked_in_capture() const noexcept;
+
+    // Stacked hot-slab view (`ne[3] = n_slots`, `mask_ne[3] = n_slots`, `rel_pos_ne[1] = n_slots`)
+    OasisGgmlStatus get_hot_kv_ptrs(int32_t layer, OasisGgmlHotKvView* out_view) const;
+
+    // Accessors
+    bool is_initialized() const noexcept { return initialized_; }
+    bool is_using_uva() const noexcept { return initialized_ && slots_[0] && slots_[0]->is_using_uva(); }
+    int32_t n_slots() const noexcept { return n_slots_; }
+    const OasisGgmlConfig& config() const noexcept { return cfg_; }
+    OasisGgmlPool* slot_pool(int32_t slot_id) noexcept {
+        return (slot_id >= 0 && slot_id < n_slots_) ? slots_[static_cast<size_t>(slot_id)].get() : nullptr;
+    }
+    const OasisGgmlPool* slot_pool(int32_t slot_id) const noexcept {
+        return (slot_id >= 0 && slot_id < n_slots_) ? slots_[static_cast<size_t>(slot_id)].get() : nullptr;
+    }
+    const std::string& last_error() const noexcept { return last_error_; }
+
+    static OasisGgmlMemoryFootprint estimate_memory_footprint(
+        const OasisGgmlConfig& cfg,
+        int32_t n_slots
+    ) noexcept;
+
+private:
+    OasisGgmlStatus set_cuda_error(int cuda_err, const char* context);
+    OasisGgmlStatus validate_slot(int32_t slot_id) const;
+    size_t hot_slab_slice_bytes() const noexcept;
+    size_t mask_slice_bytes() const noexcept;
+    size_t rel_pos_slice_bytes() const noexcept;
+
+    OasisGgmlConfig cfg_{};
+    int32_t n_slots_ = 0;
+    bool initialized_ = false;
+
+    // Contiguous per-layer stacked GPU buffers (allocated only when n_slots_ > 1)
+    std::vector<void*>    stacked_hot_k_;
+    std::vector<void*>    stacked_hot_v_;
+    std::vector<void*>    stacked_mask_;
+    std::vector<int32_t*> stacked_rel_pos_;
+
+    // Lazily allocated 1-layer decode gather scratch (for non-contiguous multi-slot batches)
+    void*    decode_gather_k_       = nullptr;
+    void*    decode_gather_v_       = nullptr;
+    void*    decode_gather_mask_    = nullptr;
+    int32_t* decode_gather_rel_pos_ = nullptr;
+
+    std::vector<std::unique_ptr<OasisGgmlPool>> slots_;
     std::string last_error_;
 };
 

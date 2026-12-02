@@ -97,12 +97,12 @@ def main() -> int:
     print()
     print("Next steps (CUDA build):")
     print(f"  cmake -S {repo} -B {repo}/build-cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89")
-    print(f"  cmake --build {repo}/build-cuda --target llama-cli llama-bench -j")
+    print(f"  cmake --build {repo}/build-cuda --target llama-server llama-cli llama-bench -j")
     print()
     print("Run example:")
     print(
-        f"  {repo}/build-cuda/bin/llama-cli -m model.gguf -ngl 99 -c 131072 "
-        "--oasiskv --oasiskv-resident 2048 --oasiskv-cap 4 -p 'Hello'"
+        f"  {repo}/build-cuda/bin/llama-server -m model.gguf -ngl 99 -c 131072 -np 4 "
+        "--oasiskv --oasiskv-resident 2048 --oasiskv-index sphere --oasiskv-kv-quant int8 --oasiskv-cap 4"
     )
     return 0
 

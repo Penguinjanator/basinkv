@@ -1,6 +1,6 @@
 """Zero-fork vLLM V1 `KVConnectorBase_V1` backed by OasisKV's compressed `OKVP1` cache.
 
-Allows ANY unmodified vLLM V1 server (v0.8 - v0.11+) to use OasisKV's Tier-2 (DDR5 RAM LRU)
+Allows ANY unmodified vLLM V1 server (v0.11+ through v0.34.0) to use OasisKV's Tier-2 (DDR5 RAM LRU)
 and Tier-3 (4 KB-aligned NVMe `OKVP1` with CRC32) compressed prefix cache using `WHT-INT4`
 (~4x smaller than BF16, ~2x smaller than INT8), `INT8`, or lossless (`none`) compression:
 

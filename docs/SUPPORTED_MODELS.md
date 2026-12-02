@@ -1,16 +1,31 @@
 # BasinKV Supported Models & Architectures
 
-This page separates what BasinKV **architecturally supports** (matching upstream attention and memory-pool topologies) from models **live-verified with real weights on GPU** across `llama.cpp`, `SGLang`, and `vLLM V1`.
+This page separates what BasinKV **architecturally supports** (matching upstream attention and memory-pool topologies) from models **live-verified with real weights on GPU** across `llama.cpp`, SGLang, and vLLM V1.
 
-For measured benchmark tables and engine setup guides, see [`summaries/benchmark-track-a-oasiskv.md`](summaries/benchmark-track-a-oasiskv.md) and [`../integrations/README.md`](../integrations/README.md).
+Measured results: [`summaries/benchmark-track-a-oasiskv.md`](summaries/benchmark-track-a-oasiskv.md). Engine setup: [`../integrations/README.md`](../integrations/README.md). Presets and limits: [`TINKERING_AND_TUNING.md`](TINKERING_AND_TUNING.md).
 
-## Status Legend
+## Status legend
 
-- **Live-Verified:** End-to-end inference run with real model weights on GPU (throughput, VRAM, and/or retrieval quality measured).
-- **Wired & Kernel-Tested:** Engine wiring, memory-pool/attention routing, and unit + CUDA kernel parity tests pass (including `D = 512` CUDA kernels and live `CUDAGraph` replay where applicable), pending a real-weights checkpoint run on that engine.
-- **Architecturally Supported:** Uses the exact same upstream attention and KV-cache classes as a Live-Verified or Wired family (`llama_kv_cache`, `llama_memory_hybrid`, `llama_kv_cache_iswa`, `MHATokenToKVPool`, `HybridLinearKVPool`, `SWAKVPool`) with compatible head dimensions.
-- **Planned:** Tracked follow-up work (explicitly rejected at init today).
-- **Out of Scope:** Structurally different KV geometry (explicitly rejected at init).
+- **Live-Verified:** end-to-end inference with real model weights on GPU (throughput, VRAM, and/or retrieval quality measured).
+- **Wired & Kernel-Tested:** engine wiring, memory-pool and attention routing, and unit plus CUDA kernel parity tests pass (including `D = 512` kernels and live CUDA graph replay where applicable); a real-weights run on that engine is still pending.
+- **Architecturally Supported:** uses the same upstream attention and KV-cache classes as a Live-Verified or Wired family (`llama_kv_cache`, `llama_memory_hybrid`, `llama_kv_cache_iswa`, `MHATokenToKVPool`, `HybridLinearKVPool`, `SWAKVPool`) with compatible head dimensions.
+- **Planned:** tracked follow-up work. Rejected at init today with a clear error.
+- **Out of Scope:** structurally different KV geometry. Rejected at init.
+
+## Model-specific settings at a glance
+
+Most models need only the standard preset (`int8` host KV, Quest `int8`, `alpha = 0.25`, `W = 2,048`). These are the exceptions.
+
+| Model family | What to change | Why |
+|---|---|---|
+| Pure full-attention models with 32+ layers (`Qwen3-8B`, Llama 3, `Qwen2.5`) | `--oasiskv-resident 4096` / `"resident_tokens": 4096` | Protects multi-layer recall (`0/28` discordant RULER items at 16K/32K with `W = 4,096`). |
+| `gpt-oss` (`D = 64`, learned `sinks`) | Stay on Quest `int8` + `int8` host KV | Quest + INT8 is the tier that passed the 31K `llama.cpp` passkey. |
+| Gemma 4 31B / 26B-A4B (`D = 512`) | Nothing | `llama.cpp` auto alpha picks `0.25` for `D >= 256`; `scaling = 1.0` is handled by the backends. |
+| Gemma 4 E4B / E2B, Gemma 3n (Shared-KV) | Nothing | Shared tail layers alias the owner's host KV and index automatically. `llama.cpp` prompt-cache files use `OKVS1` v3 for these models. |
+| Inkling 2 Mini (`rel_extent = 1024`) | Nothing (`local_blocks` is auto-raised to `>= 65` at `B = 16`) | Keeps every token within the relative-bias extent inside the local ring. On SGLang it awaits the upstream `inkling2_loop` model class. |
+| Any SWA hybrid on SGLang (Gemma 2/3/4, gpt-oss, Inkling) | `"cache_mode": "off"` (the default) | The SGLang `OKVP1` prefix cache does not yet snapshot SWA pools; enabling it raises at init. |
+| Recurrent hybrids on vLLM V1 (Qwen3.5/3.6/3.8, Granite-4.0-H, Nemotron) | Use `llama.cpp` or SGLang | vLLM Mode 1 rejects recurrent (Mamba / GDN) KV groups at init. |
+| MLA models (DeepSeek-V3/R1, GLM-5, Kimi K2) | Not supported | See the compatibility matrix below. |
 
 ---
 
@@ -27,7 +42,7 @@ Every row below was executed end-to-end with real checkpoints on real NVIDIA GPU
 | **`NVIDIA Nemotron-Nano-9B-v2`** (`Q4_K_M`) | Recurrent Hybrid (52 Mamba2/MLP + 4 Full) | `H_q=32, H_kv=8, D=128` (64 RoPE) | **Live-Verified** | Architecturally Supported | Planned (Recurrent HMA) | H100 `llama.cpp` @ 128K (`228.2 tok/s`, `1.18x`, flat decode across depth) |
 | **`Gemma 4 31B`** (`Q4_K_M`) | Dual-Geometry SWA + Full Dense (50 SWA-1024 `D=256` + 10 Full `D=512`, `k_eq_v`) | `H_q=32, H_kv=4, D=512` (partial RoPE, `scaling=1.0`) | **Live-Verified** | Architecturally Supported (`Gemma 4 26B-A4B` Live-Verified) | Architecturally Supported (`Gemma 4 26B-A4B` Live-Verified) | A100 `llama.cpp`: 100% short greedy parity & 30K passkey PASS (`Quest+INT8` and `Sphere+WHT4`); `41.3 t/s` @ 128K (`1.26x` vs `32.8 t/s` stock, `Sphere+WHT4`), `38.5 t/s` (`1.17x`, `Quest+INT8`); caps 10 GiB F16 global KV -> `160 MiB` |
 | **`Gemma 4 26B-A4B`** (`UD-IQ4_NL`, `BF16`) | Dual-Geometry SWA + Full MoE (25 SWA-1024 `D=256` + 5 Full `D=512`, `k_eq_v`) | `H_q=16, H_kv=2, D=512` (partial RoPE, `scaling=1.0`) | **Live-Verified** | **Live-Verified** | **Live-Verified** (`SupportsHMA`) | A100 `llama.cpp`: `115.3 t/s` @ 128K (`1.17x`), 30K passkey PASS; A100 `SGLang`: 100% short greedy parity & 28K passkey PASS on both tiers (`82.95 t/s` `Sphere+WHT4`); A100 unmodified `vLLM 0.34.0`: cold -> warm (`3.84x` faster `int8`) -> restart NVMe reload (`0.694s`, `736 MB` `wht_int4`, exact match, 6 HMA groups `g0..g5`) |
-| **`Gemma 4 E4B`** (`Q4_K_M`, `BF16`) | Shared-KV SWA + Full Dense (42L, `num_kv_shared_layers=18`, `D=512` global) | `H_q=8, H_kv=2, D=512` (shared tail layers alias owner cold KV + index) | **Live-Verified** | **Live-Verified** | Architecturally Supported (`SupportsHMA`) | L4 `llama.cpp`: `61.5 t/s` @ 128K (`1.94x`), 30K passkey PASS; A100 `SGLang`: deduplicated `owner_layer_num` host compaction, 100% short greedy parity & 28K passkey PASS on both `Quest+INT8` and `Sphere+WHT4` (`72.22 t/s`) |
+| **`Gemma 4 E4B`** (`Q4_K_M`, `BF16`) | Shared-KV SWA + Full Dense (42L, `num_kv_shared_layers=18`, `D=512` global) | `H_q=8, H_kv=2, D=512` (shared tail layers alias owner cold KV + index) | **Live-Verified** | **Live-Verified** | Architecturally Supported (`SupportsHMA`) | L4 `llama.cpp`: `61.5 t/s` @ 128K (`1.94x`), 30K passkey PASS, plus `-np 4` parallel slots (`4/4` concurrent passkeys, shared-prefix cache + rollback, `95.1 t/s` agg in both `-kvu` and `--no-kv-unified`); A100 `SGLang`: deduplicated `owner_layer_num` host compaction, 100% short greedy parity & 28K passkey PASS on both `Quest+INT8` and `Sphere+WHT4` (`72.22 t/s`) |
 | **`Gemma 3 27B`** (`Q4_K_M`, `BF16`) | SWA + Full Dense (52 SWA-1024 + 10 Full) | `H_q=32, H_kv=16, D=128` | **Live-Verified** | **Live-Verified** | Architecturally Supported (`Gemma 3 4B` Live-Verified) | A100 `llama.cpp`: `46.5 t/s` @ 128K (`1.23x`), 30K passkey PASS; A100 `SGLang`: 100% short greedy parity & 28K passkey PASS on both tiers (`24.75 t/s` `Quest+INT8`, `22.94 t/s` `Sphere+WHT4`) |
 | **`Gemma 3 4B`** (`BF16`) | SWA + Full Dense (28 SWA-1024 + 6 Full) | `H_q=8, H_kv=4, D=256` | Architecturally Supported | Architecturally Supported | **Live-Verified** (`SupportsHMA`) | A100 unmodified `vLLM 0.34.0`: cold -> warm (`4.14x` faster `int8`) -> restart NVMe reload across 7 HMA groups `g0..g6` (`0.556s`, `456 MB` `wht_int4`, exact match, 3/3 passkeys PASS) |
 | **`gpt-oss 20B`** (`Q4_K_M`, `BF16`) | SWA + Full MoE + Learned Sinks (12 SWA-128 + 12 Full) | `H_q=64, H_kv=8, D=64` (learned attention `sinks`) | **Live-Verified** | **Live-Verified** | Architecturally Supported (`SupportsHMA`) | A100 `llama.cpp`: `142.8 t/s` @ 128K, 31K passkey PASS (`Quest+INT8`); A100 `SGLang`: 100% short greedy parity & 28K passkey PASS (`Quest+INT8`) |
@@ -61,4 +76,4 @@ BasinKV attaches only to **global full-attention layers** for sparse working-set
 | **`SphereIndex` (`sphere_int4`) + `WHT-INT4` host KV** (high-compression tier) | `D in {64, 128, 192, 256, 320, 512}` | Full RoPE, partial RoPE (`r_rope` / `r_nope` split), and 0-RoPE / pure NoPE | Zero-SMEM warp-shuffle WHT kernels in CUDA (C++ and Python). |
 | **Triton block-sparse prefill (`sparse_prefill.py`)** | `D in {64, 128, 256, 512}` | All | `D = 512` uses `BLOCK_M = 16, BLOCK_N = 32, num_stages = 1` (<= 64 KB SMEM); CUDA parity verified on A100-80GB. |
 | **Lossless BF16/FP16 host KV (`pcie_quant = "none"`)** | Any engine-supported `D` | All | Available in SGLang and vLLM V1. |
-| **Hybrid SWA prefix caching (`OKVP1` / `OKVS1`)** | Same as above | Same as above | Live-verified on **vLLM V1 Mode 1** (`SupportsHMA`, atomic multi-group Full + SWA `OKVP1` across `g0..gN`, 4D `[B, H, N, C]` views on `vLLM 0.34.0`) and `llama.cpp` (`OKVS1` v3 with exact sharing map); SGLang hybrid SWA currently uses `cache_mode = "off"`. |
+| **Hybrid SWA prefix caching (`OKVP1` / `OKVS1`)** | Same as above | Same as above | Live-verified on **vLLM V1 Mode 1** (`SupportsHMA`, atomic multi-group Full + SWA `OKVP1` across `g0..gN`, 4D `[B, H, N, C]` views on `vLLM 0.34.0`) and `llama.cpp` (`OKVS1` v2, or v3 with the exact Shared-KV sharing map); SGLang hybrid SWA currently uses `cache_mode = "off"`. |

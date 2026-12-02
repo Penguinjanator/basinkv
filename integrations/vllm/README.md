@@ -3,12 +3,13 @@
 This package completes BasinKV's serving engine triad alongside [`integrations/sglang/`](../sglang/README.md) and [`integrations/llamacpp/`](../llamacpp/README.md). It ships two complementary vLLM V1 integration modes with zero duplicated CUDA kernels and a single shared `OKVP1` compressed checkpoint format (`src/oasiskv/prefix_cache.py`). For v0.1 compatibility, Python imports, plugin entry points, and config keys retain the `oasiskv` namespace.
 
 - **All serving engines:** [`../README.md`](../README.md)
-- **Tuning & tradeoff recipes:** [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md)
+- **Supported models:** [`../../docs/SUPPORTED_MODELS.md`](../../docs/SUPPORTED_MODELS.md)
+- **Tuning, tradeoffs, and current limits:** [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md)
 - **Repository overview:** [`../../README.md`](../../README.md)
 
 | Mode | Upstream vLLM Fork Needed? | What It Gives You | Entrypoint |
 | --- | --- | --- | --- |
-| **Mode 1: Zero-Fork Plugin (`OasisKVConnector`, `SupportsHMA`)** | **None** (unmodified vLLM V1 v0.8+, verified live on v0.19.1 and v0.34.0) | Tier-2 DDR5 RAM LRU + Tier-3 4 KB-aligned NVMe `OKVP1` prefix cache for single-group and multi-group HMA (Full + SWA: Gemma 3, Gemma 4 `D = 512` + `D = 256`, gpt-oss) with `INT8` (recommended default), `WHT-INT4` (`1.94x-1.97x` smaller on disk vs `INT8`), or uncompressed BF16 (`none`). Supports both legacy 5D and vLLM `0.34.0` 4D `[B, H, N, C]` KV views. | `--kv-transfer-config` with `kv_connector="OasisKVConnector"` |
+| **Mode 1: Zero-Fork Plugin (`OasisKVConnector`, `SupportsHMA`)** | **None** (unmodified vLLM V1, verified live on v0.19.1 and v0.34.0) | Tier-2 DDR5 RAM LRU + Tier-3 4 KB-aligned NVMe `OKVP1` prefix cache for single-group and multi-group HMA (Full + SWA: Gemma 3, Gemma 4 `D = 512` + `D = 256`, gpt-oss) with `INT8` (recommended default), `WHT-INT4` (`1.94x-1.97x` smaller on disk vs `INT8`), or uncompressed BF16 (`none`). Supports both legacy 5D and vLLM `0.34.0` 4D `[B, H, N, C]` KV views. | `--kv-transfer-config` with `kv_connector="OasisKVConnector"` |
 | **Mode 2: Full O(1)-VRAM Sparse Decode (`OasisVllmAttentionBackend`)** | Minimal 3-point V1 hook (see below) | Capped `W`-page GPU working set, Quest `INT8` (`alpha=0.25`) or `SphereIndex` `INT4` + async `bg_stream` lookahead prefetch, lazy `INT8`/`WHT-INT4`/`none` pinned host slabs, broad-model features (`D = 512`, `scaling = 1.0`, `logits_soft_cap`, learned `sinks`, SWA attention, `layer_id_map`), streaming prefill, and Tier-3 session spill/restore | `register()` (`vllm.general_plugins`) + `--attention-backend CUSTOM` |
 
 ---
@@ -26,7 +27,9 @@ This package completes BasinKV's serving engine triad alongside [`integrations/s
 
 Install editable (`pip install -e .`) or place the repository root and `src/` on `PYTHONPATH`, then launch an **unmodified** `vllm serve` with `--no-enable-prefix-caching` and `--kv-transfer-config`.
 
-**Precision choice for Mode 1:** `"pcie_quant": "int8"` is the recommended quality default (halves RAM and NVMe footprint vs BF16). Set `"pcie_quant": "wht_int4"` for maximum compression (`1.94x` smaller on disk vs `int8` and `1.36x` faster NVMe loads on `Qwen3-8B`), or `"none"` for uncompressed BF16 when host RAM/NVMe is abundant.
+**Precision choice for Mode 1:** `"pcie_quant": "int8"` is the recommended quality setting (halves RAM and NVMe footprint vs BF16). Set `"pcie_quant": "wht_int4"` for maximum compression (`1.94x` smaller on disk vs `int8` and `1.36x` faster NVMe loads on `Qwen3-8B`), or `"none"` for uncompressed BF16 when host RAM/NVMe is abundant. Pass it explicitly: the code defaults in `OasisVllmConfig` are `pcie_quant = "wht_int4"` and `cache_mode = "ram"`.
+
+**Model coverage for Mode 1:** dense models (single KV group) work on any verified version. Multi-group Full + SWA models use `SupportsHMA`: live-verified on vLLM `0.34.0` with Gemma 3 4B and Gemma 4 26B-A4B (`D = 512`), architecturally supported for gpt-oss and Gemma 4 E4B. Recurrent (Mamba / GDN) and MLA KV groups are rejected at init.
 
 ### 1. Two-Tier Mixed RAM LRU <-> NVMe Spill (`cache_mode="mixed"`, recommended)
 
@@ -107,7 +110,27 @@ PYTHONPATH=.:src vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-### 4. Disabled (`cache_mode="off"`)
+### 4. Multi-Group SWA Models (`SupportsHMA`, vLLM `0.34.0`)
+
+The live Gemma 4 26B-A4B and Gemma 3 4B runs used pure NVMe with both `int8` and `wht_int4`. Each KV group (`g0..gN`) is cached and restored atomically:
+
+```bash
+PYTHONPATH=.:src vllm serve google/gemma-4-26B-A4B-it \
+  --no-enable-prefix-caching \
+  --kv-transfer-config '{
+    "kv_connector": "OasisKVConnector",
+    "kv_connector_module_path": "integrations.vllm.oasiskv_connector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "cache_mode": "nvme",
+      "pcie_quant": "wht_int4",
+      "prefix_cache_dir": "/nvme/oasiskv_vllm_gemma4",
+      "prefix_cache_nvme_gb": 64
+    }
+  }'
+```
+
+### 5. Disabled (`cache_mode="off"`)
 
 ```bash
 OASISKV_VLLM_CONFIG='{"cache_mode":"off"}' \

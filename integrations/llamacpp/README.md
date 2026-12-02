@@ -5,17 +5,20 @@ Self-contained, zero-dependency C++17/CUDA core for running **BasinKV** (Shrunk-
 Designed so 24 GB to 80 GB GPUs (**NVIDIA L4 24 GB**, **RTX 4090 24 GB**, **RTX 5090 32 GB**, **A100/H100 80 GB**) can run long-context recurrent hybrids (`Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `IBM Granite-4.0-H-Small`, `NVIDIA Nemotron-Nano-9B-v2`, `Jamba`, `Falcon-H1`), SWA and Shared-KV hybrids (`Gemma 4 31B`, `Gemma 4 26B-A4B`, `Gemma 4 E4B/E2B` at `D = 512`, `Gemma 2/3`, `gpt-oss 20B/120B`), looped ShortConv + SWA + relative-bias hybrids (`Inkling 2 Mini`), and dense GQA models (`Qwen3-8B`, `Llama-3`) at **128K to 1M context** while using **unmodified `ggml_flash_attn_ext`** and untouched recurrent and sliding-window layers.
 
 - **All serving engines:** [`../README.md`](../README.md)
+- **Supported models:** [`../../docs/SUPPORTED_MODELS.md`](../../docs/SUPPORTED_MODELS.md)
 - **Tuning & tradeoff recipes:** [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md)
 - **Repository overview:** [`../../README.md`](../../README.md)
+
+Quick links: [build](#51-clone-patch-and-build-llamacpp-with-cuda), [flag reference](#52-cli-flags--requirements), [example commands](#53-example-commands-llama-server-llama-cli--llama-bench), [standalone tests](#6-standalone-core-build--test-commands).
 
 ---
 
 ## 1. Architecture Overview
 
-Instead of rewriting FlashAttention internals or using sequence-level paging (`ggml_flash_attn_ext_rows`), OasisKV maintains a **fixed-shape contiguous GPU Hot KV Slab** per full-attention layer (`W * B` tokens, e.g. `W = 128, B = 16 -> 2,048` hot tokens) backed by a **pinned host RAM INT8 KV tier** and a **GPU-resident INT8 Shrunk-Box Quest index**.
+Instead of rewriting FlashAttention internals or using sequence-level paging (`ggml_flash_attn_ext_rows`), BasinKV maintains a **fixed-shape contiguous GPU Hot KV Slab** per full-attention layer (`W * B` tokens, e.g. `W = 128, B = 16 -> 2,048` hot tokens) backed by a **pinned host RAM INT8 KV tier** and a **GPU-resident INT8 Shrunk-Box Quest index**.
 
 ```
-                        llama.cpp Main CUDA Stream                      OasisKV Background Stream (bg_stream)
+                        llama.cpp Main CUDA Stream                      BasinKV Background Stream (bg_stream)
                         ==========================                      =====================================
 Token t, Full Layer l:
   1. wait_layer_ready(l)  <------------------ [CUDA Event: ready_event from step t-1] ---------------------.
@@ -50,26 +53,28 @@ offset(h, slot, tok, d) = h * head_stride + slot * slot_stride + tok * tok_strid
 ```
 
 ### Critical `ggml_flash_attn_ext` GQA Mask & Alignment Requirements
-1. **Shared vs Per-Head GQA Mask (`mask->ne[2] == 1` default, `H_q` when per-head masks are enabled):** By default (when all KV heads share uniform slot occupancy), OasisKV emits `hot_mask` with `ne = [W * B, mask_n_q_pad, 1, 1]`. This unlocks stock `ggml_flash_attn_ext` `D = 512` MMA-F16 dispatch (`gqa_opt_applies == true`, required by Gemma 4 31B/26B-A4B) and satisfies `ggml_flash_attn_ext_add_indexed_bias` (Inkling 2 Mini) with zero edits to `fattn*.cu`. When per-head `layer_retrieval_head_masks` is explicitly active, OasisKV emits `ne = [W * B, mask_n_q_pad, H_q, 1]` so `iq2 % mask->ne[2]` maps each query head to its KV head's occupancy mask.
+1. **Shared vs Per-Head GQA Mask (`mask->ne[2] == 1` default, `H_q` when per-head masks are enabled):** By default (when all KV heads share uniform slot occupancy), BasinKV emits `hot_mask` with `ne = [W * B, mask_n_q_pad, 1, 1]`. This unlocks stock `ggml_flash_attn_ext` `D = 512` MMA-F16 dispatch (`gqa_opt_applies == true`, required by Gemma 4 31B/26B-A4B) and satisfies `ggml_flash_attn_ext_add_indexed_bias` (Inkling 2 Mini) with zero edits to `fattn*.cu`. When per-head `layer_retrieval_head_masks` is explicitly active, BasinKV emits `ne = [W * B, mask_n_q_pad, H_q, 1]` so `iq2 % mask->ne[2]` maps each query head to its KV head's occupancy mask.
 2. **SWA, `D = 512`, Shared-KV, and Inkling 2 Relative-Position Bias (`hot_rel_pos`):** `llama_kv_cache_iswa` and `llama_memory_hybrid_iswa` route only global full-attention layers (`kv_base`) through BasinKV while leaving `kv_swa` and recurrent ShortConv/GDN/Mamba layers stock. `SphereIndex` and `WHT-INT4` support `D in {64, 128, 192, 256, 320, 512}`. Shared-KV tail layers (`num_kv_shared_layers > 0`, e.g. Gemma 4 E4B/E2B) alias the owning global layer's host cold KV and block index via `layer_kv_source` (zero extra host RAM or index VRAM, exact sharing map stored in `OKVS1` v3) while keeping private GPU hot slabs for independent per-layer top-k selection. When `hparams.n_relative_extent > 0` (Inkling 2 Mini, `extent = 1024`), BasinKV auto-clamps `local_blocks >= 1 + ceil((extent - 1) / B)` (`65` blocks at `B = 16`) and maintains a CUDA-graph-safe `hot_rel_pos` (`I32 [W*B, 1]`) buffer so stock `ggml_flash_attn_ext_add_indexed_bias` produces exact relative bias and per-query sink logits.
 3. **Tile Alignment (`hot_kv_len % 256 == 0`):** Choose `W * B` as a multiple of `256` (e.g. `W = 128, B = 16 -> 2,048` or `W = 256, B = 16 -> 4,096`) so `ggml_flash_attn_ext` CUDA tile padding (`GGML_PAD(kv_len, 256)` / `GGML_PAD(kv_len, 32)`) requires zero extra slack.
 4. **Native F32 Input Path:** `llama.cpp`'s `q_cur`, `k_cur`, and `v_cur` activations are `GGML_TYPE_F32`. Use `append_prefill_chunk_f32`, `append_decode_token_f32`, and `submit_lookahead_f32` directly: conversions to the F16/BF16 hot slab and exact FP32 Quest scoring happen in-kernel with zero extra `ggml_cast` nodes.
 
 ---
 
-## 2. Exact 4 Upstream `llama.cpp` Integration Hook Points
+## 2. Upstream `llama.cpp` Integration Hook Points
 
-Only **full-attention layers** attach to `OasisGgmlPool` (`10` layers on `Qwen3.6-35B-A3B`, `16` on `Qwen3.8-27B`, `4` on `IBM Granite-4.0-H-Small`, `4` on `NVIDIA Nemotron-Nano-9B-v2`). All Gated DeltaNet (GDN), Mamba2, Short-Conv, and Sliding-Window layers remain 100% untouched inside `llama_memory_hybrid::mem_recr`.
+Only **full-attention layers** attach to `OasisGgmlPool` (`10` layers on `Qwen3.6-35B-A3B`, `16` on `Qwen3.8-27B`, `4` on `IBM Granite-4.0-H-Small`, `4` on `NVIDIA Nemotron-Nano-9B-v2`). All Gated DeltaNet (GDN), Mamba2, Short-Conv, and Sliding-Window layers stay untouched inside `llama_memory_hybrid::mem_recr` or the SWA cache.
+
+The four hooks below are the core decode/prefill path. The patch also wires the SWA, hybrid-SWA, and Shared-KV caches (`src/llama-kv-cache-iswa.*`, `src/llama-memory-hybrid-iswa.*`, `src/models/gemma4.cpp`), CLI flags (`common/arg.cpp`), `llama-bench` sweeps (`tools/llama-bench/`), and the `llama-server` prompt cache (`tools/server/`). Run `git apply --stat integrations/llamacpp/llamacpp_wiring.patch` for the full file list.
 
 ### Hook 1: `llama_kv_cache` / `llama_memory_hybrid` (`src/llama-kv-cache.cpp`, `src/llama-memory-hybrid.cpp`)
-- Add an optional `std::unique_ptr<oasiskv::OasisGgmlPool> oasis_pool` + `std::vector<int32_t> il_to_oasis` map inside `llama_kv_cache` (which is already owned as `mem_attn` inside `llama_memory_hybrid`).
+- Add an optional `OasisGgmlMultiSlotPool` per CUDA device (`1..256` lazy per-slot `OasisGgmlPool` instances backed by contiguous stacked hot slabs `ne[3] = n_seq_max`) inside `llama_kv_cache` (which is also owned as `mem_attn` inside `llama_memory_hybrid` and `kv_base` inside `llama_kv_cache_iswa` / `llama_memory_hybrid_iswa`).
 - When `--oasiskv` is enabled:
-  - Allocate `OasisGgmlPool` with `n_full_layers = number of full-attention layers in mem_attn`, `max_seq_len = n_ctx`, `mask_n_q_pad = GGML_KQ_MASK_PAD` (or `1` if unpadded decode mask is used), and `device_id` matching the layer's assigned CUDA device.
-  - Skip allocating full-`n_ctx` GPU `k_l`/`v_l` buffers for full-attention layers; instead register external zero-copy ggml buffer views pointing to `pool.get_hot_kv_ptrs(oasis_l, &view)` (`ne = [D, W*B, H_kv, 1]`).
-  - Forward sequence reset / `clear()` calls to `pool.reset_all(stream)`.
+  - Allocate `OasisGgmlMultiSlotPool` with `n_slots = n_seq_max`, `n_full_layers = number of full-attention layers`, `max_seq_len = n_ctx_seq`, and `device_id` matching each layer's CUDA device. Host KV slabs and GPU block indexes are allocated lazily per slot on first use.
+  - Skip allocating full-`n_ctx` GPU `k_l`/`v_l` buffers for full-attention layers; instead register external zero-copy ggml buffer views pointing to the stacked hot slabs (`ne = [D, W*B, H_kv, n_slots]`), slicing contiguous decode slot ranges zero-copy or gathering non-contiguous active slots into a shared 1-layer decode scratch.
+  - Forward sequence reset, suffix truncation (`seq_rm`), prefix copy (`seq_cp`), and `clear()` calls to per-slot pool operations (`reset_slot`, `truncate_slot`, `copy_slot`, `reset_all`).
 
 ### Hook 2: `llm_graph_context::build_attn_inp_kv` (`src/llama-graph.cpp`)
-- For full-attention layers managed by OasisKV during **decode (`n_tokens == 1`)**:
+- For full-attention layers managed by BasinKV during **decode (`n_tokens == 1`)**:
   - Emit a fixed-width `kq_mask` view wrapping `view.mask_f16_data` with `view.mask_ne = [W*B, mask_n_q_pad, H_q, 1]` and `view.mask_nb` (`GGML_TYPE_F16`) instead of a `[n_ctx, ...]` mask.
 - During **chunked prompt prefill (`n_tokens > 1`)**:
   - Standard causal `ggml_flash_attn_ext` attends over the prompt while `pool.append_prefill_chunk_f32(oasis_l, k_chunk_f32, v_chunk_f32, pos0, n_tokens, GGML_NHD, stream)` streams completed blocks directly into pinned host INT8 RAM and seals the GPU INT8 Shrunk-Box Quest index.
@@ -107,7 +112,7 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
 
 ### `Qwen3.6-35B-A3B` (`Q4_K_M` ~20.5 GB weights | 30 GDN + 10 Full Attn | `H_q=16, H_kv=2, D=256`)
 
-| Context | Unmodified FP16 KV (10 Full L) | OasisKV Hot Slab | OasisKV INT8 Index | OasisKV Total VRAM | VRAM Compression | Pinned Host RAM (INT8) | Max PCIe/Token (`C=4`) | Fits RTX 4090 (24 GB)? |
+| Context | Unmodified FP16 KV (10 Full L) | BasinKV Hot Slab | BasinKV INT8 Index | BasinKV Total VRAM | VRAM Compression | Pinned Host RAM (INT8) | Max PCIe/Token (`C=4`) | Fits RTX 4090 (24 GB)? |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **256K** | 5.00 GiB | 40.0 MiB | 162.5 MiB | **~205 MiB** | **25.0x** | 2.54 GiB | 0.65 MiB (~0.03 ms Gen4) | **Yes** (Unmodified OOMs!) |
 | **512K** | 10.00 GiB | 40.0 MiB | 325.0 MiB | **~369 MiB** | **27.8x** | 5.08 GiB | 0.65 MiB (~0.03 ms Gen4) | **Yes** |
@@ -115,14 +120,14 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
 
 ### `Qwen3.8-27B` (`Q4_K_M` ~16.5 GB / `Q8_0` ~28.6 GB | 48 GDN + 16 Full Attn | `H_q=24, H_kv=4, D=256`)
 
-| Context | Unmodified FP16 KV (16 Full L) | OasisKV Hot Slab | OasisKV INT8 Index | OasisKV Total VRAM | VRAM Compression | Pinned Host RAM (INT8) | Max PCIe/Token (`C=4`) | Consumer GPU Fit |
+| Context | Unmodified FP16 KV (16 Full L) | BasinKV Hot Slab | BasinKV INT8 Index | BasinKV Total VRAM | VRAM Compression | Pinned Host RAM (INT8) | Max PCIe/Token (`C=4`) | Consumer GPU Fit |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **128K** | 8.00 GiB | 128.0 MiB | 260.0 MiB | **~392 MiB** | **20.9x** | 4.06 GiB | 2.03 MiB (~0.09 ms Gen4) | **RTX 4090 24 GB (`Q4_K_M`, ~7 GB free)** |
 | **256K** | 16.00 GiB | 128.0 MiB | 520.0 MiB | **~654 MiB** | **25.1x** | 8.13 GiB | 2.03 MiB (~0.09 ms Gen4) | **RTX 4090 (`Q4_K_M`) / RTX 5090 (`Q8_0`)** |
 
 ### `Qwen3-8B` (36 Full Attn | `H_q=32, H_kv=8, D=128`, `quest_alpha=1.0`)
 
-| Context | Unmodified FP16 KV | OasisKV Total VRAM (`W=128`) | VRAM Compression | Pinned Host RAM (INT8) |
+| Context | Unmodified FP16 KV | BasinKV Total VRAM (`W=128`) | VRAM Compression | Pinned Host RAM (INT8) |
 |---|---:|---:|---:|---:|
 | **128K** | 18.00 GiB | **~890 MiB** (288 MiB hot + 594 MiB idx) | **20.7x** | 9.28 GiB |
 | **256K** | 36.00 GiB | **~1.46 GiB** (288 MiB hot + 1.16 GiB idx) | **24.7x** | 18.56 GiB |
@@ -131,7 +136,7 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
 
 ## 4. Files
 
-- [oasiskv_ggml.h](./oasiskv_ggml.h): Zero-dependency C++17 header (`OasisGgmlConfig`, `OasisGgmlLayerState`, `OasisGgmlHotKvView`, `OasisGgmlPool`, including native `*_f32` llama.cpp entry points). Safe to `#include` in plain `.cpp` files without CUDA headers in the include path.
+- [oasiskv_ggml.h](./oasiskv_ggml.h): Zero-dependency C++17 header (`OasisGgmlConfig`, `OasisGgmlLayerState`, `OasisGgmlHotKvView`, `OasisGgmlPool`, `OasisGgmlMultiSlotPool`, including native `*_f32` llama.cpp entry points). Safe to `#include` in plain `.cpp` files without CUDA headers in the include path.
 - [oasiskv_ggml_cuda.cu](./oasiskv_ggml_cuda.cu): Complete CUDA implementation:
   - Bank-conflict-free Shrunk-Box Quest scorer (`D in {128, 256}` fast path + general multi-chunk fallback, supporting `F16`, `BF16`, and `F32` queries).
   - 1-launch fused **IEEE-754 Radix Top-K (`+Inf` supported, `NaN`/`-Inf` masked) + Parallel Bitonic Sort + Shared-Memory-Staged Delta Select & Capped LRS Eviction + In-Place Bijection Rebind** (zero PyTorch, zero Thrust, zero CUB, zero cuBLAS).
@@ -140,7 +145,7 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
   - Streaming chunked prefill (`append_prefill_chunk` / `append_prefill_chunk_f32`), GQA FP16 attention mask builder (`[W*B, mask_n_q_pad, H_q, 1]`), and multi-GPU RAII `ScopedCudaDevice` affinity guard.
 - [llamacpp_wiring.patch](./llamacpp_wiring.patch): Clean upstream `llama.cpp` integration patch pinned to commit `ca123ba76311290ec6ab041dd2058fed8d9f03d2`.
 - [apply_llamacpp_wiring.py](./apply_llamacpp_wiring.py): Reproducible installer script that verifies the pinned commit, applies `llamacpp_wiring.patch`, and copies `oasiskv_ggml.h` + `oasiskv_ggml_cuda.cu` into `ggml/src/ggml-cuda/`.
-- [test_oasiskv_ggml.cu](./test_oasiskv_ggml.cu): Standalone verification suite (CPU FP64 golden Quest parity incl. `G=12` multi-chunk & `F32` queries, exact zero-slack outward-rounding checks, 64-step decode bijection & UVA INT8 gather parity across HND/NHD and F16/BF16/F32, GQA padded mask check, non-pow2 `K=112` & `K=300` tie/`NaN`/`+Inf`/`-Inf` Top-K parity, degenerate config & back-to-back lookahead edge cases, plus `Qwen3.6-35B-A3B` 256K & `Qwen3.8-27B` 128K microbenchmarks).
+- [test_oasiskv_ggml.cu](./test_oasiskv_ggml.cu): Standalone verification suite (16 tests): CPU FP64 golden Quest parity (incl. `G=12` multi-chunk and `F32` queries), exact zero-slack outward-rounding checks, 64-step decode bijection and UVA INT8 gather parity across HND/NHD and F16/BF16/F32, GQA padded mask check, non-pow2 `K=112` and `K=300` tie/`NaN`/`+Inf`/`-Inf` Top-K parity, degenerate configs, non-UVA and async double-buffered fallbacks, tail truncation, `SphereIndex`, CUDA graph decode, `WHT-INT4` host KV, `OKVS1` export/import, 2-group head-aware ring, `D = 512` + relative position, Shared-KV layers, and parallel multi-slot pool (lazy alloc, 4-slot parity, non-contiguous gather, reset/truncate isolation, `copy_slot`, per-slot `OKVS1`, Shared-KV + multi-slot), plus `Qwen3.6-35B-A3B` 256K, `Qwen3-8B` 128K, and `Qwen3.8-27B` 128K microbenchmarks.
 - [CMakeLists.txt](./CMakeLists.txt) & [Makefile](./Makefile): Standalone build recipes.
 
 ---
@@ -149,9 +154,9 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
 
 - **Pinned Upstream Commit:** `ca123ba76311290ec6ab041dd2058fed8d9f03d2`
 - **Upstream `ggml-cuda` FlashAttention Per-Head Mask Verification:** Verified verbatim in `ggml/src/ggml.c`, `ggml/src/ggml-cuda/fattn.cu`, `fattn-common.cuh`, `fattn-vec.cuh`, `fattn-tile.cuh`, and `fattn-mma-f16.cuh`: upstream `ggml_flash_attn_ext` **natively supports per-head `KQ_mask` (`mask->ne[2] == H_q`)** with zero modifications to `fattn*.cu`/`.cuh` (decode dispatches directly to `BEST_FATTN_KERNEL_VEC` using `mask + s32*(head % ne32)`; prefill uses `fattn-mma-f16` / `fattn-tile` with `ncols2 = 1` and `fastmodulo(j0 + j_sram, ne01)`, requiring no `GGML_KQ_MASK_PAD` row padding).
-- **Default-OFF Safety & CUDA Graphs:** OasisKV is gated behind `--oasiskv` (default OFF so stock `llama.cpp` is untouched). When active with UVA (`use_uva_ == true`), single-token decode is 100% CUDA-graph-capturable (zero graph invalidations across block boundaries); prefill and non-UVA fallback automatically run eagerly.
-- **Hybrid GDN Checkpoints (`PARTIAL_ONLY`):** `llama_kv_cache::state_write` / `state_read_sinfo` honor upstream `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` before rejecting full KV serialization, so `llama-server` hybrid GDN recurrent checkpoints work natively alongside OasisKV.
-- **Supported Architectures:** Both pure Transformers (`llama_kv_cache`, e.g., `Qwen3-8B`, Llama, Mistral) and Hybrid GDN/Mamba + FullAttn models (`llama_memory_hybrid`, e.g., `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, where Gated DeltaNet / SSM layers remain completely untouched in `mem_recr`).
+- **Default-OFF Safety & CUDA Graphs:** BasinKV is gated behind `--oasiskv` (default OFF so stock `llama.cpp` is untouched). When active with UVA (`use_uva_ == true`), single-token decode is 100% CUDA-graph-capturable (zero graph invalidations across block boundaries); prefill and non-UVA fallback automatically run eagerly.
+- **Hybrid GDN Checkpoints (`PARTIAL_ONLY`):** `llama_kv_cache::state_write` / `state_read_sinfo` honor upstream `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` before rejecting full KV serialization, so `llama-server` hybrid GDN recurrent checkpoints work natively alongside BasinKV.
+- **Supported Architectures:** Pure Transformers (`llama_kv_cache`, e.g., `Qwen3-8B`, Llama, Mistral), Hybrid GDN/Mamba + FullAttn models (`llama_memory_hybrid`, e.g., `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, where Gated DeltaNet / SSM layers stay untouched in `mem_recr`), SWA hybrids (`llama_kv_cache_iswa`: Gemma 2/3/4, gpt-oss), Shared-KV models (Gemma 4 E4B/E2B), and Inkling 2 Mini (`llama_memory_hybrid_iswa_rel`). Per-model status: [`../../docs/SUPPORTED_MODELS.md`](../../docs/SUPPORTED_MODELS.md).
 
 ### 5.1 Clone, Patch, and Build `llama.cpp` with CUDA
 
@@ -160,7 +165,7 @@ All figures use `B = 16`, `W = 128` blocks (`2,048` hot tokens: `4` sink + `112`
 git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
 git -C /tmp/llama.cpp checkout ca123ba76311290ec6ab041dd2058fed8d9f03d2
 
-# 2) Apply OasisKV wiring patch and copy CUDA core into ggml/src/ggml-cuda/
+# 2) Apply BasinKV wiring patch and copy CUDA core into ggml/src/ggml-cuda/
 python3 integrations/llamacpp/apply_llamacpp_wiring.py /tmp/llama.cpp
 
 # 3) Build with CUDA (set CMAKE_CUDA_ARCHITECTURES: 80=A100, 89=RTX 4090/L4, 120=RTX 5090)
@@ -168,11 +173,11 @@ cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-cuda \
     -DGGML_CUDA=ON \
     -DCMAKE_CUDA_ARCHITECTURES=89 \
     -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/llama.cpp/build-cuda --target llama-cli llama-bench -j
+cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-cli llama-bench -j
 
 # (Optional) CPU-only build check (verifies zero host-side coupling to CUDA)
 cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-cpu -DGGML_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/llama.cpp/build-cpu --target llama-cli llama-bench -j
+cmake --build /tmp/llama.cpp/build-cpu --target llama-server llama-cli llama-bench -j
 ```
 
 ### 5.2 CLI Flags & Requirements
@@ -183,18 +188,22 @@ cmake --build /tmp/llama.cpp/build-cpu --target llama-cli llama-bench -j
 | `--oasiskv-index {quest,sphere}` | `quest` | GPU block index: `quest` (INT8 Shrunk-Box, recommended quality default) or `sphere` (fused INT4 WHT `SphereIndex`, `3.82x` smaller index VRAM). |
 | `--oasiskv-beta F` | `0.10` | `SphereIndex` Euclidean `(r_rope, r_nope)` radius weight `beta >= 0` (`rope_dim` auto-populated from model `n_rot`). |
 | `--oasiskv-kv-quant {int8,wht_int4}` | `int8` | Pinned host KV & `OKVS1` snapshot quantization (`int8` quality default; `wht_int4` cuts host/disk KV another `1.97x` / `1.94x` at `D=256/128`). |
-| `--oasiskv-resident N` | `2048` | Fixed GPU hot-slab token capacity `W * B` per full-attention layer (must be a multiple of `256`; use `4096` for pure full-attention models like `Qwen3-8B`). |
+| `--oasiskv-resident N` (alias `--oasiskv-window`) | `2048` | Fixed GPU hot-slab token capacity `W * B` per full-attention layer (multiple of `256`, or `0` for auto-sizing; use `4096` for pure full-attention models like `Qwen3-8B`). |
 | `--oasiskv-cap N` | `4` | Maximum blocks admitted per KV head per decode step (`C`; recommended `8`). |
-| `--oasiskv-alpha F` | auto (`-1`) | Shrunk-Box Quest alpha in `[0, 1]` (auto: `0.25` for `D >= 256` partial-RoPE hybrids, `1.0` for `D < 256`). |
-| `--oasiskv-cache-mode {off,ram,nvme,mixed}` | `off` | Built-in `OKVS1` tiered prompt cache mode (`llama-server` / `llama-cli`). |
-| `--oasiskv-cache-dir PATH` | none | Directory for 4 KB-aligned `OKVS1` NVMe cache files (required for `nvme` / `mixed`). |
-| `--oasiskv-cache-ram-mb N` | `0` | DDR5 RAM LRU prompt cache budget in MiB. |
-| `--oasiskv-cache-nvme-mb N` | `0` | NVMe SSD prompt cache budget in MiB. |
+| `--oasiskv-alpha F` | auto (`-1`) | Shrunk-Box Quest alpha in `[0, 1]`; negative means auto (`0.25` for `D >= 256`, `1.0` for `D < 256`). |
+| `--oasiskv-cache-mode {off,ram,nvme,mixed}` | `off` | `llama-server` only: built-in `OKVS1` tiered prompt cache mode. |
+| `--oasiskv-cache-dir PATH` | none | `llama-server` only: directory for 4 KB-aligned `OKVS1` NVMe cache files (required for `nvme` / `mixed`). |
+| `--oasiskv-cache-ram-mb N` | `4096` | `llama-server` only: RAM LRU prompt cache budget in MiB (`ram` / `mixed`). |
+| `--oasiskv-cache-nvme-mb N` | `65536` | `llama-server` only: NVMe prompt cache budget in MiB (`nvme` / `mixed`). |
+
+Every flag also reads an environment variable (`LLAMA_ARG_OASISKV`, `LLAMA_ARG_OASISKV_RESIDENT`, `LLAMA_ARG_OASISKV_CACHE_MODE`, and so on). `llama-bench` accepts comma-separated sweeps for `--oasiskv`, `--oasiskv-resident`, `--oasiskv-cap`, `--oasiskv-alpha`, `--oasiskv-index`, `--oasiskv-kv-quant`, and `--oasiskv-beta` (no cache flags).
 
 **Operational Requirements & Behavior:**
-- **Single-sequence mode (`-np 1` / `n_seq_max == 1`):** BasinKV in `llama.cpp` supports single-sequence inference only. Always pass `-np 1` when running `llama-server` (and do not enable parallel slots).
-- **Exact Chunked Prefill via Shared 1-Layer Scratch:** During prompt prefill (`n_tokens > 1`), BasinKV lazily allocates a **single reusable 1-layer GPU scratch K/V pair** shared across all layers (e.g. `256 MiB` for `Qwen3.6-35B-A3B` at 128K or `512 MiB` for `Qwen3-8B` at 128K), reconstructs the full prefix `[0 .. start_pos)` from pinned host UVA (plus any unsealed open-tail tokens), runs unmodified `ggml_flash_attn_ext` with a shared `ne[2] = 1` causal FP16 mask (enabling `use_gqa_opt` MMA FlashAttention), commits the chunk to host KV + GPU index, primes up to `min(64, sparse_blocks)` sparse slots via lookahead, and frees the scratch buffer once single-token decode begins.
-- **Prompt Caching & Unsupported Modes:** Use `--oasiskv-cache-mode ram|nvme|mixed` for persistent `OKVS1` v3 prompt caching (including hybrid recurrent state via `PARTIAL_ONLY` and exact Shared-KV maps). Standard `llama.cpp` raw full-KV state save/restore, partial `seq_rm` rollback, MLA, DSA, recurrent-only models, and speculative / MTP draft contexts are rejected cleanly when `--oasiskv` is active rather than silently falling back to dense KV.
+- **Parallel slots (`-np 1..256` / `n_seq_max >= 1`):** `--oasiskv` supports both single-sequence (`-np 1`, full decode CUDA graphs with zero invalidations) and parallel slots (`-np 2..256`, both default unified `-kvu` and `--no-kv-unified`) across dense, ISWA (Gemma 2/3/4, gpt-oss), Shared-KV (Gemma 4 E4B/E2B), Hybrid (Qwen3.5/3.6/3.8, Granite-4, Nemotron), and Hybrid-ISWA+RelBias (Inkling 2 Mini) caches. Active decode slots batch on `ne[3]` inside unmodified `ggml_flash_attn_ext` (zero-copy view for contiguous slot ranges; shared 1-layer gather scratch for non-contiguous active slots). Per-slot host KV slabs and GPU block indexes allocate lazily on first use; GPU hot slabs scale linearly with `-np`. Coupled multi-sequence tokens (a single token tagged with `n_seq_id > 1`) are rejected; use `seq_cp` (prefix copy from `p0 = 0`) or `--oasiskv-cache-mode` to share prefixes across slots.
+- **KV cache type:** the hot slab requires matching F16 or BF16 K/V cache types (`-ctk f16 -ctv f16`, the default, or `bf16`).
+- **KV rollback (`seq_rm`):** per-slot suffix truncation (`seq_rm(seq, p0, -1)`, which preserves already-retrieved sparse blocks in `[sink, ring_start)` so `llama-server` exact-hit prefix reuse stays accurate on Token 0) and full slot clears are supported. Prefix removal and mid-sequence holes (for example context shift) log a warning and return `false` without mutating any cache.
+- **Exact Chunked Prefill via Shared 1-Layer Scratch:** During prompt prefill (`n_tokens > 1`), BasinKV lazily allocates a **single reusable 1-layer GPU scratch K/V pair** shared across all layers and slots (e.g. `256 MiB` for `Qwen3.6-35B-A3B` at 128K or `512 MiB` for `Qwen3-8B` at 128K), reconstructs the full prefix `[0 .. start_pos)` from pinned host UVA (plus any unsealed open-tail tokens), runs unmodified `ggml_flash_attn_ext` with a shared `ne[2] = 1` causal FP16 mask (enabling `use_gqa_opt` MMA FlashAttention), commits the chunk to host KV + GPU index, primes up to `min(64, sparse_blocks)` sparse slots via lookahead, and frees the scratch buffer once single-token decode begins.
+- **Prompt Caching & Unsupported Modes:** Use `--oasiskv-cache-mode ram|nvme|mixed` in `llama-server` for persistent `OKVS1` prompt caching across single or parallel slots (including hybrid recurrent state via `PARTIAL_ONLY`). Files are `OKVS1` v2, or v3 when Shared-KV tail layers are present (the v3 header stores the exact sharing map); whole-context unified multi-slot snapshots use `OKV2`; older v1 files are rejected. On-device KV snapshots, MLA, DSA, recurrent-only models, and speculative / MTP draft contexts are rejected cleanly when `--oasiskv` is active rather than silently falling back to dense KV.
 
 ### 5.3 Example Commands (`llama-server`, `llama-cli` & `llama-bench`)
 
@@ -204,6 +213,13 @@ cmake --build /tmp/llama.cpp/build-cpu --target llama-cli llama-bench -j
     -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf -ngl 99 -c 262144 -b 1024 -ub 1024 -fa on -np 1 \
     --oasiskv --oasiskv-resident 2048 --oasiskv-cap 8 \
     --oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8
+
+# Parallel slots (-np 4, default unified -kvu + RAM prompt cache) on Gemma 4 E4B (24 GB GPU):
+/tmp/llama.cpp/build-cuda/bin/llama-server \
+    -m gemma-4-E4B-it-Q4_K_M.gguf -ngl 99 -c 131072 -fa on -np 4 \
+    --oasiskv --oasiskv-resident 2048 --oasiskv-cap 8 \
+    --oasiskv-index quest --oasiskv-kv-quant int8 \
+    --oasiskv-cache-mode ram
 
 # High-compression tier (tight 24 GB VRAM / host RAM, e.g. NVIDIA L4 / RTX 4090 @ 256K):
 /tmp/llama.cpp/build-cuda/bin/llama-server \

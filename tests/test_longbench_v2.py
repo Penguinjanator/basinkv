@@ -428,8 +428,10 @@ def test_matrix_dry_run_plan_and_manifest(tmp_path, capsys):
     mtp = runs["A-qwen3-8-27b-bf16-oasiskv_mtp"]["server_cmd"]
     assert "NEXTN" in mtp and "--enable-oasiskv" in mtp
     assert "--enable-oasiskv" not in runs["A-qwen3-8-27b-bf16-unmodified_bf16_kv"]["server_cmd"]
-    # Missing inputs are reported as blocked, never silently dropped.
-    assert all(r["status"] == "blocked" for r in runs.values() if r["cell"] in "BCDE")
+    # Cell B defaults to ibm-granite/granite-4.0-h-small (planned); missing C/D/E inputs are blocked.
+    b_runs = [r for r in runs.values() if r["cell"] == "B"]
+    assert len(b_runs) == 3 and all(r["status"] == "planned" for r in b_runs)
+    assert all(r["status"] == "blocked" for r in runs.values() if r["cell"] in "CDE")
     assert "not present" in runs["E-qwen3-6-35b-a3b-sparse-prefill-microbench"]["blocked_reason"]
     assert manifest["total_est_gpu_hours"] > manifest["runnable_est_gpu_hours"] > 0
     assert "Estimated GPU time" in out and "sglang.launch_server" in out
