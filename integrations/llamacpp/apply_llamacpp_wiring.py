@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply OasisKV CUDA / ROCm-HIP wiring to an upstream llama.cpp checkout.
+"""Apply OasisKV CUDA / ROCm-HIP / Apple Metal wiring to an upstream llama.cpp checkout.
 
 Pinned upstream commit: ca123ba76311290ec6ab041dd2058fed8d9f03d2
 
@@ -22,9 +22,19 @@ def run(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedPr
     return subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, check=check)
 
 
+def copy_cores(repo: Path, copies: list[tuple[Path, list[Path]]], verb: str) -> None:
+    for rel_dir, files in copies:
+        dst_dir = repo / rel_dir
+        if not dst_dir.is_dir():
+            raise FileNotFoundError(f"missing backend directory in llama.cpp checkout: {dst_dir}")
+        for src in files:
+            shutil.copy2(src, dst_dir / src.name)
+        print(f"{verb} {', '.join(f.name for f in files)} -> {dst_dir}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Apply OasisKV wiring patch and copy the CUDA/HIP core into a llama.cpp checkout."
+        description="Apply OasisKV wiring patch and copy the CUDA/HIP and Metal cores into a llama.cpp checkout."
     )
     parser.add_argument("llama_cpp_dir", type=Path, help="Path to the upstream llama.cpp git checkout")
     parser.add_argument(
@@ -43,13 +53,24 @@ def main() -> int:
     patch_file = here / "llamacpp_wiring.patch"
     # Copied into ggml/src/ggml-cuda/ (the ggml-hip backend globs ../ggml-cuda/*.cu, so the
     # same files build for ROCm). oasiskv_gpu_compat.cuh is required by both .cu files.
-    core_files = [
+    cuda_files = [
         here / "oasiskv_gpu_compat.cuh",
         here / "oasiskv_ggml.h",
         here / "oasiskv_ggml_cuda.cu",
     ]
+    # Copied into ggml/src/ggml-metal/ (Apple Silicon standalone core; the bridge
+    # ggml-metal/oasiskv.{h,mm} and the CMake hooks come from the patch).
+    metal_files = [
+        here / "metal" / "oasiskv_metal.metal",
+        here / "metal" / "oasiskv_ggml_metal.h",
+        here / "metal" / "oasiskv_ggml_metal.mm",
+    ]
+    copies = [
+        (Path("ggml") / "src" / "ggml-cuda", cuda_files),
+        (Path("ggml") / "src" / "ggml-metal", metal_files),
+    ]
 
-    for p in [patch_file, *core_files]:
+    for p in [patch_file, *cuda_files, *metal_files]:
         if not p.is_file():
             print(f"error: missing required file: {p}", file=sys.stderr)
             return 1
@@ -75,10 +96,7 @@ def main() -> int:
     if rev_check.returncode == 0:
         print("Patch is already applied to this checkout.")
         if not args.check_only:
-            dst_dir = repo / "ggml" / "src" / "ggml-cuda"
-            for src in core_files:
-                shutil.copy2(src, dst_dir / src.name)
-            print(f"Synced {', '.join(f.name for f in core_files)} -> {dst_dir}")
+            copy_cores(repo, copies, verb="Synced")
         return 0
 
     fwd_check = run(["git", "apply", "--check", str(patch_file)], cwd=repo, check=False)
@@ -92,11 +110,9 @@ def main() -> int:
         return 0
 
     run(["git", "apply", str(patch_file)], cwd=repo)
-    dst_dir = repo / "ggml" / "src" / "ggml-cuda"
-    for src in core_files:
-        shutil.copy2(src, dst_dir / src.name)
+    copy_cores(repo, copies, verb="Copied")
 
-    print(f"Applied {patch_file.name} and copied OasisKV CUDA/HIP core into {repo}.")
+    print(f"Applied {patch_file.name} and copied the OasisKV CUDA/HIP and Metal cores into {repo}.")
     print()
     print("Next steps (CUDA build):")
     print(f"  cmake -S {repo} -B {repo}/build-cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89")
@@ -105,6 +121,10 @@ def main() -> int:
     print("Next steps (AMD ROCm/HIP build, ROCm >= 6.3; gfx942 = MI300X, gfx1100 = RX 7900 XTX):")
     print(f"  cmake -S {repo} -B {repo}/build-hip -DGGML_HIP=ON -DGPU_TARGETS=gfx942")
     print(f"  cmake --build {repo}/build-hip --target llama-server llama-cli llama-bench -j")
+    print()
+    print("Next steps (Apple Silicon Metal build; F16 KV only, unified memory):")
+    print(f"  cmake -S {repo} -B {repo}/build-metal -DGGML_METAL=ON")
+    print(f"  cmake --build {repo}/build-metal --target llama-server llama-cli llama-bench -j")
     print()
     print("Run example:")
     print(

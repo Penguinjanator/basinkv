@@ -1403,6 +1403,9 @@ void test10_buffers() {
         int local = 0;
         CHECK(!oasis_metal_resolve_buffer(&local, &mtl, &off), "stack pointer resolved");
         CHECK(!oasis_metal_resolve_buffer(nullptr, &mtl, &off), "null resolved");
+        CHECK(oasis_metal_is_owned_buffer(a.as<uint8_t>() + 9999), "alloc interior not reported owned");
+        CHECK(!oasis_metal_is_owned_buffer(&local), "stack pointer reported owned");
+        CHECK(!oasis_metal_is_owned_buffer(nullptr), "null reported owned");
     }
     // Refcounted registration.
     {
@@ -1415,6 +1418,7 @@ void test10_buffers() {
         void* mtl = nullptr;
         size_t off = 0;
         CHECK(oasis_metal_resolve_buffer(base + 5, &mtl, &off) && mtl == h && off == 5, "resolve(external + 5) wrong");
+        CHECK(!oasis_metal_is_owned_buffer(base + 5), "external registration reported owned");
         oasis_metal_unregister_buffer(h);
         CHECK(oasis_metal_resolve_buffer(base + 7, &mtl, &off) && mtl == h, "unregister #1 of 2 dropped the registration");
         oasis_metal_unregister_buffer(h);

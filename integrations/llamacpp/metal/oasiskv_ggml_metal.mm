@@ -138,6 +138,12 @@ public:
         std::lock_guard<std::mutex> lk(enc_mu_);
         if (lib_hint_.empty()) lib_hint_ = path;
     }
+    bool set_library_source(const char* src, size_t len) {
+        if (src == nullptr || len == 0) return false;
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        if (lib_src_.empty()) lib_src_.assign(src, len);
+        return true;
+    }
 
     void* alloc(size_t bytes, std::string& err);
     void free_buf(void* p);
@@ -145,6 +151,8 @@ public:
     void unregister_external(void* mtl);
     // Unretained lookup (the handle is valid while the buffer stays registered / allocated).
     bool resolve(const void* p, void** mtl, size_t* off);
+    // true if p lies inside a buffer allocated by alloc() (owned by the core)
+    bool is_owned(const void* p);
     // Retained lookup: *held is +1 (Metal) and must be released with release_held().
     bool resolve_retained(const void* p, void** held, size_t* off);
     static void release_held(void* held);
@@ -171,6 +179,7 @@ private:
 
     std::mutex enc_mu_;
     std::string lib_hint_;
+    std::string lib_src_;  // optional embedded MSL source (runtime-compile fallback)
     std::atomic<void*> dummy_{nullptr};
     void* device_ = nullptr;  // retained id<MTLDevice> (Metal) / opaque caller tag (emulator)
 #if !defined(OASIS_METAL_EMULATE)
@@ -402,6 +411,15 @@ bool Ctx::resolve(const void* p, void** mtl, size_t* off) {
     return true;
 }
 
+bool Ctx::is_owned(const void* p) {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard<std::mutex> lk(reg_mu_);
+    auto it = reg_.upper_bound(u);
+    if (it == reg_.begin()) return false;
+    --it;
+    return u >= it->first && u < it->first + it->second.size && it->second.owned;
+}
+
 bool Ctx::resolve_retained(const void* p, void** held, size_t* off) {
     const uintptr_t u = reinterpret_cast<uintptr_t>(p);
     std::lock_guard<std::mutex> lk(reg_mu_);
@@ -436,8 +454,13 @@ bool Ctx::ensure_library(std::string& err) {
         std::vector<std::string> lib_paths;
         if (!lib_hint_.empty()) lib_paths.push_back(lib_hint_);
         if (const char* e = std::getenv("OASISKV_METALLIB")) lib_paths.emplace_back(e);
-        lib_paths.emplace_back(OASIS_METALLIB_DEFAULT_PATH);
-        lib_paths.emplace_back("oasiskv_metal.metallib");
+        // With an embedded source (llama.cpp), never probe the build directory or the caller's
+        // working directory: a stray ./oasiskv_metal.metallib must not replace the shipped shaders.
+        const bool embedded = !lib_src_.empty();
+        if (!embedded) {
+            lib_paths.emplace_back(OASIS_METALLIB_DEFAULT_PATH);
+            lib_paths.emplace_back("oasiskv_metal.metallib");
+        }
         std::string tried;
         for (const auto& p : lib_paths) {
             if (p.empty()) continue;
@@ -451,15 +474,32 @@ bool Ctx::ensure_library(std::string& err) {
             }
             tried += p + ": " + std::string(e ? [[e localizedDescription] UTF8String] : "unknown") + "; ";
         }
-        std::vector<std::string> src_paths;
-        if (const char* e = std::getenv("OASISKV_METAL_SRC")) src_paths.emplace_back(e);
-        src_paths.emplace_back(OASIS_METAL_SRC_DEFAULT_PATH);
-        src_paths.emplace_back("oasiskv_metal.metal");
-        for (const auto& p : src_paths) {
+        // Source candidates: $OASISKV_METAL_SRC, then the embedded source (oasis_metal_set_library_source),
+        // then (standalone builds only) the build-directory / working-directory .metal files.
+        struct SrcCand {
+            std::string path;
+            bool embedded;
+        };
+        std::vector<SrcCand> src_cands;
+        if (const char* e = std::getenv("OASISKV_METAL_SRC")) src_cands.push_back({e, false});
+        if (embedded) {
+            src_cands.push_back({"<embedded source>", true});
+        } else {
+            src_cands.push_back({OASIS_METAL_SRC_DEFAULT_PATH, false});
+            src_cands.push_back({"oasiskv_metal.metal", false});
+        }
+        for (const auto& c : src_cands) {
+            const std::string& p = c.path;
             if (p.empty()) continue;
-            NSString* ns = [NSString stringWithUTF8String:p.c_str()];
             NSError* e = nil;
-            NSString* src = [NSString stringWithContentsOfFile:ns encoding:NSUTF8StringEncoding error:&e];
+            NSString* src = nil;
+            if (c.embedded) {
+                src = OASIS_AUTORELEASE([[NSString alloc] initWithBytes:lib_src_.data() length:lib_src_.size()
+                                                               encoding:NSUTF8StringEncoding]);
+            } else {
+                NSString* ns = [NSString stringWithUTF8String:p.c_str()];
+                src = [NSString stringWithContentsOfFile:ns encoding:NSUTF8StringEncoding error:&e];
+            }
             if (src == nil) continue;
             MTLCompileOptions* opts = OASIS_AUTORELEASE([[MTLCompileOptions alloc] init]);
             opts.languageVersion = MTLLanguageVersion2_4;
@@ -486,7 +526,6 @@ bool Ctx::ensure_library(std::string& err) {
               "set OASISKV_METALLIB or OASISKV_METAL_SRC)";
         return false;
     }
-    return false;  // unreachable; keeps -Wreturn-type quiet across compilers
 }
 
 void* Ctx::pipeline(const char* name, int32_t fc_d, std::string& err) {
@@ -2564,6 +2603,9 @@ OasisMetalFootprint OasisMetalPool::memory_footprint() const noexcept { return e
 // Process-wide helpers
 // ============================================================================
 bool oasis_metal_set_device(void* mtl_device) { return Ctx::get().set_device(mtl_device); }
+bool oasis_metal_set_library_source(const char* msl_source, size_t len) {
+    return Ctx::get().set_library_source(msl_source, len);
+}
 void* oasis_metal_alloc_shared(size_t bytes) {
     std::string err;
     if (!Ctx::get().ensure_device(err)) return nullptr;
@@ -2584,6 +2626,9 @@ bool oasis_metal_resolve_buffer(const void* ptr, void** out_mtl_buffer, size_t* 
     if (out_mtl_buffer) *out_mtl_buffer = mtl;
     if (out_offset) *out_offset = off;
     return true;
+}
+bool oasis_metal_is_owned_buffer(const void* ptr) {
+    return ptr != nullptr && Ctx::get().is_owned(ptr);
 }
 OasisMetalStatus oasis_metal_synchronize() {
     std::string err;

@@ -28,7 +28,7 @@ make emu-test TEST_ARGS="--no-bench"   # skip the benchmark
 make tg-budget
 ```
 
-If `xcrun metal` is missing (Command Line Tools without the Metal toolchain), `make metallib` says so and the host compiles `oasiskv_metal.metal` at runtime with MSL 2.4 and safe math. The library is looked up in this order: `OasisMetalConfig::metallib_path`, `$OASISKV_METALLIB`, the build-directory metallib, `./oasiskv_metal.metallib`. Source compilation is the fallback, from `$OASISKV_METAL_SRC` or the build-directory `.metal`.
+If `xcrun metal` is missing (Command Line Tools without the Metal toolchain), `make metallib` says so and the host compiles `oasiskv_metal.metal` at runtime with MSL 2.4 and safe math. The library is looked up in this order: `OasisMetalConfig::metallib_path`, `$OASISKV_METALLIB`, the build-directory metallib, `./oasiskv_metal.metallib`. Source compilation is the fallback, from `$OASISKV_METAL_SRC`, then the text passed to `oasis_metal_set_library_source` (llama.cpp embeds `oasiskv_metal.metal` into `libggml-metal` this way), then the build-directory `.metal`. Once an embedded source is set, the build-directory and working-directory files are skipped entirely, so a stray `./oasiskv_metal.metallib` in the caller's directory can't replace the shipped shaders.
 
 ## Memory and command model
 
@@ -74,5 +74,5 @@ If `xcrun metal` is missing (Command Line Tools without the Metal toolchain), `m
 
 - `make host-check`: clean (`g++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsyntax-only`).
 - `make tg-budget`: max `22,112 B` (limit `32,768 B`).
-- **Live Apple Silicon Metal GPU (`macOS 26.3.1`, Apple Metal):** `make test` (ARC, `-fobjc-arc`) and `make test-mrc` (MRC, `-fno-objc-arc`) both compile with 0 warnings (offline `.metallib` with `-fno-fast-math`) and pass **Tests 1-17 + 128K bench: `6,204 checks, 0 failures`** (`38.0 ms` / `3.45M tok/s` 128K prefill; `0.219 ms` append + `0.585 ms` lookahead = `0.805 ms/layer/tok`).
-- `make emu-test`: tests 1-17 pass on Linux (`5,623 checks, 0 failures` with `--no-bench`). The emulator models barrier-synchronized sequential consistency, so macOS `make test` / `make test-mrc` is the authoritative check for MSL compilation, ARC/MRC memory management, real command buffers, and GPU memory ordering.
+- **Live Apple Silicon Metal GPU (`macOS 26.3.1`, Apple Metal):** `make test` (ARC, `-fobjc-arc`) and `make test-mrc` (MRC, `-fno-objc-arc`) both compile with 0 warnings (offline `.metallib` with `-fno-fast-math`) and pass **Tests 1-17 + 128K bench: `6,204 checks, 0 failures`** (`38.0 ms` / `3.45M tok/s` 128K prefill; `0.219 ms` append + `0.585 ms` lookahead = `0.805 ms/layer/tok`). End-to-end `llama.cpp` `-DGGML_METAL=ON` builds (`llama-cli`, `llama-server`, `llama-bench`) compile with 0 OasisKV/ggml-metal warnings and pass live `Qwen2.5-0.5B-Instruct` passkey eviction/gather and `llama-server -np 4 --oasiskv-cache-mode ram` concurrent passkeys + rollback.
+- `make emu-test`: tests 1-17 pass on Linux (`5,627 checks, 0 failures` with `--no-bench`). The emulator models barrier-synchronized sequential consistency, so macOS `make test` / `make test-mrc` is the authoritative check for MSL compilation, ARC/MRC memory management, real command buffers, and GPU memory ordering.

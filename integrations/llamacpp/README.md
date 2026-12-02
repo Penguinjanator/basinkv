@@ -295,8 +295,17 @@ ctest --test-dir build-hip --output-on-failure
 ### AMD ROCm/HIP status
 Compile-verified only (no AMD hardware run yet): clang-21 + ROCm 7.1 headers build the kernels, the test suite and the `ggml-hip` `oasiskv.cu` / `ggml-cuda.cu` with zero OasisKV diagnostics for gfx90a, gfx942, gfx1100, gfx1151 and gfx1201, with no register spills. Still to validate on hardware: the full suite on wave64 and wave32, HIP graph capture across the background streams, and UVA (`hipHostMalloc` mapped) against the staging path (`OASISKV_DISABLE_UVA=1`) per architecture. llama.cpp finds the backend through the backend-neutral proc address `ggml_backend_oasiskv_get_api` (API v7); `ggml_cuda_oasiskv_get_api` stays as an alias for one release.
 
-### Apple Silicon Metal standalone core (`metal/`)
-[`metal/`](metal/README.md) holds the self-contained Apple Silicon Metal core (`oasiskv_metal.metal` with 19 MSL 2.4 `-fno-fast-math` kernels, max `22,112 B` <= `32 KiB` threadgroup memory, `oasiskv_ggml_metal.h` / `.mm` supporting both ARC and MRC, `OasisMetalPool`, `OasisMetalMultiSlotPool`, `OKVS1` v2/v3, and a Linux CPU emulator). Live-verified on an Apple Silicon Metal GPU (`6,204 checks, 0 failures` across 17 tests + 128K bench under both `make test` ARC and `make test-mrc` MRC, 0 warnings). Upstream `ggml-metal` wiring through API v7 (`ggml_backend_oasiskv_get_api`) is the next step.
+### Apple Silicon Metal (`metal/` and `ggml-metal` API v7)
+[`metal/`](metal/README.md) holds the self-contained Apple Silicon Metal core (`oasiskv_metal.metal` with 19 MSL 2.4 `-fno-fast-math` kernels, max `22,112 B` <= `32 KiB` threadgroup memory, `oasiskv_ggml_metal.h` / `.mm` supporting both ARC and MRC, `OasisMetalPool`, `OasisMetalMultiSlotPool`, `OKVS1` v2/v3, and a Linux CPU emulator). `apply_llamacpp_wiring.py` copies the core into `ggml/src/ggml-metal/`, and `llamacpp_wiring.patch` adds the API v7 bridge (`ggml-metal/oasiskv.{h,mm}`, exported as `ggml_backend_oasiskv_get_api`). On Metal, OasisKV requires unified memory and F16 KV (`-ctk f16 -ctv f16`); models using indexed relative-position bias are rejected at init because `ggml-metal` FlashAttention has no indexed-bias path. Graphs with OasisKV ops encode sequentially into one retained command buffer and wait for completion so GPU failures propagate cleanly to `llama_context::decode`. The shader source is embedded into `libggml-metal` for zero-config runtime compilation, and CMake also compiles `bin/oasiskv_metal.metallib` with `-fno-fast-math` when `xcrun metal` is available.
+
+Build on macOS Apple Silicon:
+```bash
+cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-metal \
+  -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/llama.cpp/build-metal --target llama-server llama-cli llama-bench -j
+```
+
+**Live Apple Silicon Metal status (`macOS 26.3.1`):** standalone core passes **Tests 1-17 + 128K bench (`6,204 checks, 0 failures`)** under both ARC (`make test`) and MRC (`make test-mrc`); `cmake -DGGML_METAL=ON` builds `llama-cli`, `llama-server`, and `llama-bench` with **0 OasisKV/ggml-metal warnings**; live `Qwen2.5-0.5B-Instruct Q4_K_M` passed short greedy parity, long passkey eviction+gather recall (`Quest+INT8`), and `llama-server --oasiskv -np 4 --oasiskv-cache-mode ram` (4/4 concurrent passkeys + shared-prefix reuse/rollback). (Note: bare-metal Apple7+ M1/M2/M3/M4/M5 hardware is required for on-GPU Metal FlashAttention `has_simdgroup_mm`; virtual Apple5 Metal falls back FlashAttention to CPU while running all OasisKV kernels on the Metal GPU.)
 
 ### Host-Only Header Syntax Check (No `nvcc` Required)
 ```bash

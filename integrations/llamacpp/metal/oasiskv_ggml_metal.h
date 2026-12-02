@@ -113,7 +113,10 @@ struct OasisMetalConfig {
     std::vector<int32_t*> external_hot_rel_pos;
 
     // Optional path to a prebuilt `oasiskv_metal.metallib` (else env OASISKV_METALLIB,
-    // else the build directory metallib, else runtime compile of oasiskv_metal.metal).
+    // else the build directory metallib, else runtime compile of oasiskv_metal.metal from
+    // $OASISKV_METAL_SRC, the oasis_metal_set_library_source() text, or the build directory).
+    // When oasis_metal_set_library_source() was called, the build-directory and working-directory
+    // metallib / .metal files are never probed.
     std::string metallib_path;
 
     int32_t kv_source_layer(int32_t l) const noexcept {
@@ -254,6 +257,11 @@ struct OasisMetalDeviceInfo {
 // (the default is MTLCreateSystemDefaultDevice()). Caller command buffers and registered
 // buffers must belong to this device.
 bool  oasis_metal_set_device(void* mtl_device);
+// Provide the MSL source of oasiskv_metal.metal (e.g. embedded into the host binary) as a
+// runtime-compile fallback when no prebuilt metallib is found. Consulted after $OASISKV_METAL_SRC
+// and before the build-directory .metal file. The first non-empty source wins (later calls are
+// ignored); call before the first pool init. Returns false for null / empty input.
+bool  oasis_metal_set_library_source(const char* msl_source, size_t len);
 // Allocate a zero-filled MTLStorageModeShared buffer; returns its CPU address (nullptr on failure).
 void* oasis_metal_alloc_shared(size_t bytes);
 void  oasis_metal_free_shared(void* ptr);
@@ -267,6 +275,10 @@ void  oasis_metal_unregister_buffer(void* mtl_buffer);
 // for zero-copy wrapping (e.g. ggml-metal `wrap_dev_ptr`). The handle is NOT retained: it is
 // valid while the buffer stays allocated / registered. Returns false if ptr is unknown.
 bool  oasis_metal_resolve_buffer(const void* ptr, void** out_mtl_buffer, size_t* out_offset);
+// true if ptr lies inside a buffer allocated by the core itself (oasis_metal_alloc_shared or a
+// pool allocation); such buffers need no oasis_metal_register_buffer. False for null / unknown
+// pointers and for externally registered buffers.
+bool  oasis_metal_is_owned_buffer(const void* ptr);
 // Commit + wait for the process-wide deferred command buffer.
 OasisMetalStatus oasis_metal_synchronize();
 bool  oasis_metal_device_info(OasisMetalDeviceInfo* out);
