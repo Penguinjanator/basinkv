@@ -83,17 +83,6 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
         raise ValueError(
             f"--enable-oasiskv requires --attention-backend oasiskv, got {sorted(backends)}."
         )
-    try:
-        _mc = model_config_of(server_args)
-    except Exception:
-        _mc = None
-    _hf_text = getattr(_mc, "hf_text_config", None) if _mc is not None else None
-    _num_kv_shared = int(getattr(_hf_text, "num_kv_shared_layers", 0) or 0)
-    if _num_kv_shared > 0:
-        raise ValueError(
-            f"--enable-oasiskv does not yet support shared-KV layers "
-            f"(num_kv_shared_layers={_num_kv_shared}, e.g. Gemma 4 E2B/E4B; scheduled for Phase 3)."
-        )
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() != "NONE":
         if (cfg.speculative_eagle_topk or 1) != 1:
@@ -635,14 +624,6 @@ edit("mem_cache/kv_cache_configurator.py",
 ''',
 '''        full_kv_pool_class = None
         if get_memory().enable_oasiskv and not self.is_draft_worker:
-            num_kv_shared = int(
-                getattr(self.model_config.hf_text_config, "num_kv_shared_layers", 0) or 0
-            )
-            if num_kv_shared > 0:
-                raise ValueError(
-                    f"--enable-oasiskv does not yet support shared-KV layers "
-                    f"(num_kv_shared_layers={num_kv_shared}, e.g. Gemma 4 E2B/E4B; scheduled for Phase 3)."
-                )
             assert req_to_token_pool is not None, (
                 "--enable-oasiskv hybrid SWA pool build requires req_to_token_pool"
             )
@@ -651,13 +632,56 @@ edit("mem_cache/kv_cache_configurator.py",
             )
             from sglang.srt.mem_cache.oasiskv_memory_pool import build_oasiskv_pool
 
+            _hf_text = getattr(self.model_config, "hf_text_config", None)
+            num_kv_shared = int(getattr(_hf_text, "num_kv_shared_layers", 0) or 0)
+            _shared_full_entries = []
+            if num_kv_shared > 0:
+                _layer_types = list(getattr(_hf_text, "layer_types", None) or ())
+                _n_hidden = int(getattr(_hf_text, "num_hidden_layers", len(_layer_types)) or len(_layer_types))
+                _first_shared = _n_hidden - num_kv_shared
+                _prev_types = _layer_types[:_first_shared]
+                _start_l = int(self.layer_info.start_layer)
+                _end_l = int(self.layer_info.end_layer)
+                for _lid in range(max(_first_shared, _start_l), min(_n_hidden, _end_l)):
+                    if _lid < len(_layer_types) and _layer_types[_lid] == "full_attention":
+                        if "full_attention" not in _prev_types:
+                            raise ValueError(
+                                f"OasisKV shared full-attention layer {_lid} has no owner in layers 0..{_first_shared - 1}"
+                            )
+                        _owner_gid = len(_prev_types) - 1 - _prev_types[::-1].index("full_attention")
+                        _shared_full_entries.append((int(_lid), int(_owner_gid)))
+            _shared_full_set = {_lid for _lid, _ in _shared_full_entries}
+            _owner_gids = [int(gid) for gid in full_attention_layer_ids if int(gid) not in _shared_full_set]
+            _owner_to_dense = {gid: i for i, gid in enumerate(_owner_gids)}
+            _graph_lids = list(_owner_gids)
+            _layer_kv_source = list(range(len(_owner_gids)))
+            for _lid, _owner_gid in _shared_full_entries:
+                if _owner_gid not in _owner_to_dense:
+                    raise ValueError(
+                        f"OasisKV shared full-attention layer {_lid} references owner {_owner_gid} "
+                        f"outside this stage's full_attention_layer_ids={list(full_attention_layer_ids)}"
+                    )
+                _graph_lids.append(_lid)
+                _layer_kv_source.append(_owner_to_dense[_owner_gid])
+            _has_shared_full = len(_shared_full_entries) > 0
+            _oasis_full_tokens = full_max_total_num_tokens
+            if _has_shared_full and len(_graph_lids) > len(full_attention_layer_ids) > 0:
+                # Only scale when upstream passed owner-only full_attention_layer_ids (budgeted
+                # for fewer layers than len(_graph_lids)); when upstream already includes shared
+                # full layers, len(_graph_lids) == len(full_attention_layer_ids) and no scaling is needed.
+                _oasis_full_tokens = (
+                    (full_max_total_num_tokens * len(full_attention_layer_ids))
+                    // len(_graph_lids)
+                    // self.pool_page_size
+                ) * self.pool_page_size
+                _oasis_full_tokens = max(_oasis_full_tokens, self.pool_page_size)
             _rel_extent = int(
-                getattr(self.model_config.hf_text_config, "rel_extent", 0)
+                getattr(_hf_text, "rel_extent", 0)
                 or getattr(self.model_config.hf_config, "rel_extent", 0)
                 or 0
             )
             oasis_full_pool = build_oasiskv_pool(
-                max_total_num_tokens=full_max_total_num_tokens,
+                max_total_num_tokens=_oasis_full_tokens,
                 page_size=self.pool_page_size,
                 kv_dtype=self.kv_cache_dtype,
                 num_q_heads=self.model_config.get_num_attention_heads(
@@ -667,15 +691,19 @@ edit("mem_cache/kv_cache_configurator.py",
                     get_parallel().attn_tp_size, get_parallel().attn_dcp_size
                 ),
                 head_dim=self.model_config.head_dim,
-                num_layers=len(full_attention_layer_ids),
+                num_layers=len(_graph_lids),
                 start_layer=0,
                 max_context_len=req_to_token_pool.req_to_token.shape[1],
                 num_rows=req_to_token_pool.req_to_token.shape[0],
                 device=self.device,
                 config_json=strip_draft_ring_config(get_memory().oasiskv_config),
                 rel_extent=_rel_extent,
+                layer_kv_source=_layer_kv_source if _has_shared_full else None,
             )
+            if _has_shared_full:
+                oasis_full_pool.model_graph_layer_ids = tuple(_graph_lids)
             full_kv_pool_class = lambda **_kw: oasis_full_pool
+            full_max_total_num_tokens = _oasis_full_tokens
         token_to_kv_pool = SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=size_swa,
@@ -1767,6 +1795,73 @@ if _inkling_attn_path.exists():
                     **extra_attn_kwargs,
                 )
             else:
+''')
+
+# ---- 16. arg_groups/model_hook.py: allow "oasiskv" in model-specific attention backend allowlists
+#          (GptOssForCausalLM, Gemma4*, Llama4*, Exaone4*).
+_model_hook_path = SG / "arg_groups/model_hook.py"
+if _model_hook_path.exists():
+    edit("arg_groups/model_hook.py",
+'''            supported_backends = [
+                "triton",
+                "trtllm_mha",
+                "fa3",
+                "fa4",
+                "ascend",
+                "intel_amx",
+                "intel_xpu",
+                "aiter",
+            ]
+''',
+'''            supported_backends = [
+                "triton",
+                "trtllm_mha",
+                "fa3",
+                "fa4",
+                "ascend",
+                "intel_amx",
+                "intel_xpu",
+                "aiter",
+                "oasiskv",
+            ]
+''')
+    edit("arg_groups/model_hook.py",
+'''        accepted_backends = gemma4_attention_backends()
+        assert (
+            prefill_backend in accepted_backends and decode_backend in accepted_backends
+        ), (
+''',
+'''        accepted_backends = (*gemma4_attention_backends(), "oasiskv")
+        assert (
+            prefill_backend in accepted_backends and decode_backend in accepted_backends
+        ), (
+''')
+    edit("arg_groups/model_hook.py",
+'''        assert attention_backend in {
+            "fa3",
+            "aiter",
+            "triton",
+            "ascend",
+            "trtllm_mha",
+            "intel_xpu",
+        }, (
+''',
+'''        assert attention_backend in {
+            "fa3",
+            "aiter",
+            "triton",
+            "ascend",
+            "trtllm_mha",
+            "intel_xpu",
+            "oasiskv",
+        }, (
+''')
+    edit("arg_groups/model_hook.py",
+'''            accepted_backends = ["fa3", "triton", "trtllm_mha"]
+            attention_backend = resolved_view(server_args).attention_backend
+''',
+'''            accepted_backends = ["fa3", "triton", "trtllm_mha", "oasiskv"]
+            attention_backend = resolved_view(server_args).attention_backend
 ''')
 
 print("wiring applied")

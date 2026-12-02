@@ -1,6 +1,6 @@
 # BasinKV for SGLang
 
-Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill, and `OKVP1` RAM/NVMe prefix caching (note: hybrid SWA models currently require `cache_mode = "off"`).
+Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching (note: hybrid SWA models currently require `cache_mode = "off"`).
 
 For v0.1 compatibility, server flags and Python modules retain the `oasiskv` namespace.
 

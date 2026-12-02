@@ -292,6 +292,11 @@ class OasisVllmConfig:
         eff_block = self.block_size if block_size is None else int(block_size)
         eff_max_seq = self.max_seq_len if max_seq_len is None else int(max_seq_len)
         aligned_max_seq = ((eff_max_seq + eff_block - 1) // eff_block) * eff_block
+        eff_resident_tokens = self.resident_tokens
+        if eff_block != self.block_size:
+            min_res_blocks = self.sink_blocks + self.local_blocks + 1
+            cur_res_blocks = max(min_res_blocks, (self.resident_tokens + eff_block - 1) // eff_block)
+            eff_resident_tokens = cur_res_blocks * eff_block
         eff_index_quant = self.index_quant if index_quant_override is None else index_quant_override
         if self.pcie_quant == "wht_int4" and head_dim not in SUPPORTED_HEAD_DIMS:
             raise ValueError(
@@ -308,7 +313,7 @@ class OasisVllmConfig:
             head_dim=int(head_dim),
             block_size=eff_block,
             max_seq_len=aligned_max_seq,
-            resident_tokens=self.resident_tokens,
+            resident_tokens=eff_resident_tokens,
             sink_blocks=self.sink_blocks,
             local_blocks=self.local_blocks,
             transfer_cap_c=self.transfer_cap_c,

@@ -502,6 +502,7 @@ def build_oasiskv_pool(
     device: torch.device | str,
     config_json: str | None,
     rel_extent: int = 0,
+    layer_kv_source: Sequence[int] | None = None,
 ) -> "OasisMHATokenToKVPool":
     """SGLang glue: `--oasiskv-config` JSON + model geometry -> pool.
 
@@ -642,6 +643,7 @@ def build_oasiskv_pool(
         host_ram_gb=host_ram_gb,
         max_host_slabs=max_host_slabs,
         rel_extent=eff_rel_extent,
+        layer_kv_source=layer_kv_source,
     )
     pool.sparse_prefill_cfg = sparse_prefill_cfg
     return pool
@@ -667,6 +669,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         max_host_slabs: int | None = None,
         slabs_per_superblock: int = 32,
         rel_extent: int = 0,
+        layer_kv_source: Sequence[int] | None = None,
     ) -> None:
         if rel_extent < 0:
             raise ValueError(f"rel_extent must be non-negative, got {rel_extent}")
@@ -720,6 +723,45 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         M, W, R1 = cfg.max_blocks, cfg.resident_blocks, self.num_rows
         dev = self.device
         pin = dev.type == "cuda"
+
+        # Shared-KV tail layer aliasing (e.g. Gemma 4 E2B/E4B, Gemma 3n): shared layers get private
+        # GPU hot slabs + selection tables so each layer attends with its own query, while aliasing
+        # the owner's host cold slabs and block index (zero extra host RAM or index VRAM).
+        if layer_kv_source is None:
+            norm_src = list(range(L))
+        else:
+            if len(layer_kv_source) != L:
+                raise ValueError(
+                    f"layer_kv_source length ({len(layer_kv_source)}) != num_layers ({L})"
+                )
+            norm_src = []
+            for l_idx, raw_s in enumerate(layer_kv_source):
+                s = l_idx if int(raw_s) < 0 else int(raw_s)
+                if s < 0 or s > l_idx:
+                    raise ValueError(
+                        f"layer_kv_source[{l_idx}]={raw_s} must reference an earlier layer in [0, {l_idx}]"
+                    )
+                if s != l_idx and norm_src[s] != s:
+                    raise ValueError(
+                        f"layer_kv_source[{l_idx}]={s} cannot chain through shared layer {s} "
+                        f"(owner is {norm_src[s]})"
+                    )
+                norm_src.append(s)
+        self.layer_kv_source: tuple[int, ...] = tuple(norm_src)
+        self.is_shared_layer: tuple[bool, ...] = tuple(self.layer_kv_source[l] != l for l in range(L))
+        self.has_shared_kv: bool = any(self.is_shared_layer)
+        self.owner_layers: tuple[int, ...] = tuple(l for l in range(L) if not self.is_shared_layer[l])
+        self.owner_layer_num: int = len(self.owner_layers)
+        if self.owner_layer_num == 0:
+            raise ValueError("layer_kv_source must have at least one owner layer")
+        self._owner_to_compact: dict[int, int] = {l: idx for idx, l in enumerate(self.owner_layers)}
+        self._layer_to_compact: tuple[int, ...] = tuple(
+            self._owner_to_compact[self.layer_kv_source[l]] for l in range(L)
+        )
+        self.shared_dependents: tuple[tuple[int, ...], ...] = tuple(
+            tuple(d for d in range(L) if d != l and self.layer_kv_source[d] == l) for l in range(L)
+        )
+        L_own = self.owner_layer_num
 
         self.lazy_host_slabs = bool(cfg.lazy_cpu_alloc if lazy_host_slabs is None else lazy_host_slabs)
         self.host_chunk_blocks = int(cfg.cpu_chunk_blocks if host_chunk_blocks is None else host_chunk_blocks)
@@ -854,11 +896,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             else:
                 host_dtype = cfg.kv_dtype
                 host_dim = D
-            self.host_k = torch.zeros((L, R1, H, M, B, host_dim), dtype=host_dtype, pin_memory=pin)
-            self.host_v = torch.zeros((L, R1, H, M, B, host_dim), dtype=host_dtype, pin_memory=pin)
+            self.host_k = torch.zeros((L_own, R1, H, M, B, host_dim), dtype=host_dtype, pin_memory=pin)
+            self.host_v = torch.zeros((L_own, R1, H, M, B, host_dim), dtype=host_dtype, pin_memory=pin)
             if cfg.pcie_quant in ("int8", "wht_int4"):
-                self.host_k_scale = torch.zeros((L, R1, H, M, B, 1), dtype=torch.float32, pin_memory=pin)
-                self.host_v_scale = torch.zeros((L, R1, H, M, B, 1), dtype=torch.float32, pin_memory=pin)
+                self.host_k_scale = torch.zeros((L_own, R1, H, M, B, 1), dtype=torch.float32, pin_memory=pin)
+                self.host_v_scale = torch.zeros((L_own, R1, H, M, B, 1), dtype=torch.float32, pin_memory=pin)
             else:
                 self.host_k_scale = None
                 self.host_v_scale = None
@@ -868,13 +910,17 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             self._hvs = _device_alias_of_host(self.host_v_scale, dev) if self.host_v_scale is not None else None
             if self._uva_ext is not None:
                 ext = self._uva_ext
-                self._host_k_dev_ptrs = [ext.host_to_device_ptr(self.host_k[l]) for l in range(L)]
-                self._host_v_dev_ptrs = [ext.host_to_device_ptr(self.host_v[l]) for l in range(L)]
+                own_k_ptrs = [ext.host_to_device_ptr(self.host_k[c]) for c in range(L_own)]
+                own_v_ptrs = [ext.host_to_device_ptr(self.host_v[c]) for c in range(L_own)]
+                self._host_k_dev_ptrs = [own_k_ptrs[self._layer_to_compact[l]] for l in range(L)]
+                self._host_v_dev_ptrs = [own_v_ptrs[self._layer_to_compact[l]] for l in range(L)]
                 self._host_k_ptrs_dev = _ptr_tensor(self._host_k_dev_ptrs)
                 self._host_v_ptrs_dev = _ptr_tensor(self._host_v_dev_ptrs)
                 if self.host_k_scale is not None and self.host_v_scale is not None:
-                    self._host_ks_dev_ptrs = [ext.host_to_device_ptr(self.host_k_scale[l]) for l in range(L)]
-                    self._host_vs_dev_ptrs = [ext.host_to_device_ptr(self.host_v_scale[l]) for l in range(L)]
+                    own_ks_ptrs = [ext.host_to_device_ptr(self.host_k_scale[c]) for c in range(L_own)]
+                    own_vs_ptrs = [ext.host_to_device_ptr(self.host_v_scale[c]) for c in range(L_own)]
+                    self._host_ks_dev_ptrs = [own_ks_ptrs[self._layer_to_compact[l]] for l in range(L)]
+                    self._host_vs_dev_ptrs = [own_vs_ptrs[self._layer_to_compact[l]] for l in range(L)]
                     self._host_ks_ptrs_dev = _ptr_tensor(self._host_ks_dev_ptrs)
                     self._host_vs_ptrs_dev = _ptr_tensor(self._host_vs_dev_ptrs)
 
@@ -887,6 +933,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             self._wht_kv_lib = None
 
         # Page-index summaries + head-wise logical-to-logical tables (all on device, zero sync).
+        # Index summaries are sized to `L_own` (shared tail layers alias their owner's index).
         if cfg.index_quant == "sphere_int4":
             self.k_min = None
             self.k_max = None
@@ -894,27 +941,27 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             self.k_max_scale = None
             self._tail_k_min = None
             self._tail_k_max = None
-            self.sphere_packed = torch.zeros((L, R1, H, M, D // 2), dtype=torch.uint8, device=dev)
-            self.sphere_scale = torch.zeros((L, R1, H, M), dtype=torch.float32, device=dev)
-            self.sphere_radii = torch.zeros((L, R1, H, M, 2), dtype=torch.float16, device=dev)
+            self.sphere_packed = torch.zeros((L_own, R1, H, M, D // 2), dtype=torch.uint8, device=dev)
+            self.sphere_scale = torch.zeros((L_own, R1, H, M), dtype=torch.float32, device=dev)
+            self.sphere_radii = torch.zeros((L_own, R1, H, M, 2), dtype=torch.float16, device=dev)
             self.sphere_signs = make_randomized_wht_signs(D, seed=2026, device=dev)
             if _use_sphere_cuda(dev):
                 get_sphere_extension(dev)
         elif cfg.index_quant == "int8":
-            self.k_min = torch.zeros((L, R1 * H, M, D), dtype=torch.int8, device=dev)
-            self.k_max = torch.zeros((L, R1 * H, M, D), dtype=torch.int8, device=dev)
-            self.k_min_scale = torch.zeros((L, R1 * H, M, 1), dtype=torch.float32, device=dev)
-            self.k_max_scale = torch.zeros((L, R1 * H, M, 1), dtype=torch.float32, device=dev)
+            self.k_min = torch.zeros((L_own, R1 * H, M, D), dtype=torch.int8, device=dev)
+            self.k_max = torch.zeros((L_own, R1 * H, M, D), dtype=torch.int8, device=dev)
+            self.k_min_scale = torch.zeros((L_own, R1 * H, M, 1), dtype=torch.float32, device=dev)
+            self.k_max_scale = torch.zeros((L_own, R1 * H, M, 1), dtype=torch.float32, device=dev)
             # Exact FP32 open-tail extrema so decode appends never compound INT8 rounding error across B tokens.
-            self._tail_k_min = torch.zeros((L, R1 * H, D), dtype=torch.float32, device=dev)
-            self._tail_k_max = torch.zeros((L, R1 * H, D), dtype=torch.float32, device=dev)
+            self._tail_k_min = torch.zeros((L_own, R1 * H, D), dtype=torch.float32, device=dev)
+            self._tail_k_max = torch.zeros((L_own, R1 * H, D), dtype=torch.float32, device=dev)
             self.sphere_packed = None
             self.sphere_scale = None
             self.sphere_radii = None
             self.sphere_signs = None
         else:
-            self.k_min = torch.zeros((L, R1 * H, M, D), dtype=cfg.kv_dtype, device=dev)
-            self.k_max = torch.zeros((L, R1 * H, M, D), dtype=cfg.kv_dtype, device=dev)
+            self.k_min = torch.zeros((L_own, R1 * H, M, D), dtype=cfg.kv_dtype, device=dev)
+            self.k_max = torch.zeros((L_own, R1 * H, M, D), dtype=cfg.kv_dtype, device=dev)
             self.k_min_scale = None
             self.k_max_scale = None
             self._tail_k_min = None
@@ -1020,6 +1067,10 @@ class OasisMHATokenToKVPool(_KVCacheBase):
 
     def _local_layer(self, layer_id: int) -> int:
         return layer_id - self.start_layer
+
+    def kv_source_idx(self, layer: int) -> int:
+        """Compact owner index in `[0, owner_layer_num)` backing host slabs and block index for `layer`."""
+        return self._layer_to_compact[layer]
 
     def get_key_buffer(self, layer_id: int, scale: float | None = None) -> torch.Tensor:
         return self.k_buffer[self._local_layer(layer_id)]
@@ -1225,7 +1276,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             self._decode_reserved_slabs -= take
             rem -= take
             if self._decode_consume_cb is not None:
-                self._decode_consume_cb(take // self.layer_num)
+                self._decode_consume_cb(take // self.owner_layer_num)
         if rem > 0 and self._extend_reserved_slabs > 0:
             take = min(rem, self._extend_reserved_slabs)
             self._extend_reserved_slabs -= take
@@ -1251,7 +1302,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
     def max_host_tokens(self) -> int:
         if not self.lazy_host_slabs or self.slab_allocator is None or self.slab_allocator.max_slabs is None:
             return self.logical_size
-        return (self.slab_allocator.max_slabs // self.layer_num) * self.host_chunk_blocks * self.page_size
+        return (self.slab_allocator.max_slabs // self.owner_layer_num) * self.host_chunk_blocks * self.page_size
 
     def free_host_tokens(self) -> int:
         """Tokens that can still be backed by host slabs (respects `max_host_slabs`,
@@ -1261,10 +1312,10 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         self.reclaim_recycled_slabs()
         avail_slabs = self.unreserved_free_host_slabs()
         if avail_slabs is not None:
-            return (avail_slabs // self.layer_num) * self.host_chunk_blocks * self.page_size
+            return (avail_slabs // self.owner_layer_num) * self.host_chunk_blocks * self.page_size
         total_chunks = self.cfg.batch_size * self.num_chunks
         used_slabs = self.slab_allocator.allocated_slabs + self.reserved_host_slabs
-        used_chunks = (used_slabs + self.layer_num - 1) // self.layer_num
+        used_chunks = (used_slabs + self.owner_layer_num - 1) // self.owner_layer_num
         return max(0, total_chunks - used_chunks) * self.host_chunk_blocks * self.page_size
 
     def reclaim_recycled_slabs(self, force_min_slabs: int = 0, force_all: bool = False) -> int:
@@ -1319,7 +1370,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 np_view[:, col] = dummy_i64
             else:
                 for l in range(L):
-                    np_view[l, col] = ctypes.c_int64(int(layer_slabs[l].dev_ptr)).value
+                    np_view[l, col] = ctypes.c_int64(int(layer_slabs[self._layer_to_compact[l]].dev_ptr)).value
         dev_flat = self._chunk_ptr_dev_ring[slot][: L * k]
         dev_flat.copy_(self._chunk_ptr_ring[slot][: L * k], non_blocking=True)
         self.host_chunk_ptrs[:, row, c_start:c_end].copy_(dev_flat.view(L, k))
@@ -1358,15 +1409,15 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             return
         if self._slab_recycle_queue:
             self.reclaim_recycled_slabs()
-        L = self.layer_num
-        need = len(missing) * L
+        L_own = self.owner_layer_num
+        need = len(missing) * L_own
         avail = self.slab_allocator.available_slabs()
         if avail is not None and need > avail and self._slab_recycle_queue:
             self.reclaim_recycled_slabs(force_min_slabs=need - avail)
         slabs = self.slab_allocator.alloc(need)
         self._consume_reserved_host_slabs(need)
         for i, c in enumerate(missing):
-            row_chunks[c] = slabs[i * L : (i + 1) * L]
+            row_chunks[c] = slabs[i * L_own : (i + 1) * L_own]
         self._upload_chunk_ptrs(row, missing[0], missing[-1] + 1)
 
     @torch.no_grad()
@@ -1396,15 +1447,16 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         self, layer: int, row: int, blk: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return `(k, v, ks, vs)` host tensors of shape `(H, B, D)` / `(H, B, 1)` for `(layer, row, blk)`."""
+        c_l = self._layer_to_compact[layer]
         if not self.lazy_host_slabs:
             assert self.host_k is not None and self.host_v is not None
-            ks = self.host_k_scale[layer, row, :, blk] if self.host_k_scale is not None else None
-            vs = self.host_v_scale[layer, row, :, blk] if self.host_v_scale is not None else None
-            return self.host_k[layer, row, :, blk], self.host_v[layer, row, :, blk], ks, vs
+            ks = self.host_k_scale[c_l, row, :, blk] if self.host_k_scale is not None else None
+            vs = self.host_v_scale[c_l, row, :, blk] if self.host_v_scale is not None else None
+            return self.host_k[c_l, row, :, blk], self.host_v[c_l, row, :, blk], ks, vs
         c_id = blk >> self.chunk_blk_shift
         c_loc = blk & ((1 << self.chunk_blk_shift) - 1)
         layer_slabs = self._row_chunk_slabs[row][c_id]
-        slab = self._dummy_slab if layer_slabs is None else layer_slabs[layer]
+        slab = self._dummy_slab if layer_slabs is None else layer_slabs[c_l]
         assert slab is not None
         ks = slab.ks[:, c_loc] if slab.ks is not None else None
         vs = slab.vs[:, c_loc] if slab.vs is not None else None
@@ -1441,26 +1493,27 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         n = k_blks.shape[1]
         if n <= 0:
             return
+        c_l = self._layer_to_compact[layer]
         if not self.lazy_host_slabs:
             sl = slice(blk0, blk0 + n)
             if self.cfg.pcie_quant == "wht_int4":
                 assert self.wht_kv_signs is not None
                 qk, sk = quantize_wht_int4_per_token(k_blks, self.wht_kv_signs)
                 qv, sv = quantize_wht_int4_per_token(v_blks, self.wht_kv_signs)
-                self._hk[layer, row, :, sl] = qk
-                self._hv[layer, row, :, sl] = qv
-                self._hks[layer, row, :, sl] = sk
-                self._hvs[layer, row, :, sl] = sv
+                self._hk[c_l, row, :, sl] = qk
+                self._hv[c_l, row, :, sl] = qv
+                self._hks[c_l, row, :, sl] = sk
+                self._hvs[c_l, row, :, sl] = sv
             elif self.cfg.pcie_quant == "int8":
                 qk, sk = _quantize_int8_per_token(k_blks)
                 qv, sv = _quantize_int8_per_token(v_blks)
-                self._hk[layer, row, :, sl] = qk
-                self._hv[layer, row, :, sl] = qv
-                self._hks[layer, row, :, sl] = sk
-                self._hvs[layer, row, :, sl] = sv
+                self._hk[c_l, row, :, sl] = qk
+                self._hv[c_l, row, :, sl] = qv
+                self._hks[c_l, row, :, sl] = sk
+                self._hvs[c_l, row, :, sl] = sv
             else:
-                self._hk[layer, row, :, sl] = k_blks.to(self._hk.dtype)
-                self._hv[layer, row, :, sl] = v_blks.to(self._hv.dtype)
+                self._hk[c_l, row, :, sl] = k_blks.to(self._hk.dtype)
+                self._hv[c_l, row, :, sl] = v_blks.to(self._hv.dtype)
             return
 
         assert self.slab_allocator is not None
@@ -1485,7 +1538,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 take = min(n - pos, c_blk - c_loc)
                 layer_slabs = row_chunks[c_id]
                 assert layer_slabs is not None
-                slab = layer_slabs[layer]
+                slab = layer_slabs[c_l]
                 assert slab.ks is not None and slab.vs is not None
                 dst_sl = slice(c_loc, c_loc + take)
                 src_sl = slice(pos, pos + take)
@@ -1505,7 +1558,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 take = min(n - pos, c_blk - c_loc)
                 layer_slabs = row_chunks[c_id]
                 assert layer_slabs is not None
-                slab = layer_slabs[layer]
+                slab = layer_slabs[c_l]
                 dst_sl = slice(c_loc, c_loc + take)
                 src_sl = slice(pos, pos + take)
                 slab.k[:, dst_sl].copy_(k_cast[:, src_sl], non_blocking=True)
@@ -1546,53 +1599,55 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         v_blks = v_h.reshape(H, nb, B, D)
 
         last_valid = S - (nb - 1) * B
-        if cfg.index_quant == "sphere_int4":
-            assert (
-                self.sphere_packed is not None
-                and self.sphere_scale is not None
-                and self.sphere_radii is not None
-                and self.sphere_signs is not None
-            )
-            rope_dim = cfg.resolved_sphere_rope_dim
-            if last_valid == B:
-                p_out, s_out, r_out = sphere_seal_blocks(k_blks, self.sphere_signs, rope_dim)
-                self.sphere_packed[layer, row, :, :nb].copy_(p_out)
-                self.sphere_scale[layer, row, :, :nb].copy_(s_out)
-                self.sphere_radii[layer, row, :, :nb].copy_(r_out)
-            else:
-                if nb > 1:
-                    p_out, s_out, r_out = sphere_seal_blocks(k_blks[:, : nb - 1], self.sphere_signs, rope_dim)
-                    self.sphere_packed[layer, row, :, : nb - 1].copy_(p_out)
-                    self.sphere_scale[layer, row, :, : nb - 1].copy_(s_out)
-                    self.sphere_radii[layer, row, :, : nb - 1].copy_(r_out)
-                p_last, s_last, r_last = sphere_seal_blocks(
-                    k_blks[:, nb - 1, :last_valid], self.sphere_signs, rope_dim
+        if not self.is_shared_layer[layer]:
+            c_l = self._layer_to_compact[layer]
+            if cfg.index_quant == "sphere_int4":
+                assert (
+                    self.sphere_packed is not None
+                    and self.sphere_scale is not None
+                    and self.sphere_radii is not None
+                    and self.sphere_signs is not None
                 )
-                self.sphere_packed[layer, row, :, nb - 1].copy_(p_last)
-                self.sphere_scale[layer, row, :, nb - 1].copy_(s_last)
-                self.sphere_radii[layer, row, :, nb - 1].copy_(r_last)
-        else:
-            assert self.k_min is not None and self.k_max is not None
-            blk_min = torch.empty((H, nb, D), dtype=cfg.kv_dtype, device=self.device)
-            blk_max = torch.empty((H, nb, D), dtype=cfg.kv_dtype, device=self.device)
-            if nb > 1:
-                blk_min[:, : nb - 1] = k_blks[:, : nb - 1].amin(dim=2)
-                blk_max[:, : nb - 1] = k_blks[:, : nb - 1].amax(dim=2)
-            blk_min[:, nb - 1] = k_blks[:, nb - 1, :last_valid].amin(dim=1)
-            blk_max[:, nb - 1] = k_blks[:, nb - 1, :last_valid].amax(dim=1)
-            if self.k_min_scale is not None and self.k_max_scale is not None:
-                qmn, smn, qmx, smx = _quantize_index_int8(blk_min, blk_max)
-                self.k_min[layer, hs, :nb] = qmn
-                self.k_min_scale[layer, hs, :nb] = smn
-                self.k_max[layer, hs, :nb] = qmx
-                self.k_max_scale[layer, hs, :nb] = smx
-                assert self._tail_k_min is not None and self._tail_k_max is not None
-                self._tail_k_min[layer, hs] = blk_min[:, nb - 1].float()
-                self._tail_k_max[layer, hs] = blk_max[:, nb - 1].float()
+                rope_dim = cfg.resolved_sphere_rope_dim
+                if last_valid == B:
+                    p_out, s_out, r_out = sphere_seal_blocks(k_blks, self.sphere_signs, rope_dim)
+                    self.sphere_packed[c_l, row, :, :nb].copy_(p_out)
+                    self.sphere_scale[c_l, row, :, :nb].copy_(s_out)
+                    self.sphere_radii[c_l, row, :, :nb].copy_(r_out)
+                else:
+                    if nb > 1:
+                        p_out, s_out, r_out = sphere_seal_blocks(k_blks[:, : nb - 1], self.sphere_signs, rope_dim)
+                        self.sphere_packed[c_l, row, :, : nb - 1].copy_(p_out)
+                        self.sphere_scale[c_l, row, :, : nb - 1].copy_(s_out)
+                        self.sphere_radii[c_l, row, :, : nb - 1].copy_(r_out)
+                    p_last, s_last, r_last = sphere_seal_blocks(
+                        k_blks[:, nb - 1, :last_valid], self.sphere_signs, rope_dim
+                    )
+                    self.sphere_packed[c_l, row, :, nb - 1].copy_(p_last)
+                    self.sphere_scale[c_l, row, :, nb - 1].copy_(s_last)
+                    self.sphere_radii[c_l, row, :, nb - 1].copy_(r_last)
             else:
-                self.k_min[layer, hs, :nb] = blk_min
-                self.k_max[layer, hs, :nb] = blk_max
-        self._write_host_blocks(layer, row, 0, k_blks, v_blks)
+                assert self.k_min is not None and self.k_max is not None
+                blk_min = torch.empty((H, nb, D), dtype=cfg.kv_dtype, device=self.device)
+                blk_max = torch.empty((H, nb, D), dtype=cfg.kv_dtype, device=self.device)
+                if nb > 1:
+                    blk_min[:, : nb - 1] = k_blks[:, : nb - 1].amin(dim=2)
+                    blk_max[:, : nb - 1] = k_blks[:, : nb - 1].amax(dim=2)
+                blk_min[:, nb - 1] = k_blks[:, nb - 1, :last_valid].amin(dim=1)
+                blk_max[:, nb - 1] = k_blks[:, nb - 1, :last_valid].amax(dim=1)
+                if self.k_min_scale is not None and self.k_max_scale is not None:
+                    qmn, smn, qmx, smx = _quantize_index_int8(blk_min, blk_max)
+                    self.k_min[c_l, hs, :nb] = qmn
+                    self.k_min_scale[c_l, hs, :nb] = smn
+                    self.k_max[c_l, hs, :nb] = qmx
+                    self.k_max_scale[c_l, hs, :nb] = smx
+                    assert self._tail_k_min is not None and self._tail_k_max is not None
+                    self._tail_k_min[c_l, hs] = blk_min[:, nb - 1].float()
+                    self._tail_k_max[c_l, hs] = blk_max[:, nb - 1].float()
+                else:
+                    self.k_min[c_l, hs, :nb] = blk_min
+                    self.k_max[c_l, hs, :nb] = blk_max
+            self._write_host_blocks(layer, row, 0, k_blks, v_blks)
 
         self.gpu_to_cpu[layer, hs].fill_(-1)
         self.cpu_to_gpu[layer, hs].fill_(-1)
@@ -1651,21 +1706,22 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         vs_sl: torch.Tensor | None,
     ) -> None:
         """Write `(H, off_end - off_start, D)` (and optional scales) into a single block's token slice."""
+        c_l = self._layer_to_compact[layer]
         tok_sl = slice(off_start, off_end)
         if not self.lazy_host_slabs:
             assert self._hk is not None and self._hv is not None
-            self._hk[layer, row, :, blk, tok_sl] = k_sl
-            self._hv[layer, row, :, blk, tok_sl] = v_sl
+            self._hk[c_l, row, :, blk, tok_sl] = k_sl
+            self._hv[c_l, row, :, blk, tok_sl] = v_sl
             if ks_sl is not None and vs_sl is not None:
                 assert self._hks is not None and self._hvs is not None
-                self._hks[layer, row, :, blk, tok_sl] = ks_sl
-                self._hvs[layer, row, :, blk, tok_sl] = vs_sl
+                self._hks[c_l, row, :, blk, tok_sl] = ks_sl
+                self._hvs[c_l, row, :, blk, tok_sl] = vs_sl
             return
         c_id = blk >> self.chunk_blk_shift
         c_loc = blk & (self.host_chunk_blocks - 1)
         layer_slabs = self._row_chunk_slabs[row][c_id]
         assert layer_slabs is not None, f"host chunk ({row}, {c_id}) not allocated"
-        slab = layer_slabs[layer]
+        slab = layer_slabs[c_l]
         slab.k[:, c_loc, tok_sl].copy_(k_sl, non_blocking=True)
         slab.v[:, c_loc, tok_sl].copy_(v_sl, non_blocking=True)
         if ks_sl is not None and vs_sl is not None:
@@ -1689,6 +1745,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         `k_cur` and `v_cur` are token-major `(e, H, D)`.
         """
         cfg = self.cfg
+        if self.is_shared_layer[layer]:
+            raise ValueError(
+                f"store_prefill_chunk called on shared-KV layer {layer} (owner is {self.layer_kv_source[layer]})"
+            )
+        c_l = self._layer_to_compact[layer]
         e, H, D = k_cur.shape
         if e == 0:
             return
@@ -1790,11 +1851,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 v_mid = v_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, host_dim)
                 if not self.lazy_host_slabs:
                     sl = slice(blk0, blk0 + n_full)
-                    self._hk[layer, row, :, sl] = k_mid
-                    self._hv[layer, row, :, sl] = v_mid
+                    self._hk[c_l, row, :, sl] = k_mid
+                    self._hv[c_l, row, :, sl] = v_mid
                     if ks_store is not None and vs_store is not None:
-                        self._hks[layer, row, :, sl] = ks_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, 1)
-                        self._hvs[layer, row, :, sl] = vs_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, 1)
+                        self._hks[c_l, row, :, sl] = ks_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, 1)
+                        self._hvs[c_l, row, :, sl] = vs_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, 1)
                 else:
                     ks_mid = ks_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, 1) if ks_store is not None else None
                     vs_mid = vs_store[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, 1) if vs_store is not None else None
@@ -1810,7 +1871,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                         take = min(n_full - bpos, c_blk - c_loc)
                         layer_slabs = row_chunks[c_id]
                         assert layer_slabs is not None
-                        slab = layer_slabs[layer]
+                        slab = layer_slabs[c_l]
                         dst_sl = slice(c_loc, c_loc + take)
                         src_sl = slice(bpos, bpos + take)
                         slab.k[:, dst_sl].copy_(k_mid[:, src_sl], non_blocking=True)
@@ -1872,9 +1933,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     k_prev = tmp_k.transpose(0, 1)
                 k_full_head = torch.cat([k_prev, k_head], dim=1)
                 p_h, s_h, r_h = sphere_seal_blocks(k_full_head, self.sphere_signs, rope_dim)
-                self.sphere_packed[layer, row, :, head_blk].copy_(p_h)
-                self.sphere_scale[layer, row, :, head_blk].copy_(s_h)
-                self.sphere_radii[layer, row, :, head_blk].copy_(r_h)
+                self.sphere_packed[c_l, row, :, head_blk].copy_(p_h)
+                self.sphere_scale[c_l, row, :, head_blk].copy_(s_h)
+                self.sphere_radii[c_l, row, :, head_blk].copy_(r_h)
                 tok_idx = head_cnt
                 pos_cur += head_cnt
 
@@ -1885,9 +1946,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 blk0 = pos_cur // B
                 k_mid = k_h[:, tok_idx : tok_idx + n_full * B].reshape(H, n_full, B, D)
                 p_m, s_m, r_m = sphere_seal_blocks(k_mid, self.sphere_signs, rope_dim)
-                self.sphere_packed[layer, row, :, blk0 : blk0 + n_full].copy_(p_m)
-                self.sphere_scale[layer, row, :, blk0 : blk0 + n_full].copy_(s_m)
-                self.sphere_radii[layer, row, :, blk0 : blk0 + n_full].copy_(r_m)
+                self.sphere_packed[c_l, row, :, blk0 : blk0 + n_full].copy_(p_m)
+                self.sphere_scale[c_l, row, :, blk0 : blk0 + n_full].copy_(s_m)
+                self.sphere_radii[c_l, row, :, blk0 : blk0 + n_full].copy_(r_m)
                 tok_idx += n_full * B
                 pos_cur += n_full * B
 
@@ -1896,9 +1957,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 tail_blk = pos_cur // B
                 k_tail = k_h[:, tok_idx:e]
                 p_t, s_t, r_t = sphere_seal_blocks(k_tail, self.sphere_signs, rope_dim)
-                self.sphere_packed[layer, row, :, tail_blk].copy_(p_t)
-                self.sphere_scale[layer, row, :, tail_blk].copy_(s_t)
-                self.sphere_radii[layer, row, :, tail_blk].copy_(r_t)
+                self.sphere_packed[c_l, row, :, tail_blk].copy_(p_t)
+                self.sphere_scale[c_l, row, :, tail_blk].copy_(s_t)
+                self.sphere_radii[c_l, row, :, tail_blk].copy_(r_t)
         else:
             assert self.k_min is not None and self.k_max is not None
             use_i8_idx = self.k_min_scale is not None and self.k_max_scale is not None
@@ -1915,18 +1976,18 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 h_max = k_head.amax(dim=1)
                 if use_i8_idx:
                     assert self._tail_k_min is not None and self._tail_k_max is not None
-                    cur_min = torch.minimum(self._tail_k_min[layer, hs], h_min.float())
-                    cur_max = torch.maximum(self._tail_k_max[layer, hs], h_max.float())
-                    self._tail_k_min[layer, hs] = cur_min
-                    self._tail_k_max[layer, hs] = cur_max
+                    cur_min = torch.minimum(self._tail_k_min[c_l, hs], h_min.float())
+                    cur_max = torch.maximum(self._tail_k_max[c_l, hs], h_max.float())
+                    self._tail_k_min[c_l, hs] = cur_min
+                    self._tail_k_max[c_l, hs] = cur_max
                     qmn, smn, qmx, smx = _quantize_index_int8(cur_min, cur_max)
-                    self.k_min[layer, hs, head_blk] = qmn
-                    self.k_min_scale[layer, hs, head_blk] = smn
-                    self.k_max[layer, hs, head_blk] = qmx
-                    self.k_max_scale[layer, hs, head_blk] = smx
+                    self.k_min[c_l, hs, head_blk] = qmn
+                    self.k_min_scale[c_l, hs, head_blk] = smn
+                    self.k_max[c_l, hs, head_blk] = qmx
+                    self.k_max_scale[c_l, hs, head_blk] = smx
                 else:
-                    self.k_min[layer, hs, head_blk] = torch.minimum(self.k_min[layer, hs, head_blk], h_min)
-                    self.k_max[layer, hs, head_blk] = torch.maximum(self.k_max[layer, hs, head_blk], h_max)
+                    self.k_min[c_l, hs, head_blk] = torch.minimum(self.k_min[c_l, hs, head_blk], h_min)
+                    self.k_max[c_l, hs, head_blk] = torch.maximum(self.k_max[c_l, hs, head_blk], h_max)
                 tok_idx = head_cnt
                 pos_cur += head_cnt
 
@@ -1941,16 +2002,16 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 if use_i8_idx:
                     assert self._tail_k_min is not None and self._tail_k_max is not None
                     qmn, smn, qmx, smx = _quantize_index_int8(m_min, m_max)
-                    self.k_min[layer, hs, blk0 : blk0 + n_full] = qmn
-                    self.k_min_scale[layer, hs, blk0 : blk0 + n_full] = smn
-                    self.k_max[layer, hs, blk0 : blk0 + n_full] = qmx
-                    self.k_max_scale[layer, hs, blk0 : blk0 + n_full] = smx
+                    self.k_min[c_l, hs, blk0 : blk0 + n_full] = qmn
+                    self.k_min_scale[c_l, hs, blk0 : blk0 + n_full] = smn
+                    self.k_max[c_l, hs, blk0 : blk0 + n_full] = qmx
+                    self.k_max_scale[c_l, hs, blk0 : blk0 + n_full] = smx
                     if rem == n_full * B:
-                        self._tail_k_min[layer, hs] = m_min[:, n_full - 1].float()
-                        self._tail_k_max[layer, hs] = m_max[:, n_full - 1].float()
+                        self._tail_k_min[c_l, hs] = m_min[:, n_full - 1].float()
+                        self._tail_k_max[c_l, hs] = m_max[:, n_full - 1].float()
                 else:
-                    self.k_min[layer, hs, blk0 : blk0 + n_full] = m_min
-                    self.k_max[layer, hs, blk0 : blk0 + n_full] = m_max
+                    self.k_min[c_l, hs, blk0 : blk0 + n_full] = m_min
+                    self.k_max[c_l, hs, blk0 : blk0 + n_full] = m_max
                 tok_idx += n_full * B
                 pos_cur += n_full * B
 
@@ -1962,21 +2023,24 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 t_max = k_tail.amax(dim=1)
                 if use_i8_idx:
                     assert self._tail_k_min is not None and self._tail_k_max is not None
-                    self._tail_k_min[layer, hs] = t_min.float()
-                    self._tail_k_max[layer, hs] = t_max.float()
+                    self._tail_k_min[c_l, hs] = t_min.float()
+                    self._tail_k_max[c_l, hs] = t_max.float()
                     qmn, smn, qmx, smx = _quantize_index_int8(t_min, t_max)
-                    self.k_min[layer, hs, tail_blk] = qmn
-                    self.k_min_scale[layer, hs, tail_blk] = smn
-                    self.k_max[layer, hs, tail_blk] = qmx
-                    self.k_max_scale[layer, hs, tail_blk] = smx
+                    self.k_min[c_l, hs, tail_blk] = qmn
+                    self.k_min_scale[c_l, hs, tail_blk] = smn
+                    self.k_max[c_l, hs, tail_blk] = qmx
+                    self.k_max_scale[c_l, hs, tail_blk] = smx
                 else:
-                    self.k_min[layer, hs, tail_blk] = t_min
-                    self.k_max[layer, hs, tail_blk] = t_max
+                    self.k_min[c_l, hs, tail_blk] = t_min
+                    self.k_max[c_l, hs, tail_blk] = t_max
 
         # 3. Mirror exact unquantized sink blocks and trailing local_blocks ring directly into
-        #    the row's bound W GPU pages so `seed_resident_from_host` preserves exact BF16/FP16
-        #    sink & local/tail windows even under `pcie_quant="int8"`.
+        #    the row's bound W GPU pages (for this owner and any dependent shared-KV layers) so
+        #    `seed_resident_from_host` preserves exact BF16/FP16 sink & local/tail windows even
+        #    under `pcie_quant="int8"`.
         if self.is_row_bound(row):
+            mirror_layers = (layer, *self.shared_dependents[layer])
+            is_last_owner = layer == self.owner_layers[-1]
             k_h_exact = k_dev.transpose(0, 1)  # (H, e, D)
             v_h_exact = v_dev.transpose(0, 1)
             sink_tok_end = cfg.sink_blocks * B
@@ -1990,9 +2054,10 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     src0 = b_start - p
                     src1 = b_end - p
                     page = self._page(row, b)
-                    self.k_buffer[layer][page, :, off0:off1].copy_(k_h_exact[:, src0:src1])
-                    self.v_buffer[layer][page, :, off0:off1].copy_(v_h_exact[:, src0:src1])
-                if layer == cfg.num_layers - 1:
+                    for ml in mirror_layers:
+                        self.k_buffer[ml][page, :, off0:off1].copy_(k_h_exact[:, src0:src1])
+                        self.v_buffer[ml][page, :, off0:off1].copy_(v_h_exact[:, src0:src1])
+                if is_last_owner:
                     self._stream_sink_seeded[row] = True
 
             local_tok_start = max(p, sink_tok_end, (blk_end - cfg.local_blocks) * B)
@@ -2009,9 +2074,10 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     src1 = b_end - p
                     rel = b % lb
                     page = self._page(row, ring_base + rel)
-                    self.k_buffer[layer][page, :, off0:off1].copy_(k_h_exact[:, src0:src1])
-                    self.v_buffer[layer][page, :, off0:off1].copy_(v_h_exact[:, src0:src1])
-                    if layer == cfg.num_layers - 1:
+                    for ml in mirror_layers:
+                        self.k_buffer[ml][page, :, off0:off1].copy_(k_h_exact[:, src0:src1])
+                        self.v_buffer[ml][page, :, off0:off1].copy_(v_h_exact[:, src0:src1])
+                    if is_last_owner:
                         ring_blks[rel] = b
 
     @torch.no_grad()
@@ -2087,6 +2153,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             return
 
         # CPU / fallback path over lazy slabs or eager host tier.
+        c_l = self._layer_to_compact[layer]
         blk0 = tok_start // B
         blk1 = (tok_start + n_tok + B - 1) // B
         off0 = tok_start - blk0 * B
@@ -2095,18 +2162,18 @@ class OasisMHATokenToKVPool(_KVCacheBase):
 
         if not self.lazy_host_slabs:
             assert self._hk is not None and self._hv is not None
-            k_blks = self._hk[layer, row, :, blk0:blk1].to(device=dev, non_blocking=True)
-            v_blks = self._hv[layer, row, :, blk0:blk1].to(device=dev, non_blocking=True)
+            k_blks = self._hk[c_l, row, :, blk0:blk1].to(device=dev, non_blocking=True)
+            v_blks = self._hv[c_l, row, :, blk0:blk1].to(device=dev, non_blocking=True)
             if pcie_wht4:
                 assert self._hks is not None and self._hvs is not None and self.wht_kv_signs is not None
-                ks_blks = self._hks[layer, row, :, blk0:blk1].to(device=dev, non_blocking=True)
-                vs_blks = self._hvs[layer, row, :, blk0:blk1].to(device=dev, non_blocking=True)
+                ks_blks = self._hks[c_l, row, :, blk0:blk1].to(device=dev, non_blocking=True)
+                vs_blks = self._hvs[c_l, row, :, blk0:blk1].to(device=dev, non_blocking=True)
                 k_blks = dequantize_wht_int4_per_token(k_blks, ks_blks, self.wht_kv_signs, out_dtype)
                 v_blks = dequantize_wht_int4_per_token(v_blks, vs_blks, self.wht_kv_signs, out_dtype)
             elif pcie_int8:
                 assert self._hks is not None and self._hvs is not None
-                ks_blks = self._hks[layer, row, :, blk0:blk1].to(device=dev, non_blocking=True)
-                vs_blks = self._hvs[layer, row, :, blk0:blk1].to(device=dev, non_blocking=True)
+                ks_blks = self._hks[c_l, row, :, blk0:blk1].to(device=dev, non_blocking=True)
+                vs_blks = self._hvs[c_l, row, :, blk0:blk1].to(device=dev, non_blocking=True)
                 k_blks = _dequantize_int8_per_token(k_blks, ks_blks, out_dtype)
                 v_blks = _dequantize_int8_per_token(v_blks, vs_blks, out_dtype)
             else:
@@ -2125,7 +2192,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 c_loc = cur & mask
                 take = min(blk1 - cur, c_blk - c_loc)
                 layer_slabs = row_chunks[c_id]
-                slab = self._dummy_slab if layer_slabs is None else layer_slabs[layer]
+                slab = self._dummy_slab if layer_slabs is None else layer_slabs[c_l]
                 assert slab is not None
                 kp = slab.k[:, c_loc : c_loc + take].to(device=dev, non_blocking=True)
                 vp = slab.v[:, c_loc : c_loc + take].to(device=dev, non_blocking=True)
@@ -2395,6 +2462,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         caching or paused multi-turn session spilling."""
         cfg = self.cfg
         L, H, B, D = cfg.num_layers, self.head_num, cfg.block_size, cfg.head_dim
+        L_own = self.owner_layer_num
         live_seq_len = int(self.seq_lens[row])
         raw_seq_len = live_seq_len if seq_len_override is None else int(seq_len_override)
         if raw_seq_len <= 0:
@@ -2439,7 +2507,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     if cfg.index_quant == "sphere_int4"
                     else None
                 )
-                for l in range(L):
+                for c_l, l in enumerate(self.owner_layers):
                     self._flush_slot_to_host(l, row, tail_slot, tail_blk)
                     if cfg.index_quant == "sphere_int4":
                         assert (
@@ -2453,9 +2521,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                         tail_page = self._page(row, tail_slot)
                         sphere_seal_single_blocks(
                             self.k_buffer[l][tail_page].unsqueeze(0),
-                            self.sphere_packed[l],
-                            self.sphere_scale[l],
-                            self.sphere_radii[l],
+                            self.sphere_packed[c_l],
+                            self.sphere_scale[c_l],
+                            self.sphere_radii[c_l],
                             sphere_row_t,
                             sphere_blk_t,
                             self.sphere_signs,
@@ -2464,11 +2532,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     elif self.k_min_scale is not None and self.k_max_scale is not None:
                         assert self._tail_k_min is not None and self._tail_k_max is not None
                         assert self.k_min is not None and self.k_max is not None
-                        qmn, smn, qmx, smx = _quantize_index_int8(self._tail_k_min[l, hs], self._tail_k_max[l, hs])
-                        self.k_min[l, hs, tail_blk] = qmn
-                        self.k_min_scale[l, hs, tail_blk] = smn
-                        self.k_max[l, hs, tail_blk] = qmx
-                        self.k_max_scale[l, hs, tail_blk] = smx
+                        qmn, smn, qmx, smx = _quantize_index_int8(self._tail_k_min[c_l, hs], self._tail_k_max[c_l, hs])
+                        self.k_min[c_l, hs, tail_blk] = qmn
+                        self.k_min_scale[c_l, hs, tail_blk] = smn
+                        self.k_max[c_l, hs, tail_blk] = qmx
+                        self.k_max_scale[c_l, hs, tail_blk] = smx
 
         # Ensure any in-flight GPU->host writes on current stream are visible on CPU.
         if self.device.type == "cuda":
@@ -2486,10 +2554,10 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 host_ks = None
                 host_vs = None
         else:
-            host_k = torch.empty((L, H, nb, B, host_dim), dtype=host_dtype)
-            host_v = torch.empty((L, H, nb, B, host_dim), dtype=host_dtype)
-            host_ks = torch.empty((L, H, nb, B, 1), dtype=torch.float32) if has_host_scales else None
-            host_vs = torch.empty((L, H, nb, B, 1), dtype=torch.float32) if has_host_scales else None
+            host_k = torch.empty((L_own, H, nb, B, host_dim), dtype=host_dtype)
+            host_v = torch.empty((L_own, H, nb, B, host_dim), dtype=host_dtype)
+            host_ks = torch.empty((L_own, H, nb, B, 1), dtype=torch.float32) if has_host_scales else None
+            host_vs = torch.empty((L_own, H, nb, B, 1), dtype=torch.float32) if has_host_scales else None
             c_blk = self.host_chunk_blocks
             shift = self.chunk_blk_shift
             mask = c_blk - 1
@@ -2502,15 +2570,15 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 layer_slabs = row_chunks[c_id]
                 if layer_slabs is None:
                     raise RuntimeError(f"export_snapshot: row {row} missing host chunk slab c_id={c_id}")
-                for l in range(L):
-                    slab = layer_slabs[l]
-                    host_k[l, :, cur : cur + take].copy_(slab.k[:, c_loc : c_loc + take])
-                    host_v[l, :, cur : cur + take].copy_(slab.v[:, c_loc : c_loc + take])
+                for c_l in range(L_own):
+                    slab = layer_slabs[c_l]
+                    host_k[c_l, :, cur : cur + take].copy_(slab.k[:, c_loc : c_loc + take])
+                    host_v[c_l, :, cur : cur + take].copy_(slab.v[:, c_loc : c_loc + take])
                     if has_host_scales:
                         assert host_ks is not None and host_vs is not None
                         assert slab.ks is not None and slab.vs is not None
-                        host_ks[l, :, cur : cur + take].copy_(slab.ks[:, c_loc : c_loc + take])
-                        host_vs[l, :, cur : cur + take].copy_(slab.vs[:, c_loc : c_loc + take])
+                        host_ks[c_l, :, cur : cur + take].copy_(slab.ks[:, c_loc : c_loc + take])
+                        host_vs[c_l, :, cur : cur + take].copy_(slab.vs[:, c_loc : c_loc + take])
                 cur += take
 
         # Zero any trailing padding tokens in an unaligned final exported block so stale data never leaks.
@@ -2600,11 +2668,14 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 "slot_valid": slot_valid_list,
             }
 
+        sig = build_config_sig(cfg, model_id=model_id)
+        if self.has_shared_kv:
+            sig["layer_kv_source"] = list(self.layer_kv_source)
         return OasisKVSnapshot(
             key=key,
             seq_len=export_seq_len,
             n_blocks=nb,
-            config_sig=build_config_sig(cfg, model_id=model_id),
+            config_sig=sig,
             host_k=host_k,
             host_v=host_v,
             host_k_scale=host_ks,
@@ -2635,7 +2706,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         """
         cfg = self.cfg
         L, H, B, D = cfg.num_layers, self.head_num, cfg.block_size, cfg.head_dim
-        snap.validate_compatible(build_config_sig(cfg, model_id=model_id))
+        L_own = self.owner_layer_num
+        expected_sig = build_config_sig(cfg, model_id=model_id)
+        if self.has_shared_kv:
+            expected_sig["layer_kv_source"] = list(self.layer_kv_source)
+        snap.validate_compatible(expected_sig)
         if snap.seq_len > cfg.max_seq_len:
             raise ValueError(f"Snapshot seq_len ({snap.seq_len}) exceeds pool max_seq_len ({cfg.max_seq_len})")
         nb = (snap.seq_len + B - 1) // B
@@ -2648,14 +2723,14 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         # Validate exact tensor shapes before mutating row state.
         has_host_scales = cfg.pcie_quant in ("int8", "wht_int4")
         host_dim = D // 2 if cfg.pcie_quant == "wht_int4" else D
-        exp_kv_shape = (L, H, nb, B, host_dim)
+        exp_kv_shape = (L_own, H, nb, B, host_dim)
         if tuple(snap.host_k.shape) != exp_kv_shape or tuple(snap.host_v.shape) != exp_kv_shape:
             raise ValueError(
                 f"Snapshot host_k/host_v shape mismatch: got {tuple(snap.host_k.shape)}/{tuple(snap.host_v.shape)}, "
                 f"expected {exp_kv_shape}"
             )
         if has_host_scales:
-            exp_sc_shape = (L, H, nb, B, 1)
+            exp_sc_shape = (L_own, H, nb, B, 1)
             if (
                 snap.host_k_scale is None
                 or snap.host_v_scale is None
@@ -2713,15 +2788,15 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 take = min(nb - cur, c_blk - c_loc)
                 layer_slabs = row_chunks[c_id]
                 assert layer_slabs is not None
-                for l in range(L):
-                    slab = layer_slabs[l]
-                    slab.k[:, c_loc : c_loc + take].copy_(snap.host_k[l, :, cur : cur + take])
-                    slab.v[:, c_loc : c_loc + take].copy_(snap.host_v[l, :, cur : cur + take])
+                for c_l in range(L_own):
+                    slab = layer_slabs[c_l]
+                    slab.k[:, c_loc : c_loc + take].copy_(snap.host_k[c_l, :, cur : cur + take])
+                    slab.v[:, c_loc : c_loc + take].copy_(snap.host_v[c_l, :, cur : cur + take])
                     if has_host_scales:
                         assert slab.ks is not None and slab.vs is not None
                         assert snap.host_k_scale is not None and snap.host_v_scale is not None
-                        slab.ks[:, c_loc : c_loc + take].copy_(snap.host_k_scale[l, :, cur : cur + take])
-                        slab.vs[:, c_loc : c_loc + take].copy_(snap.host_v_scale[l, :, cur : cur + take])
+                        slab.ks[:, c_loc : c_loc + take].copy_(snap.host_k_scale[c_l, :, cur : cur + take])
+                        slab.vs[:, c_loc : c_loc + take].copy_(snap.host_v_scale[c_l, :, cur : cur + take])
                 cur += take
 
         # Upload compressed block index to device (zero index recomputation; clear stale tail entries).
@@ -2734,9 +2809,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 and self.sphere_radii is not None
             )
             if (
-                tuple(idx["sphere_packed"].shape) != (L, H, nb, D // 2)
-                or tuple(idx["sphere_scale"].shape) != (L, H, nb)
-                or tuple(idx["sphere_radii"].shape) != (L, H, nb, 2)
+                tuple(idx["sphere_packed"].shape) != (L_own, H, nb, D // 2)
+                or tuple(idx["sphere_scale"].shape) != (L_own, H, nb)
+                or tuple(idx["sphere_radii"].shape) != (L_own, H, nb, 2)
             ):
                 raise ValueError("Snapshot SphereIndex tensor shape mismatch")
             self.sphere_packed[:, row, :, nb:].zero_()
@@ -2755,12 +2830,12 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 and self._tail_k_max is not None
             )
             if (
-                tuple(idx["k_min"].shape) != (L, H, nb, D)
-                or tuple(idx["k_max"].shape) != (L, H, nb, D)
-                or tuple(idx["k_min_scale"].shape) != (L, H, nb, 1)
-                or tuple(idx["k_max_scale"].shape) != (L, H, nb, 1)
-                or tuple(idx["tail_k_min"].shape) != (L, H, D)
-                or tuple(idx["tail_k_max"].shape) != (L, H, D)
+                tuple(idx["k_min"].shape) != (L_own, H, nb, D)
+                or tuple(idx["k_max"].shape) != (L_own, H, nb, D)
+                or tuple(idx["k_min_scale"].shape) != (L_own, H, nb, 1)
+                or tuple(idx["k_max_scale"].shape) != (L_own, H, nb, 1)
+                or tuple(idx["tail_k_min"].shape) != (L_own, H, D)
+                or tuple(idx["tail_k_max"].shape) != (L_own, H, D)
             ):
                 raise ValueError("Snapshot INT8 Quest index tensor shape mismatch")
             self.k_min[:, hs, nb:].zero_()
@@ -2775,7 +2850,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             self._tail_k_max[:, hs].copy_(idx["tail_k_max"].to(dev, non_blocking=True))
         else:
             assert self.k_min is not None and self.k_max is not None
-            if tuple(idx["k_min"].shape) != (L, H, nb, D) or tuple(idx["k_max"].shape) != (L, H, nb, D):
+            if tuple(idx["k_min"].shape) != (L_own, H, nb, D) or tuple(idx["k_max"].shape) != (L_own, H, nb, D):
                 raise ValueError("Snapshot Quest index tensor shape mismatch")
             self.k_min[:, hs, nb:].zero_()
             self.k_max[:, hs, nb:].zero_()
@@ -2857,7 +2932,8 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         sparse_ops: list[tuple[int, int]] = []
         fallback_ops: list[tuple[int, int]] = []
         can_fuse = (
-            cfg.pcie_quant != "wht_int4"
+            not self.has_shared_kv
+            and cfg.pcie_quant != "wht_int4"
             and self._uva_ext is not None
             and self.device.type == "cuda"
             and cfg.kv_dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -3102,7 +3178,8 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             else None
         )
         for l in range(cfg.num_layers):
-            if blk > 0:
+            if blk > 0 and not self.is_shared_layer[l]:
+                c_l = self._layer_to_compact[l]
                 prev = blk - 1
                 prev_slot = prev if prev < cfg.sink_blocks else self.tail_slot
                 self._flush_slot_to_host(l, row, prev_slot, prev)
@@ -3118,9 +3195,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     prev_page = self._page(row, prev_slot)
                     sphere_seal_single_blocks(
                         self.k_buffer[l][prev_page].unsqueeze(0),
-                        self.sphere_packed[l],
-                        self.sphere_scale[l],
-                        self.sphere_radii[l],
+                        self.sphere_packed[c_l],
+                        self.sphere_scale[c_l],
+                        self.sphere_radii[c_l],
                         sphere_row_t,
                         sphere_prev_t,
                         self.sphere_signs,
@@ -3128,11 +3205,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                     )
                 elif self.k_min_scale is not None and self.k_max_scale is not None:
                     assert self._tail_k_min is not None and self._tail_k_max is not None
-                    qmn, smn, qmx, smx = _quantize_index_int8(self._tail_k_min[l, hs], self._tail_k_max[l, hs])
-                    self.k_min[l, hs, prev] = qmn
-                    self.k_min_scale[l, hs, prev] = smn
-                    self.k_max[l, hs, prev] = qmx
-                    self.k_max_scale[l, hs, prev] = smx
+                    qmn, smn, qmx, smx = _quantize_index_int8(self._tail_k_min[c_l, hs], self._tail_k_max[c_l, hs])
+                    self.k_min[c_l, hs, prev] = qmn
+                    self.k_min_scale[c_l, hs, prev] = smn
+                    self.k_max[c_l, hs, prev] = qmx
+                    self.k_max_scale[c_l, hs, prev] = smx
             slot = blk if blk < cfg.sink_blocks else self.tail_slot
             if slot == self.tail_slot:
                 prev_tail = (blk - 1) if blk > cfg.sink_blocks else -1
@@ -3180,41 +3257,58 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         `rows`/`positions` are `(bs,)` int64 on device; `k`/`v` are `(bs, H, D)`. Block-boundary
         rotation must already have run (`begin_new_block`). Padding entries use the dummy row.
         """
-        if self._uva_ext is not None and self.cfg.index_quant != "sphere_int4":
+        if self.is_shared_layer[layer]:
+            raise ValueError(
+                f"append_decode_tokens called on shared-KV layer {layer} (owner is {self.layer_kv_source[layer]})"
+            )
+        c_l = self._layer_to_compact[layer]
+        deps = self.shared_dependents[layer]
+        cfg = self.cfg
+        H = self.head_num
+        B = cfg.block_size
+        if self._uva_ext is not None and cfg.index_quant != "sphere_int4":
             if self._tail_k_min is not None and self._tail_k_max is not None:
                 self._uva_ext.append_decode_paged_hnd_tail_f32(
                     self.k_buffer[layer],
                     self.v_buffer[layer],
-                    self._tail_k_min[layer],
-                    self._tail_k_max[layer],
+                    self._tail_k_min[c_l],
+                    self._tail_k_max[c_l],
                     self.block_table,
                     k,
                     v,
                     rows,
                     positions,
-                    self.cfg.sink_blocks,
+                    cfg.sink_blocks,
                     self.tail_slot,
-                    self.cfg.max_blocks,
+                    cfg.max_blocks,
                 )
             else:
                 assert self.k_min is not None and self.k_max is not None
                 self._uva_ext.append_decode_paged_hnd(
                     self.k_buffer[layer],
                     self.v_buffer[layer],
-                    self.k_min[layer],
-                    self.k_max[layer],
+                    self.k_min[c_l],
+                    self.k_max[c_l],
                     self.block_table,
                     k,
                     v,
                     rows,
                     positions,
-                    self.cfg.sink_blocks,
+                    cfg.sink_blocks,
                     self.tail_slot,
                 )
+            if deps:
+                blk = positions // B
+                off = positions % B
+                slot = torch.where(blk < cfg.sink_blocks, blk, torch.full_like(blk, self.tail_slot))
+                page = self.block_table[rows, slot]
+                kd = k.reshape(-1, H, self.head_dim).to(cfg.kv_dtype)
+                vd = v.reshape(-1, H, self.head_dim).to(cfg.kv_dtype)
+                h = self._h_arange[None, :]
+                for dep in deps:
+                    self.k_buffer[dep][page[:, None], h, off[:, None]] = kd
+                    self.v_buffer[dep][page[:, None], h, off[:, None]] = vd
             return
-        cfg = self.cfg
-        H = self.head_num
-        B = cfg.block_size
         blk = positions // B
         off = positions % B
         slot = torch.where(blk < cfg.sink_blocks, blk, torch.full_like(blk, self.tail_slot))
@@ -3224,6 +3318,9 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         h = self._h_arange[None, :]
         self.k_buffer[layer][page[:, None], h, off[:, None]] = kd
         self.v_buffer[layer][page[:, None], h, off[:, None]] = vd
+        for dep in deps:
+            self.k_buffer[dep][page[:, None], h, off[:, None]] = kd
+            self.v_buffer[dep][page[:, None], h, off[:, None]] = vd
         if cfg.index_quant == "sphere_int4":
             return
 
@@ -3231,17 +3328,17 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         first = (off == 0)[:, None, None]
         if self._tail_k_min is not None and self._tail_k_max is not None:
             kf = kd.float()
-            old_min = self._tail_k_min[layer][rh]
-            old_max = self._tail_k_max[layer][rh]
-            self._tail_k_min[layer][rh] = torch.where(first, kf, torch.minimum(old_min, kf))
-            self._tail_k_max[layer][rh] = torch.where(first, kf, torch.maximum(old_max, kf))
+            old_min = self._tail_k_min[c_l][rh]
+            old_max = self._tail_k_max[c_l][rh]
+            self._tail_k_min[c_l][rh] = torch.where(first, kf, torch.minimum(old_min, kf))
+            self._tail_k_max[c_l][rh] = torch.where(first, kf, torch.maximum(old_max, kf))
         else:
             assert self.k_min is not None and self.k_max is not None
             b2 = blk[:, None].expand_as(rh)
-            old_min = self.k_min[layer][rh, b2]
-            old_max = self.k_max[layer][rh, b2]
-            self.k_min[layer][rh, b2] = torch.where(first, kd, torch.minimum(old_min, kd))
-            self.k_max[layer][rh, b2] = torch.where(first, kd, torch.maximum(old_max, kd))
+            old_min = self.k_min[c_l][rh, b2]
+            old_max = self.k_max[c_l][rh, b2]
+            self.k_min[c_l][rh, b2] = torch.where(first, kd, torch.minimum(old_min, kd))
+            self.k_max[c_l][rh, b2] = torch.where(first, kd, torch.maximum(old_max, kd))
 
     @torch.no_grad()
     def append_spec_segments(
@@ -3269,7 +3366,8 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             return
         cfg = self.cfg
         if (
-            cfg.index_quant != "sphere_int4"
+            not self.has_shared_kv
+            and cfg.index_quant != "sphere_int4"
             and self._uva_ext is not None
             and hasattr(self._uva_ext, "append_spec_tokens_paged_hnd")
             and cfg.kv_dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -3338,13 +3436,16 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                 v_seg = v_seg.to(cfg.kv_dtype)
             off_sl = slice(off0, off0 + cnt_i)
             for l in range(L):
-                self.k_buffer[l][page, :, off_sl] = k_seg[l]
-                self.v_buffer[l][page, :, off_sl] = v_seg[l]
+                src_l = self.layer_kv_source[l]
+                self.k_buffer[l][page, :, off_sl] = k_seg[src_l]
+                self.v_buffer[l][page, :, off_sl] = v_seg[src_l]
             if cfg.index_quant == "sphere_int4":
                 continue
 
-            seg_min = k_seg.amin(dim=2)  # (L, H, D)
-            seg_max = k_seg.amax(dim=2)
+            owner_idx_t = torch.tensor(self.owner_layers, dtype=torch.int64, device=k_seg.device) if self.has_shared_kv else None
+            k_seg_own = k_seg.index_select(0, owner_idx_t) if owner_idx_t is not None else k_seg
+            seg_min = k_seg_own.amin(dim=2)  # (L_own, H, D)
+            seg_max = k_seg_own.amax(dim=2)
             hs = self._hs(row_i)
             if use_tail:
                 assert self._tail_k_min is not None and self._tail_k_max is not None
@@ -3395,11 +3496,12 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         local_start = (n - cfg.local_blocks).clamp(min=0)
         num_valid = torch.where(is_sparse, local_start, torch.zeros_like(local_start))
         q_in = q if q.dtype in (torch.float16, torch.bfloat16, torch.float32) else q.to(cfg.kv_dtype)
+        c_l = self._layer_to_compact[layer]
         scores_3d = sphere_score_blocks_batched(
             q_in,
-            self.sphere_packed[layer],
-            self.sphere_scale[layer],
-            self.sphere_radii[layer],
+            self.sphere_packed[c_l],
+            self.sphere_scale[c_l],
+            self.sphere_radii[c_l],
             self.sphere_signs,
             rows,
             num_valid,
@@ -3513,6 +3615,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
             dev = self.device
             k_buf = self.k_buffer[layer]
             v_buf = self.v_buffer[layer]
+            c_l = self._layer_to_compact[layer]
             for bi in range(bs):
                 r = int(rows_cpu[bi])
                 if r < 0 or r >= R1:
@@ -3533,7 +3636,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                         c_id = sb >> shift
                         c_loc = sb & mask
                         layer_slabs = row_chunks[c_id]
-                        slab = self._dummy_slab if layer_slabs is None else layer_slabs[layer]
+                        slab = self._dummy_slab if layer_slabs is None else layer_slabs[c_l]
                         assert slab is not None
                         k_src = slab.k[hi, c_loc].to(device=dev, non_blocking=True)
                         v_src = slab.v[hi, c_loc].to(device=dev, non_blocking=True)
@@ -3556,21 +3659,22 @@ class OasisMHATokenToKVPool(_KVCacheBase):
                         v_buf[page, hi] = v_src
             return
 
+        c_l = self._layer_to_compact[layer]
         rows3 = rows.view(bs, 1, 1).expand(bs, H, C)
         h3 = self._h_arange.view(1, H, 1).expand(bs, H, C)
         page = self.block_table[rows3, dst_slot.clamp(0, self.cfg.resident_blocks - 1)]
         page = torch.where(valid, page, torch.full_like(page, PAD_PAGE))
         src_row = torch.where(valid, rows3, torch.full_like(rows3, self.dummy_row))
         src = torch.where(valid, src_blk, torch.zeros_like(src_blk))
-        k_g = self._hk[layer][src_row, h3, src]
-        v_g = self._hv[layer][src_row, h3, src]
+        k_g = self._hk[c_l][src_row, h3, src]
+        v_g = self._hv[c_l][src_row, h3, src]
         if self.cfg.pcie_quant == "wht_int4":
             assert self.wht_kv_signs is not None
-            k_g = dequantize_wht_int4_per_token(k_g, self._hks[layer][src_row, h3, src], self.wht_kv_signs, self.cfg.kv_dtype)
-            v_g = dequantize_wht_int4_per_token(v_g, self._hvs[layer][src_row, h3, src], self.wht_kv_signs, self.cfg.kv_dtype)
+            k_g = dequantize_wht_int4_per_token(k_g, self._hks[c_l][src_row, h3, src], self.wht_kv_signs, self.cfg.kv_dtype)
+            v_g = dequantize_wht_int4_per_token(v_g, self._hvs[c_l][src_row, h3, src], self.wht_kv_signs, self.cfg.kv_dtype)
         elif self.cfg.pcie_quant == "int8":
-            k_g = _dequantize_int8_per_token(k_g, self._hks[layer][src_row, h3, src], self.cfg.kv_dtype)
-            v_g = _dequantize_int8_per_token(v_g, self._hvs[layer][src_row, h3, src], self.cfg.kv_dtype)
+            k_g = _dequantize_int8_per_token(k_g, self._hks[c_l][src_row, h3, src], self.cfg.kv_dtype)
+            v_g = _dequantize_int8_per_token(v_g, self._hvs[c_l][src_row, h3, src], self.cfg.kv_dtype)
         self.k_buffer[layer][page, h3] = k_g.to(self.cfg.kv_dtype)
         self.v_buffer[layer][page, h3] = v_g.to(self.cfg.kv_dtype)
 
@@ -3734,7 +3838,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
         admitted = [lp for lp in lps if lp in self._reserved_extend_lpages]
         if admitted:
             self._reserved_extend_lpages.difference_update(admitted)
-            self._oasis_pool._promote_extend_to_admitting_slabs(len(admitted) * self._oasis_pool.layer_num)
+            self._oasis_pool._promote_extend_to_admitting_slabs(len(admitted) * self._oasis_pool.owner_layer_num)
 
     def conserve_available_size(self) -> int:
         """Conservation view of free tokens for SGLang's StateCheck invariant checker.
@@ -3761,7 +3865,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                 + self._oasis_pool.reserved_host_slabs
             )
             if leaked_slabs > 0:
-                leaked_chunks = (leaked_slabs + self._oasis_pool.layer_num - 1) // self._oasis_pool.layer_num
+                leaked_chunks = (leaked_slabs + self._oasis_pool.owner_layer_num - 1) // self._oasis_pool.owner_layer_num
                 leaked_tokens = leaked_chunks * self._oasis_pool.host_chunk_blocks * self.page_size
                 return max(0, logical_free - leaked_tokens)
         return logical_free
@@ -3867,7 +3971,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                     prev_chunk = ((p - 1) // B) // c_blk
                     if end_chunk > prev_chunk:
                         new_chunks += end_chunk - prev_chunk
-            need_slabs = new_chunks * self._oasis_pool.layer_num
+            need_slabs = new_chunks * self._oasis_pool.owner_layer_num
             if need_slabs > 0:
                 self._oasis_pool.reclaim_recycled_slabs()
                 avail_slabs = self._oasis_pool.unreserved_free_host_slabs()
@@ -3901,7 +4005,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                 out.append(cur * B + pos % B)
         if reserved_lps:
             self._reserved_extend_lpages.update(reserved_lps)
-            self._oasis_pool._reserve_extend_slabs(len(reserved_lps) * self._oasis_pool.layer_num)
+            self._oasis_pool._reserve_extend_slabs(len(reserved_lps) * self._oasis_pool.owner_layer_num)
         if new_l:
             self.logical_to_phys_page[torch.tensor(new_l, device=self.device)] = torch.tensor(new_p, device=self.device)
         assert len(out) == extend_num_tokens, (len(out), extend_num_tokens)
@@ -3940,7 +4044,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                     prev_chunk = ((p - 1) // B) // c_blk
                     if end_chunk > prev_chunk:
                         new_chunks += end_chunk - prev_chunk
-            need_slabs = new_chunks * self._oasis_pool.layer_num
+            need_slabs = new_chunks * self._oasis_pool.owner_layer_num
             if need_slabs > 0:
                 self._oasis_pool.reclaim_recycled_slabs()
                 avail_slabs = self._oasis_pool.unreserved_free_host_slabs()
@@ -3963,7 +4067,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                 out.append(cur * B + pos % B)
         if reserved_lps:
             self._reserved_decode_lpages.extend(reserved_lps)
-            self._oasis_pool._reserve_decode_slabs(len(reserved_lps) * self._oasis_pool.layer_num)
+            self._oasis_pool._reserve_decode_slabs(len(reserved_lps) * self._oasis_pool.owner_layer_num)
         assert len(out) == extend_num_tokens, (len(out), extend_num_tokens)
         return torch.tensor(out, dtype=torch.int64, device=self.device)
 
@@ -3979,7 +4083,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
         chunk_toks = self._oasis_pool.host_chunk_blocks * B if track_res else 0
         if track_res and self._oasis_pool.has_host_slab_cap:
             new_chunks = sum(1 for s in seq if (s - 1) % chunk_toks == 0)
-            need_slabs = new_chunks * self._oasis_pool.layer_num
+            need_slabs = new_chunks * self._oasis_pool.owner_layer_num
             if need_slabs > 0:
                 self._oasis_pool.reclaim_recycled_slabs()
                 avail_slabs = self._oasis_pool.unreserved_free_host_slabs()
@@ -4000,7 +4104,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                 out.append(ll + 1)
         if reserved_lps:
             self._reserved_decode_lpages.extend(reserved_lps)
-            self._oasis_pool._reserve_decode_slabs(len(reserved_lps) * self._oasis_pool.layer_num)
+            self._oasis_pool._reserve_decode_slabs(len(reserved_lps) * self._oasis_pool.owner_layer_num)
         return torch.tensor(out, dtype=torch.int64, device=self.device)
 
     def alloc_device_buffer(self, logical_locs: torch.Tensor) -> tuple[list[int], list[int]]:
@@ -4026,7 +4130,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
             admitted = [lp for lp in lpages_list if lp in self._reserved_extend_lpages]
             if admitted:
                 self._reserved_extend_lpages.difference_update(admitted)
-                self._oasis_pool._promote_extend_to_admitting_slabs(len(admitted) * self._oasis_pool.layer_num)
+                self._oasis_pool._promote_extend_to_admitting_slabs(len(admitted) * self._oasis_pool.owner_layer_num)
         if extra > 0:
             kept += self._take(self.free_phys_pages, extra)
         return kept, surplus
@@ -4049,7 +4153,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
         if self._oasis_pool.lazy_host_slabs and self._oasis_pool.has_host_slab_cap:
             c_blk = self._oasis_pool.host_chunk_blocks
             need_chunks = (n_pages + c_blk - 1) // c_blk
-            need_slabs = need_chunks * self._oasis_pool.layer_num
+            need_slabs = need_chunks * self._oasis_pool.owner_layer_num
             self._oasis_pool.reclaim_recycled_slabs()
             avail_slabs = self._oasis_pool.unreserved_free_host_slabs()
             if avail_slabs is not None and need_slabs > avail_slabs and self._oasis_pool._slab_recycle_queue:
@@ -4087,7 +4191,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
             admitted = [lp for lp in lpages_list if lp in self._reserved_extend_lpages]
             if admitted:
                 self._reserved_extend_lpages.difference_update(admitted)
-                self._oasis_pool._promote_extend_to_admitting_slabs(len(admitted) * self._oasis_pool.layer_num)
+                self._oasis_pool._promote_extend_to_admitting_slabs(len(admitted) * self._oasis_pool.owner_layer_num)
         return phys
 
     def free_phys_pages_list(self, pages: Sequence[int]) -> None:
@@ -4138,7 +4242,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                 unspent_ext = pages_set & self._reserved_extend_lpages
                 if unspent_ext:
                     self._reserved_extend_lpages.difference_update(unspent_ext)
-                    self._oasis_pool._unreserve_extend_slabs(len(unspent_ext) * self._oasis_pool.layer_num)
+                    self._oasis_pool._unreserve_extend_slabs(len(unspent_ext) * self._oasis_pool.owner_layer_num)
             if self._reserved_decode_lpages:
                 removed = 0
                 new_dq: deque[int] = deque()
@@ -4149,7 +4253,7 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                         new_dq.append(lp)
                 if removed:
                     self._reserved_decode_lpages = new_dq
-                    self._oasis_pool._unreserve_decode_slabs(removed * self._oasis_pool.layer_num)
+                    self._oasis_pool._unreserve_decode_slabs(removed * self._oasis_pool.owner_layer_num)
         assert not (set(pages) & set(self.free_logical_pages)), "double free of logical page"
         self.free_logical_pages.extend(pages)
 
@@ -4438,6 +4542,29 @@ class OasisSWATokenToKVPoolAllocator(_SWAAllocatorBase):
 
     def conserve_available_size(self) -> int:
         return self.full_attn_allocator.conserve_available_size()
+
+    def swa_capacity_and_available(
+        self, *, full_capacity: int, swa_capacity: int
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        """Report OasisKV's capped logical full capacity (`size_full`) instead of the raw GPU-sized
+        `full_max_total_num_tokens` so SGLang's idle pool invariant check matches `conserve_available_size()`."""
+        del full_capacity
+        return (
+            (self.size_full, self.full_available_size()),
+            (swa_capacity, self.swa_available_size()),
+        )
+
+    def resize(self, config: Any) -> None:
+        """Resize only the SWA sub-allocator after post-capture; keep OasisKV's logical full capacity intact."""
+        size_swa = int(config.swa_max_total_num_tokens)
+        if not self._swa_req_ring:
+            self._size_swa = size_swa
+        self.swa_attn_allocator.size = size_swa
+        if self.page_size > 1 and hasattr(self.swa_attn_allocator, "num_pages"):
+            self.swa_attn_allocator.num_pages = size_swa // self.page_size
+        self.clear()
+
+    finalize_post_capture = resize
 
     def new_pages_available(self, num_full_pages: int, num_swa_pages: int) -> bool:
         full_ok = num_full_pages <= self.full_attn_allocator.available_size() // self.page_size

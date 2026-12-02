@@ -609,6 +609,7 @@ class PrefixCacheConfig:
     cache_mode: CacheMode | None = None
     verify_crc: bool = True
     fsync_nvme: bool = True
+    read_only: bool = False
 
     def __post_init__(self) -> None:
         if self.ram_budget_bytes < 0:
@@ -725,8 +726,11 @@ class OasisPrefixCache:
         self._stats = PrefixCacheStats()
         if self._nvme_enabled():
             assert self.cfg.nvme_dir is not None
-            Path(self.cfg.nvme_dir).mkdir(parents=True, exist_ok=True)
-            self.load_existing_nvme_index()
+            if self.cfg.read_only:
+                self.refresh_nvme_index()
+            else:
+                Path(self.cfg.nvme_dir).mkdir(parents=True, exist_ok=True)
+                self.load_existing_nvme_index()
 
     def _current_generation_locked(self, key: str) -> int:
         if key in self._ram:
@@ -784,6 +788,8 @@ class OasisPrefixCache:
         and sweep any leftover `.tmp.*` files from a prior crash."""
         if not self._nvme_enabled():
             return 0
+        if self.cfg.read_only:
+            return self.refresh_nvme_index()
         assert self.cfg.nvme_dir is not None
         nvme_root = Path(self.cfg.nvme_dir)
         for stale_tmp in nvme_root.glob(".*.tmp.*"):
@@ -887,10 +893,13 @@ class OasisPrefixCache:
                 self._active_session_claims.pop(key, None)
                 self._index_prefix_hashes_locked(key, manifest.get("prefix_hashes"))
                 added += 1
-            self._evict_nvme_to_budget()
+            if not self.cfg.read_only:
+                self._evict_nvme_to_budget()
         return added
 
     def _evict_nvme_to_budget(self) -> None:
+        if self.cfg.read_only:
+            return
         while self._nvme and self._nvme_bytes > self.cfg.nvme_budget_bytes:
             old_key, old = self._nvme.popitem(last=False)
             self._nvme_bytes = max(0, self._nvme_bytes - old.file_bytes)
@@ -977,6 +986,8 @@ class OasisPrefixCache:
         return victims
 
     def _spill_victims_unlocked(self, victims: list[tuple[OasisKVSnapshot, int]]) -> None:
+        if self.cfg.read_only:
+            return
         for v_snap, v_gen in victims:
             try:
                 staged_tmp, dst, fsize, dt_ms = self._write_nvme_unlocked(v_snap)
@@ -1005,6 +1016,8 @@ class OasisPrefixCache:
         to NVMe (or raises `MemoryError` if NVMe is disabled). Setting `persist_nvme=True` also
         writes through to NVMe immediately.
         """
+        if self.cfg.read_only:
+            raise RuntimeError("Cannot call put() on a read-only OasisPrefixCache observer")
         if self.cfg.cache_mode == "off":
             return snap.key
         sz = snap.nbytes()
@@ -1101,6 +1114,18 @@ class OasisPrefixCache:
         keyed_snap = replace(snap, key=hashes[-1], kind="prefix", prefix_hashes=hashes)
         return self.put(keyed_snap, persist_nvme=persist_nvme)
 
+    def _is_live_nvme_locked(self, key: str) -> bool:
+        """Verify an indexed NVMe entry's backing `.okvp1` file still exists on disk; prune if gone."""
+        entry = self._nvme.get(key)
+        if entry is None:
+            return False
+        if entry.path.is_file():
+            return True
+        self._nvme.pop(key, None)
+        self._nvme_bytes = max(0, self._nvme_bytes - entry.file_bytes)
+        self._unindex_if_gone_locked(key)
+        return False
+
     def match_prefix(
         self,
         token_ids: Sequence[int],
@@ -1126,17 +1151,18 @@ class OasisPrefixCache:
                 matched_toks = (idx + 1) * block_size
                 if key in self._ram:
                     return matched_toks, key, "ram"
-                if key in self._nvme:
+                if key in self._nvme and self._is_live_nvme_locked(key):
                     return matched_toks, key, "nvme"
                 parents = self._subprefix.get(key)
                 if parents:
                     # Prefer a warm RAM parent over a cold NVMe parent.
                     nvme_parent: str | None = None
-                    for pk in parents:
+                    for pk in list(parents):
                         if pk in self._ram:
                             return matched_toks, pk, "ram"
                         if pk in self._nvme and nvme_parent is None:
-                            nvme_parent = pk
+                            if self._is_live_nvme_locked(pk):
+                                nvme_parent = pk
                     if nvme_parent is not None:
                         return matched_toks, nvme_parent, "nvme"
         return None
@@ -1166,10 +1192,11 @@ class OasisPrefixCache:
                     self._nvme.pop(key, None)
                     self._nvme_bytes = max(0, self._nvme_bytes - cur.file_bytes)
                     self._unindex_if_gone_locked(key)
-                    try:
-                        disk_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    if not self.cfg.read_only:
+                        try:
+                            disk_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 self._stats.corrupt_evictions += 1
             raise
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -1204,6 +1231,8 @@ class OasisPrefixCache:
 
     def spill_session(self, session_id: str, snap: OasisKVSnapshot) -> Path | None:
         """Spill a paused multi-turn session straight to NVMe (or RAM LRU in pure `ram` mode; no caller mutation)."""
+        if self.cfg.read_only:
+            raise RuntimeError("Cannot call spill_session() on a read-only OasisPrefixCache observer")
         if self.cfg.cache_mode == "off":
             return None
         keyed_snap = replace(snap, key=str(session_id), kind="session")
@@ -1239,6 +1268,8 @@ class OasisPrefixCache:
         When `consume=True`, at most one concurrent caller can hold the claim for `session_id`'s
         current generation while keeping the saved entry intact until `commit_session_restore()`.
         """
+        if consume and self.cfg.read_only:
+            raise RuntimeError("Cannot consume session on a read-only OasisPrefixCache observer")
         key = str(session_id)
         with self._lock:
             if key in self._ram:
@@ -1292,10 +1323,11 @@ class OasisPrefixCache:
                     self._nvme.pop(key, None)
                     self._nvme_bytes = max(0, self._nvme_bytes - cur.file_bytes)
                     self._unindex_if_gone_locked(key)
-                    try:
-                        disk_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    if not self.cfg.read_only:
+                        try:
+                            disk_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             raise
         except BaseException:
             if consume:
@@ -1372,6 +1404,8 @@ class OasisPrefixCache:
 
     def delete(self, key: str) -> bool:
         """Remove an entry from both RAM and NVMe tiers."""
+        if self.cfg.read_only:
+            raise RuntimeError("Cannot call delete() on a read-only OasisPrefixCache observer")
         removed = False
         with self._lock:
             self._active_session_claims.pop(key, None)

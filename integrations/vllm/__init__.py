@@ -26,10 +26,12 @@ from .oasiskv_config import DEFAULT_ENV_VAR, OasisVllmConfig
 from .oasiskv_connector import (
     VLLM_KV_CONNECTOR_AVAILABLE,
     KVConnectorRole,
+    KVConnectorTransferResults,
     OasisKVConnector,
     OasisKVConnectorMetadata,
     OasisLoadReqMeta,
     OasisSaveReqMeta,
+    SupportsHMA,
     clear_shared_connector_caches,
 )
 
@@ -125,6 +127,7 @@ __all__ = [
     "DEFAULT_ENV_VAR",
     "KVBlockTableRemap",
     "KVConnectorRole",
+    "KVConnectorTransferResults",
     "LOCAL_VLLM_REGISTRY",
     "OasisKVConnector",
     "OasisKVConnectorMetadata",
@@ -137,6 +140,7 @@ __all__ = [
     "OasisVllmConfig",
     "OasisVllmCoordinator",
     "RequestRegistration",
+    "SupportsHMA",
     "VLLM_ATTN_AVAILABLE",
     "VLLM_AVAILABLE",
     "VLLM_KV_CONNECTOR_AVAILABLE",

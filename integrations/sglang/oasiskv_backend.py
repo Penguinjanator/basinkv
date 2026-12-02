@@ -567,6 +567,15 @@ class OasisKVAttnBackend(_AttentionBackendBase):
         else:
             self.pool = raw_pool
             self._layer_id_map = None
+        # Optional graph_layer_id -> dense OasisKV layer index map (used when Shared-KV tail layers
+        # have layer.layer_id == owner_id and layer.graph_layer_id == dependent_id, e.g. Gemma 4 E2B/E4B).
+        _graph_lids = getattr(self.pool, "model_graph_layer_ids", None)
+        self._graph_layer_id_map: dict[int, int] | None = (
+            {int(gid): int(idx) for idx, gid in enumerate(_graph_lids)}
+            if _graph_lids is not None
+            else None
+        )
+        self._shared_extend_kv: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         # SGLang AttentionBackend / HybridLinearAttnBackend surface attributes
         self.token_to_kv_pool = raw_pool
         self.req_to_token_pool = model_runner.req_to_token_pool
@@ -930,6 +939,7 @@ class OasisKVAttnBackend(_AttentionBackendBase):
 
     def init_forward_metadata_out_graph(self, forward_batch: Any, in_capture: bool = False) -> None:
         """Host work: tail rotation + static input buffers. Never captured."""
+        self._shared_extend_kv.clear()
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
             return
@@ -1067,6 +1077,10 @@ class OasisKVAttnBackend(_AttentionBackendBase):
         return lid - int(getattr(self._swa_kv_pool, "start_layer", 0))
 
     def _local_layer_id(self, layer: Any) -> int:
+        if self._graph_layer_id_map is not None:
+            glid = getattr(layer, "graph_layer_id", None)
+            if glid is not None and int(glid) in self._graph_layer_id_map:
+                return self._graph_layer_id_map[int(glid)]
         if self._layer_id_map is not None:
             return self._layer_id_map[layer.layer_id]
         return layer.layer_id - self.pool.start_layer
@@ -1143,7 +1157,7 @@ class OasisKVAttnBackend(_AttentionBackendBase):
 
         safe_rows = torch.where(row_active, req_rows, torch.zeros_like(req_rows))
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
-        if save_kv_cache:
+        if save_kv_cache and k is not None and v is not None:
             if out_cache_loc is not None:
                 self._swa_write_kv(swa_l, out_cache_loc, k.reshape(-1, H_swa, D_k), v.reshape(-1, H_swa, D_v))
             else:
@@ -1542,7 +1556,7 @@ class OasisKVAttnBackend(_AttentionBackendBase):
         sinks = _slice_sinks_for_range(_layer_sinks(layer, kwargs), 0, bs)
         rel_logits = _extract_rel_logits(kwargs)
         coord.wait_layer_ready(l)
-        if save_kv_cache:
+        if save_kv_cache and k is not None and v is not None and not pool.is_shared_layer[l]:
             pool.append_decode_tokens(l, coord.rows, coord.positions, k.view(bs, pool.head_num, D), v.view(bs, pool.head_num, D))
 
         # Sync FlashInfer sm_scale / logit_cap dynamically (e.g. Gemma 4 scaling=1.0, Gemma 2 softcap).
@@ -1607,16 +1621,19 @@ class OasisKVAttnBackend(_AttentionBackendBase):
             return self._forward_extend_streaming(q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs)
         pool = self.pool
         l = self._local_layer_id(layer)
+        is_shared = pool.is_shared_layer[l]
+        owner_l = pool.layer_kv_source[l]
         Hq, H, D = self.cfg.num_q_heads, pool.head_num, pool.head_dim
         sm_scale = float(layer.scaling)
         logit_cap = _layer_logit_cap(layer)
         sinks = _layer_sinks(layer, kwargs)
         rel_logits = _extract_rel_logits(kwargs)
-        if save_kv_cache:
+        do_save = save_kv_cache and (not is_shared) and (k is not None) and (v is not None)
+        if do_save:
             pool.set_kv_buffer(layer, forward_batch.out_cache_loc, k, v, layer_id_override=l)
         q3 = q.reshape(-1, Hq, D)
-        k3 = k.reshape(-1, H, D) if save_kv_cache else None
-        v3 = v.reshape(-1, H, D) if save_kv_cache else None
+        k3 = k.reshape(-1, H, D) if (k is not None and do_save) else None
+        v3 = v.reshape(-1, H, D) if (v is not None and do_save) else None
         outs = []
         start = 0
         for i, row in enumerate(forward_batch.req_pool_indices.tolist()):
@@ -1628,17 +1645,21 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                 # gathering right back from staging pages, keeping O(S) FlashAttention2 active.
                 ks = k3[start : start + e].to(pool.dtype)
                 vs = v3[start : start + e].to(pool.dtype)
+                if pool.shared_dependents[l]:
+                    self._shared_extend_kv[(l, int(row))] = (ks, vs)
+            elif p == 0 and is_shared and (owner_l, int(row)) in self._shared_extend_kv:
+                ks, vs = self._shared_extend_kv[(owner_l, int(row))]
             elif p > 0 and restored_r > 0 and p >= restored_r and pool.is_row_bound(row) and pool.seq_lens[row] >= restored_r:
                 # `[0, restored_r)` lives in host slabs (restored from OasisPrefixCache);
                 # any prior suffix chunks `[restored_r, p)` live in staging pages; `[p, p+e)` is current chunk.
                 k_pre = torch.empty((restored_r, H, D), dtype=pool.dtype, device=q.device)
                 v_pre = torch.empty((restored_r, H, D), dtype=pool.dtype, device=q.device)
-                pool.read_host_tile(l, int(row), 0, restored_r, k_pre, v_pre)
+                pool.read_host_tile(owner_l, int(row), 0, restored_r, k_pre, v_pre)
                 k_parts = [k_pre]
                 v_parts = [v_pre]
                 if p > restored_r:
                     locs_mid = self.req_to_token[row, restored_r:p].to(torch.int64)
-                    k_mid, v_mid = pool.read_staged_tokens(l, locs_mid)
+                    k_mid, v_mid = pool.read_staged_tokens(owner_l, locs_mid)
                     k_parts.append(k_mid)
                     v_parts.append(v_mid)
                 if k3 is not None and v3 is not None:
@@ -1646,7 +1667,7 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                     v_parts.append(v3[start : start + e].to(pool.dtype))
                 else:
                     locs_suf = self.req_to_token[row, p : p + e].to(torch.int64)
-                    k_suf, v_suf = pool.read_staged_tokens(l, locs_suf)
+                    k_suf, v_suf = pool.read_staged_tokens(owner_l, locs_suf)
                     k_parts.append(k_suf)
                     v_parts.append(v_suf)
                 ks = torch.cat(k_parts, dim=0)
@@ -1655,18 +1676,18 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                 # Direct pool-restored prefix `[0, p)` (without coordinator restored-len tracking).
                 k_pre = torch.empty((p, H, D), dtype=pool.dtype, device=q.device)
                 v_pre = torch.empty((p, H, D), dtype=pool.dtype, device=q.device)
-                pool.read_host_tile(l, int(row), 0, p, k_pre, v_pre)
+                pool.read_host_tile(owner_l, int(row), 0, p, k_pre, v_pre)
                 if k3 is not None and v3 is not None:
                     k_suf = k3[start : start + e].to(pool.dtype)
                     v_suf = v3[start : start + e].to(pool.dtype)
                 else:
                     locs_suf = self.req_to_token[row, p : p + e].to(torch.int64)
-                    k_suf, v_suf = pool.read_staged_tokens(l, locs_suf)
+                    k_suf, v_suf = pool.read_staged_tokens(owner_l, locs_suf)
                 ks = torch.cat([k_pre, k_suf], dim=0)
                 vs = torch.cat([v_pre, v_suf], dim=0)
             else:
                 locs = self.req_to_token[row, : p + e].to(torch.int64)
-                ks, vs = pool.read_staged_tokens(l, locs)  # (p+e, H, D) from staging pages
+                ks, vs = pool.read_staged_tokens(owner_l, locs)  # (p+e, H, D) from staging pages
             fi_done = False
             if (
                 self._use_flashinfer
@@ -1746,10 +1767,13 @@ class OasisKVAttnBackend(_AttentionBackendBase):
         """
         pool, coord = self.pool, self.coordinator
         l = self._local_layer_id(layer)
+        is_shared = pool.is_shared_layer[l]
+        owner_l = pool.layer_kv_source[l]
+        do_save = save_kv_cache and (not is_shared) and (k is not None) and (v is not None)
         Hq, H, D, B = self.cfg.num_q_heads, pool.head_num, pool.head_dim, pool.page_size
         q3 = q.reshape(-1, Hq, D)
-        k3 = k.reshape(-1, H, D)
-        v3 = v.reshape(-1, H, D)
+        k3 = k.reshape(-1, H, D) if k is not None else None
+        v3 = v.reshape(-1, H, D) if v is not None else None
         use_cuda = self.device.type == "cuda"
         compute_stream = torch.cuda.current_stream(self.device) if use_cuda else None
         staging_stream = coord.staging_stream if use_cuda else None
@@ -1775,7 +1799,7 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                 continue
 
             # 1. Layer-0 per-chunk setup on compute_stream (before staging_stream touches host_chunk_ptrs).
-            if save_kv_cache and l == 0:
+            if do_save and l == 0:
                 if p == 0:
                     if out_cache_loc is not None:
                         lp0 = int(out_cache_loc[start].item()) // B
@@ -1799,13 +1823,31 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                     pool.ensure_host_chunks_for_range(row, blk_start, blk_end)
 
             q_cur = q3[start : start + e].to(pool.dtype)
-            k_cur = k3[start : start + e].to(pool.dtype).contiguous()
-            v_cur = v3[start : start + e].to(pool.dtype).contiguous()
+            if k3 is not None and v3 is not None and not is_shared:
+                k_cur = k3[start : start + e].to(pool.dtype).contiguous()
+                v_cur = v3[start : start + e].to(pool.dtype).contiguous()
+                if pool.shared_dependents[l]:
+                    self._shared_extend_kv[(l, row)] = (k_cur, v_cur)
+            elif (owner_l, row) in self._shared_extend_kv:
+                k_cur, v_cur = self._shared_extend_kv[(owner_l, row)]
+            else:
+                owner_ev = coord.peek_stream_d2h_event(owner_l, row)
+                if use_cuda and compute_stream is not None:
+                    if owner_ev is not None:
+                        compute_stream.wait_event(owner_ev)
+                    elif staging_stream is not None:
+                        compute_stream.wait_stream(staging_stream)
+                k_cur = torch.empty((e, H, D), dtype=pool.dtype, device=q.device)
+                v_cur = torch.empty((e, H, D), dtype=pool.dtype, device=q.device)
+                pool.read_host_tile(owner_l, row, p, e, k_cur, v_cur)
             rel_req = rel_logits[start : start + e] if rel_logits is not None else None
             sinks_req = _slice_sinks_for_range(sinks, start, start + e)
 
-            # 2. Pop chunk k-1's D2H event BEFORE recording chunk k's D2H event.
-            prev_d2h_ev = coord.pop_stream_d2h_event(l, row) if p > 0 else None
+            # 2. Pop chunk k-1's D2H event BEFORE recording chunk k's D2H event (peek owner's event for shared layers).
+            if is_shared:
+                prev_d2h_ev = coord.peek_stream_d2h_event(owner_l, row) if p > 0 else None
+            else:
+                prev_d2h_ev = coord.pop_stream_d2h_event(l, row) if p > 0 else None
 
             # 2b. Optional SphereIndex block-sparse selection over sealed prior blocks [0, p // B), done before
             # this chunk's staging write so it never waits on (or reads) the current chunk's index update.
@@ -1821,7 +1863,7 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                 )
 
             # 3. Async D2H offload of [p, p + e) + incremental Quest index update on staging_stream.
-            if save_kv_cache:
+            if do_save:
                 if use_cuda and staging_stream is not None:
                     assert compute_stream is not None
                     ev_kv_ready = torch.cuda.Event()
@@ -2061,11 +2103,12 @@ class OasisKVAttnBackend(_AttentionBackendBase):
                 compute_stream.wait_stream(staging_stream)
         assert pool.sphere_packed is not None and pool.sphere_scale is not None
         assert pool.sphere_radii is not None and pool.sphere_signs is not None
+        c_l = pool.kv_source_idx(l)
         sel = select_sparse_prefill_blocks(
             q_cur,
-            pool.sphere_packed[l, row],
-            pool.sphere_scale[l, row],
-            pool.sphere_radii[l, row],
+            pool.sphere_packed[c_l, row],
+            pool.sphere_scale[c_l, row],
+            pool.sphere_radii[c_l, row],
             p,
             pool.page_size,
             sp_cfg,
@@ -2283,8 +2326,13 @@ class OasisKVAttnBackend(_AttentionBackendBase):
         T = qd.shape[0] // bs
         sinks = _slice_sinks_for_range(_layer_sinks(layer, kwargs), 0, bs * T)
         qd = qd.reshape(bs, T, Hq, D)
-        kd = k.reshape(bs, T, H, D)
-        vd = v.reshape(bs, T, H, D)
+        if pool.is_shared_layer[l] or k is None or v is None:
+            owner_l = pool.layer_kv_source[l]
+            kd = coord.spec_k[owner_l, coord.rows, :T]
+            vd = coord.spec_v[owner_l, coord.rows, :T]
+        else:
+            kd = k.reshape(bs, T, H, D)
+            vd = v.reshape(bs, T, H, D)
         coord.stash_draft_kv(l, coord.rows, kd, vd, q=qd)
 
         can_use_fi = (

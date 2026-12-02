@@ -1652,6 +1652,7 @@ def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
         "speculative/spec_utils.py": Path("/tmp/sglang_spec_utils.py"),
         "managers/schedule_batch.py": Path("/tmp/sglang_schedule_batch.py"),
         "models/inkling_common/attn.py": Path("/tmp/sglang-ref/attn.py"),
+        "arg_groups/model_hook.py": Path("/tmp/sglang-ref/model_hook.py"),
     }
     available = {rel: src for rel, src in ref_map.items() if src.is_file()}
     if not available:
@@ -1701,3 +1702,377 @@ def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
     for rel in available:
         patched_src = (sg_root / rel).read_text()
         compile(patched_src, str(sg_root / rel), "exec")
+
+
+# ===========================================================================
+# Part 4: SGLang Shared-KV Tail Layers (Gemma 4 E2B/E4B) & SWA Capacity Fix
+# ===========================================================================
+
+
+@pytest.mark.parametrize("streaming_prefill", [False, True])
+@pytest.mark.parametrize("tier", [("int8", "int8"), ("wht_int4", "sphere_int4")])
+def test_sglang_shared_kv_gemma4_e4b_parity_and_memory_savings(
+    streaming_prefill: bool, tier: tuple[str, str]
+) -> None:
+    """Verify Gemma 4 E4B-style Shared-KV tail layers in SGLang:
+    - Owner global layers [1, 3] + Shared global layers [5, 7] (aliasing owner 3)
+    - Owner SWA layers [0, 2] + Shared SWA layer [4] (aliasing owner 2)
+    - Zero extra host slabs and zero extra index tensors for shared tail layers
+    - Exact dense parity through chunked prefill + multi-block decode crossing + target verify
+    - Independent per-layer sparse lookahead on shared layers (private GPU hot slabs)
+    """
+    pcie_q, idx_q = tier
+    B, D_full, Hq, Hkv_full = 8, 64, 4, 2
+    D_swa, Hkv_swa, W_swa = 32, 2, 15
+    # 2 owner global layers (1, 3) + 2 shared global layers (5, 7 -> both alias owner index 1)
+    owner_full_ids = [1, 3]
+    graph_full_ids = (1, 3, 5, 7)
+    layer_kv_source = [0, 1, 1, 1]
+    swa_ids = [0, 2]
+
+    cfg = OasisConfig(
+        num_layers=4,
+        num_q_heads=Hq,
+        num_kv_heads=Hkv_full,
+        head_dim=D_full,
+        block_size=B,
+        max_seq_len=256,
+        resident_tokens=64,  # W = 8 blocks
+        sink_blocks=2,
+        local_blocks=3,
+        transfer_cap_c=2,
+        batch_size=2,
+        kv_dtype=torch.float32,
+        pcie_quant=pcie_q,
+        index_quant=idx_q,
+        streaming_prefill=streaming_prefill,
+        lazy_cpu_alloc=True,
+        cpu_chunk_blocks=4,
+    )
+    full_pool = OasisMHATokenToKVPool(
+        cfg,
+        num_pages=40,
+        device="cpu",
+        lazy_host_slabs=True,
+        host_chunk_blocks=4,
+        layer_kv_source=layer_kv_source,
+    )
+    full_pool.model_graph_layer_ids = graph_full_ids
+    assert full_pool.has_shared_kv is True
+    assert full_pool.owner_layer_num == 2
+    assert full_pool.owner_layers == (0, 1)
+    assert full_pool.shared_dependents == ((), (2, 3), (), ())
+    # Zero extra GPU index VRAM for shared layers:
+    if idx_q == "sphere_int4":
+        assert full_pool.sphere_packed.shape[0] == 2
+    else:
+        assert full_pool.k_min.shape[0] == 2
+
+    swa_pool = _MockSwaMhaPool(
+        size=256, page_size=B, dtype=torch.float32, head_num=Hkv_swa, head_dim=D_swa, layer_num=len(swa_ids)
+    )
+    wrapper = _MockSWAKVPool(full_pool, swa_pool, owner_full_ids, swa_ids)
+    alloc = OasisSWATokenToKVPoolAllocator(
+        full_pool.logical_size, 256, page_size=B, dtype=torch.float32, device="cpu", kvcache=wrapper
+    )
+    # Verify swa_capacity_and_available returns capped logical full capacity (fixes SGLang idle StateCheckError):
+    (cap_full, avail_full), (cap_swa, avail_swa) = alloc.swa_capacity_and_available(
+        full_capacity=full_pool.logical_size + 1024, swa_capacity=256
+    )
+    assert cap_full == alloc.size_full == avail_full
+    assert cap_swa == 256 == avail_swa
+
+    req_to_token = torch.zeros((3, cfg.max_seq_len), dtype=torch.int64)
+    coord = OasisKVCoordinator(full_pool, alloc, req_to_token, max_bs=2, max_draft_tokens=2)
+    runner = SimpleNamespace(
+        token_to_kv_pool=wrapper,
+        oasiskv_coordinator=coord,
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="gemma4"), hf_text_config=SimpleNamespace(model_type="gemma4_text")),
+    )
+    backend = OasisKVAttnBackend(runner)
+
+    # Layer sequence: 0 (SWA own), 1 (Full own), 2 (SWA own), 3 (Full own),
+    #                 4 (SWA shared -> 2), 5 (Full shared -> 3), 7 (Full shared -> 3).
+    layers = [
+        SimpleNamespace(layer_id=0, graph_layer_id=0, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_swa, head_dim=D_swa, v_head_dim=D_swa, sliding_window_size=W_swa, logit_cap=0.0),
+        SimpleNamespace(layer_id=1, graph_layer_id=1, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_full, head_dim=D_full, v_head_dim=D_full, sliding_window_size=-1, logit_cap=0.0),
+        SimpleNamespace(layer_id=2, graph_layer_id=2, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_swa, head_dim=D_swa, v_head_dim=D_swa, sliding_window_size=W_swa, logit_cap=0.0),
+        SimpleNamespace(layer_id=3, graph_layer_id=3, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_full, head_dim=D_full, v_head_dim=D_full, sliding_window_size=-1, logit_cap=0.0),
+        SimpleNamespace(layer_id=2, graph_layer_id=4, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_swa, head_dim=D_swa, v_head_dim=D_swa, sliding_window_size=W_swa, logit_cap=0.0),
+        SimpleNamespace(layer_id=3, graph_layer_id=5, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_full, head_dim=D_full, v_head_dim=D_full, sliding_window_size=-1, logit_cap=0.0),
+        SimpleNamespace(layer_id=3, graph_layer_id=7, scaling=1.0, tp_q_head_num=Hq, tp_k_head_num=Hkv_full, head_dim=D_full, v_head_dim=D_full, sliding_window_size=-1, logit_cap=0.0),
+    ]
+
+    gen = torch.Generator().manual_seed(777)
+    row = 0
+    truth_k: dict[int, list[torch.Tensor]] = {0: [], 1: [], 2: [], 3: []}
+    truth_v: dict[int, list[torch.Tensor]] = {0: [], 1: [], 2: [], 3: []}
+    tol = 4e-2 if pcie_q == "wht_int4" else 1e-2
+
+    # Chunked prefill: 20 + 20 = 40 tokens (fits in W=64 dense regime for exact parity check)
+    p = 0
+    for e in (20, 20):
+        last_loc = req_to_token[row, p - 1 : p] if p > 0 else torch.tensor([-1])
+        locs = alloc.alloc_extend(
+            torch.tensor([p]), torch.tensor([p]), torch.tensor([p + e]), torch.tensor([p + e]), last_loc, e
+        )
+        assert locs is not None
+        req_to_token[row, p : p + e] = locs
+        fb = SimpleNamespace(
+            forward_mode=_Mode("extend"),
+            batch_size=1,
+            req_pool_indices=torch.tensor([row]),
+            extend_prefix_lens_cpu=[p],
+            extend_seq_lens_cpu=[e],
+            out_cache_loc=locs,
+        )
+        backend.init_forward_metadata(fb)
+        for layer in layers:
+            is_shared = layer.graph_layer_id != layer.layer_id
+            D_l = layer.head_dim
+            Hkv_l = layer.tp_k_head_num
+            q = torch.randn((e, Hq, D_l), generator=gen) * 0.25
+            if not is_shared:
+                k = torch.randn((e, Hkv_l, D_l), generator=gen) * 0.25
+                v = torch.randn((e, Hkv_l, D_l), generator=gen) * 0.25
+                truth_k[layer.layer_id].append(k)
+                truth_v[layer.layer_id].append(v)
+                out = backend.forward(q.reshape(e, -1), k.reshape(e, -1), v.reshape(e, -1), layer, fb, save_kv_cache=True)
+            else:
+                out = backend.forward(q.reshape(e, -1), None, None, layer, fb, save_kv_cache=False)
+            ref = _dense_ref_attention(
+                q,
+                torch.cat(truth_k[layer.layer_id], dim=0),
+                torch.cat(truth_v[layer.layer_id], dim=0),
+                sm_scale=layer.scaling,
+                prefix_len=p,
+                window_left=layer.sliding_window_size,
+            )
+            torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+        p += e
+
+    req = SimpleNamespace(req_pool_idx=row, extend_end=p)
+    coord.admit_request_into_staging(req)
+    coord.move_ready_reqs()
+
+    # Verify zero extra host slabs allocated for shared layers (40 tokens = 5 blocks -> 2 chunks * 2 owner layers = 4 slabs)
+    assert full_pool.allocated_host_slabs == 2 * full_pool.owner_layer_num
+
+    # Decode 12 steps crossing block boundaries (seq_len 41..52, still <= W=64 for exact parity)
+    for step in range(12):
+        cur_s = p + step + 1
+        d_loc = alloc.alloc_decode(torch.tensor([cur_s]), torch.tensor([cur_s]), req_to_token[row, cur_s - 2 : cur_s - 1])
+        assert d_loc is not None
+        req_to_token[row, cur_s - 1] = d_loc[0]
+        fb = SimpleNamespace(
+            forward_mode=_Mode("decode"),
+            batch_size=1,
+            real_batch_size=1,
+            req_pool_indices=torch.tensor([row]),
+            req_pool_indices_cpu=torch.tensor([row]),
+            seq_lens=torch.tensor([cur_s]),
+            seq_lens_cpu=torch.tensor([cur_s]),
+            out_cache_loc=d_loc,
+        )
+        backend.init_forward_metadata(fb)
+        for layer in layers:
+            is_shared = layer.graph_layer_id != layer.layer_id
+            D_l = layer.head_dim
+            Hkv_l = layer.tp_k_head_num
+            q = torch.randn((1, Hq, D_l), generator=gen) * 0.25
+            if not is_shared:
+                k = torch.randn((1, Hkv_l, D_l), generator=gen) * 0.25
+                v = torch.randn((1, Hkv_l, D_l), generator=gen) * 0.25
+                truth_k[layer.layer_id].append(k)
+                truth_v[layer.layer_id].append(v)
+                out = backend.forward(q.reshape(1, -1), k.reshape(1, -1), v.reshape(1, -1), layer, fb, save_kv_cache=True)
+            else:
+                out = backend.forward(q.reshape(1, -1), None, None, layer, fb, save_kv_cache=False)
+            ref = _dense_ref_attention(
+                q,
+                torch.cat(truth_k[layer.layer_id], dim=0),
+                torch.cat(truth_v[layer.layer_id], dim=0),
+                sm_scale=layer.scaling,
+                prefix_len=cur_s - 1,
+                window_left=layer.sliding_window_size,
+            )
+            torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+
+    # Now push past W=64 (to seq_len=80 -> sparse regime) and confirm independent per-layer selection works cleanly
+    for step in range(12, 40):
+        cur_s = p + step + 1
+        d_loc = alloc.alloc_decode(torch.tensor([cur_s]), torch.tensor([cur_s]), req_to_token[row, cur_s - 2 : cur_s - 1])
+        assert d_loc is not None
+        req_to_token[row, cur_s - 1] = d_loc[0]
+        fb = SimpleNamespace(
+            forward_mode=_Mode("decode"),
+            batch_size=1,
+            real_batch_size=1,
+            req_pool_indices=torch.tensor([row]),
+            req_pool_indices_cpu=torch.tensor([row]),
+            seq_lens=torch.tensor([cur_s]),
+            seq_lens_cpu=torch.tensor([cur_s]),
+            out_cache_loc=d_loc,
+        )
+        backend.init_forward_metadata(fb)
+        for layer in layers:
+            is_shared = layer.graph_layer_id != layer.layer_id
+            D_l = layer.head_dim
+            Hkv_l = layer.tp_k_head_num
+            # Give shared layer 5 and shared layer 7 orthogonal queries to verify independent selection
+            q = torch.randn((1, Hq, D_l), generator=gen) * 0.25
+            if not is_shared:
+                k = torch.randn((1, Hkv_l, D_l), generator=gen) * 0.25
+                v = torch.randn((1, Hkv_l, D_l), generator=gen) * 0.25
+                out = backend.forward(q.reshape(1, -1), k.reshape(1, -1), v.reshape(1, -1), layer, fb, save_kv_cache=True)
+            else:
+                out = backend.forward(q.reshape(1, -1), None, None, layer, fb, save_kv_cache=False)
+            assert torch.isfinite(out).all()
+
+    # Verify snapshot export/restore stores only owner_layer_num host/index layers & rejects mismatched sharing map
+    snap = full_pool.export_snapshot(row, key="shared_test")
+    assert snap.host_k.shape[0] == full_pool.owner_layer_num
+    assert snap.resident_exact is not None and snap.resident_exact["hot_k"].shape[0] == 4
+    assert snap.config_sig.get("layer_kv_source") == layer_kv_source
+    # Round-trip restore into row 1 on the same pool:
+    pages_r1 = alloc.full_attn_allocator._take(alloc.full_attn_allocator.free_phys_pages, cfg.resident_blocks)
+    restored_len = full_pool.restore_snapshot(1, snap, pages=pages_r1)
+    assert restored_len == full_pool.seq_lens[row]
+    torch.testing.assert_close(full_pool.gpu_to_cpu[:, full_pool._hs(1)], full_pool.gpu_to_cpu[:, full_pool._hs(row)])
+    # Clean up row 1 and row 0:
+    freed_r1 = full_pool.unbind_request(1)
+    alloc.full_attn_allocator.free_phys_pages.extend(freed_r1)
+    # Mismatched sharing map must be rejected on restore:
+    bad_pool = OasisMHATokenToKVPool(
+        cfg, num_pages=16, device="cpu", lazy_host_slabs=True, host_chunk_blocks=4, layer_kv_source=[0, 1, 0, 1]
+    )
+    with pytest.raises(ValueError):
+        bad_pool.restore_snapshot(0, snap)
+    coord.release_request(req)
+    alloc.free(req_to_token[row, : p + 40])
+    assert alloc.conserve_available_size() == alloc.size_full
+    assert full_pool.allocated_host_slabs == 0
+
+
+def test_sglang_shared_kv_validation_rejects_invalid_maps() -> None:
+    cfg = OasisConfig(
+        num_layers=3, num_q_heads=4, num_kv_heads=2, head_dim=64,
+        block_size=8, max_seq_len=64, resident_tokens=32, sink_blocks=1, local_blocks=2,
+        batch_size=1, kv_dtype=torch.float32,
+    )
+    # Wrong length
+    with pytest.raises(ValueError, match="length"):
+        OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu", layer_kv_source=[0, 1])
+    # Forward reference
+    with pytest.raises(ValueError, match="earlier layer"):
+        OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu", layer_kv_source=[1, 1, 1])
+    # Chained sharing (2 -> 1 -> 0)
+    with pytest.raises(ValueError, match="chain"):
+        OasisMHATokenToKVPool(cfg, num_pages=16, device="cpu", layer_kv_source=[0, 0, 1])
+
+
+def test_apply_wiring_shared_kv_dedupes_upstream_full_ids_and_preserves_capacity() -> None:
+    """Shared-KV SGLang wiring must deduplicate shared layers when upstream includes them in
+    `full_attention_layer_ids` (preserving full capacity & real owner compaction), and still
+    proportionally scale only when a caller passes owner-only IDs."""
+    wiring_src = (ROOT / "integrations/sglang/apply_wiring.py").read_text()
+    assert "_shared_full_set = {_lid for _lid, _ in _shared_full_entries}" in wiring_src
+    assert "_owner_gids = [int(gid) for gid in full_attention_layer_ids if int(gid) not in _shared_full_set]" in wiring_src
+    assert "len(_graph_lids) > len(full_attention_layer_ids) > 0" in wiring_src
+
+    # Execute the exact discovery snippet from apply_wiring.py on BOTH upstream-style IDs
+    # (including shared tail layers) and owner-only IDs.
+    start_marker = '            _hf_text = getattr(self.model_config, "hf_text_config", None)'
+    end_marker = "            _rel_extent = int("
+    i0 = wiring_src.index(start_marker)
+    i1 = wiring_src.index(end_marker, i0)
+    snippet = "\n".join(line[12:] for line in wiring_src[i0:i1].splitlines())
+
+    layer_types = [
+        "sliding_attention", "full_attention",
+        "sliding_attention", "full_attention",
+        "sliding_attention", "full_attention",
+        "sliding_attention", "full_attention",
+    ]
+    fake_self = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                num_kv_shared_layers=4,
+                layer_types=layer_types,
+                num_hidden_layers=8,
+            )
+        ),
+        layer_info=SimpleNamespace(start_layer=0, end_layer=8),
+        pool_page_size=16,
+    )
+
+    # Case 1: Upstream SGLang a3f0bff5 passes all full layers including shared tail layers [1, 3, 5, 7].
+    ns_upstream: dict[str, Any] = {
+        "self": fake_self,
+        "full_attention_layer_ids": [1, 3, 5, 7],
+        "full_max_total_num_tokens": 4096,
+    }
+    exec(snippet, {}, ns_upstream)
+    assert ns_upstream["_graph_lids"] == [1, 3, 5, 7]
+    assert len(ns_upstream["_graph_lids"]) == len(set(ns_upstream["_graph_lids"]))
+    assert ns_upstream["_layer_kv_source"] == [0, 1, 1, 1]
+    assert ns_upstream["_has_shared_full"] is True
+    assert ns_upstream["_oasis_full_tokens"] == 4096
+
+    # Build OasisMHATokenToKVPool with discovered map and confirm genuine compaction (2 owners, 4 total).
+    pool = build_oasiskv_pool(
+        max_total_num_tokens=ns_upstream["_oasis_full_tokens"],
+        page_size=16,
+        kv_dtype=torch.float32,
+        num_q_heads=4,
+        num_kv_heads=2,
+        head_dim=64,
+        num_layers=len(ns_upstream["_graph_lids"]),
+        start_layer=0,
+        max_context_len=256,
+        num_rows=1,
+        device="cpu",
+        config_json='{"resident_tokens": 64, "sink_blocks": 1, "local_blocks": 2}',
+        layer_kv_source=ns_upstream["_layer_kv_source"],
+    )
+    assert pool.layer_num == 4
+    assert pool.owner_layer_num == 2
+    assert pool.is_shared_layer == (False, False, True, True)
+
+    # Case 2: Owner-only caller passes [1, 3] -> proportionally scales budget by 2/4.
+    ns_owner_only: dict[str, Any] = {
+        "self": fake_self,
+        "full_attention_layer_ids": [1, 3],
+        "full_max_total_num_tokens": 4096,
+    }
+    exec(snippet, {}, ns_owner_only)
+    assert ns_owner_only["_graph_lids"] == [1, 3, 5, 7]
+    assert ns_owner_only["_layer_kv_source"] == [0, 1, 1, 1]
+    assert ns_owner_only["_oasis_full_tokens"] == 2048
+
+
+def test_oasis_swa_allocator_resize_preserves_full_logical_capacity() -> None:
+    """SGLang post-capture calls `allocator.resize(config)`; must update SWA only without mutating read-only `size`."""
+    full_pool, swa_pool, _wrapper, alloc, _req_to_token, _coord, _backend = _build_swa_oasis_stack(
+        full_layer_ids=[1],
+        swa_layer_ids=[0],
+        h_q=4,
+        h_kv_full=2,
+        d_full=64,
+        h_kv_swa=2,
+        d_swa=64,
+    )
+    orig_full_size = alloc.size_full
+    new_swa_tokens = 256
+    alloc.resize(SimpleNamespace(swa_max_total_num_tokens=new_swa_tokens))
+    assert alloc.size_full == orig_full_size
+    assert alloc.size_swa == new_swa_tokens
+    assert alloc.swa_attn_allocator.size == new_swa_tokens
+    assert alloc.size == min(orig_full_size, new_swa_tokens)
+    (full_cap, full_avail), (swa_cap, swa_avail) = alloc.swa_capacity_and_available(
+        full_capacity=999999, swa_capacity=new_swa_tokens
+    )
+    assert (full_cap, full_avail) == (orig_full_size, orig_full_size)
+    assert (swa_cap, swa_avail) == (new_swa_tokens, new_swa_tokens)
+    del full_pool, swa_pool

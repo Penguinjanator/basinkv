@@ -47,7 +47,7 @@ except Exception:  # pragma: no cover - CPU/no-triton fallback
 
 _LOG2E = 1.0 / math.log(2.0)
 _LN2 = math.log(2.0)
-_TRITON_SUPPORTED_HEAD_DIMS = (64, 128, 256)
+_TRITON_SUPPORTED_HEAD_DIMS = (64, 128, 256, 512)
 
 __all__ = [
     "SparsePrefillConfig",
@@ -601,7 +601,11 @@ if _HAS_TRITON:
         tl.store(lse_ptrs, lse_out, mask=mask_m)
 
 
-def _select_triton_block_m(q_block_size: int, has_mask: bool) -> int | None:
+def _select_triton_block_m(q_block_size: int, has_mask: bool, head_dim: int = 0) -> int | None:
+    if head_dim >= 512:
+        if not has_mask:
+            return 16
+        return 16 if (q_block_size >= 16 and q_block_size % 16 == 0) else None
     if not has_mask:
         return 64
     for bm in (64, 32, 16):
@@ -623,9 +627,10 @@ def _can_use_triton_masked_prefill(
         return False
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
         return False
-    if q.shape[-1] not in _TRITON_SUPPORTED_HEAD_DIMS:
+    d = int(q.shape[-1])
+    if d not in _TRITON_SUPPORTED_HEAD_DIMS:
         return False
-    if _select_triton_block_m(q_block_size, key_mask is not None) is None:
+    if _select_triton_block_m(q_block_size, key_mask is not None, d) is None:
         return False
     return True
 
@@ -664,7 +669,7 @@ def triton_masked_prefill_attn_with_lse(
         raise ValueError(f"head_dim must be in {_TRITON_SUPPORTED_HEAD_DIMS}, got {d}")
 
     has_mask = key_mask is not None
-    block_m = _select_triton_block_m(q_block_size, has_mask)
+    block_m = _select_triton_block_m(q_block_size, has_mask, d)
     if block_m is None:
         raise ValueError(f"q_block_size={q_block_size} must be a multiple of 16/32/64 for Triton masked prefill")
 
@@ -677,12 +682,12 @@ def triton_masked_prefill_attn_with_lse(
     if e == 0 or t_len == 0:
         return out, lse
 
-    # Keep shared memory and register pressure comfortable on both sm_80 (A100) and sm_90 (H100).
-    # Use num_stages=1 when HAS_MASK=True so Triton 3's pipeliner never miscompiles the dynamic
-    # tile-skip branch around `tl.dot`.
-    block_n = 32 if d == 256 else 64
+    # Keep shared memory and register pressure comfortable on sm_75..sm_90 (T4/L4/A100/H100).
+    # Use num_stages=1 when HAS_MASK=True (avoids Triton 3 pipeliner miscompile around dynamic
+    # tile-skip branches) or when d >= 512 (keeps SMEM <= 64 KB).
+    block_n = 32 if d >= 256 else 64
     num_warps = 8 if (d == 256 and block_m >= 64) else 4
-    num_stages = 1 if has_mask else 2
+    num_stages = 1 if (has_mask or d >= 512) else 2
     n_nb = (t_len + block_n - 1) // block_n
 
     if has_mask:
@@ -772,7 +777,7 @@ def masked_prefill_attn_with_lse(
       `key_mask[i // q_block_size, h, t]`.
     - `causal`: bottom-right aligned causal mask (query `i` sees keys `t <= i + T - e`).
     - `use_triton`: `None` (default) auto-dispatches to the fused Triton block-sparse kernel on CUDA for
-      matching fp16/bf16 tensors with `D in (64, 128, 256)` and `q_block_size` a multiple of 16; `True`
+      matching fp16/bf16 tensors with `D in (64, 128, 256, 512)` and `q_block_size` a multiple of 16; `True`
       forces Triton; `False` forces the PyTorch FP32 reference.
 
     Returns `(out (e, H_q, D) float32, lse (e, H_q) float32)`. Rows with no visible key get `out = 0`,

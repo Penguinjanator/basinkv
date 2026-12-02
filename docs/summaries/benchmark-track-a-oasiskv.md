@@ -1002,3 +1002,32 @@ Paired live SGLang runs (`context_length = 262,144`, `chunked_prefill_size = 8,1
 | **`gpt-oss 20B`** (A100) | `d = 0` | `161.12 t/s` | `176.20 t/s` | `183.94 t/s` | `1.14x` |
 | **`gpt-oss 20B`** (A100) | `d = 65,536` | `164.81 t/s` | `169.41 t/s` (`1.03x`) | **`176.76 t/s`** | **`1.07x`** |
 | **`gpt-oss 20B`** (A100) | `d = 131,072` | `140.25 t/s` | `142.84 t/s` (`1.02x`) | **`168.74 t/s`** | **`1.20x`** |
+
+---
+
+### 8.24 Cross-Engine Broad-Model Closure: Live SGLang Hybrids + Shared-KV, Live vLLM V1 `SupportsHMA` (`v0.34.0`), and Triton `D = 512` Sparse Prefill (`2026-12-02`, Modal A100-SXM4-80GB)
+
+- **Triton `D = 512` block-sparse prefill (`src/oasiskv/sparse_prefill.py`):** Extended `_TRITON_SUPPORTED_HEAD_DIMS = (64, 128, 256, 512)` using `BLOCK_M = 16, BLOCK_N = 32, num_warps = 4, num_stages = 1` at `D >= 512` (keeping SMEM <= 64 KB). Verified on real `A100-80GB`: `test_d512_sparse_prefill_reference_exact` and `test_cuda_triton_masked_prefill_d512_parity[False|True]` **3/3 PASSED**.
+- **SGLang Shared-KV & Hybrid SWA (`integrations/sglang/`):** Implemented deduplicated `layer_kv_source` aliasing in `OasisMHATokenToKVPool` (`owner_layer_num` compacted host cold slabs + block index, private GPU hot slabs keyed by `graph_layer_id`), `OasisSWATokenToKVPoolAllocator.swa_capacity_and_available` + `resize(config)`, and `arg_groups/model_hook.py` `"oasiskv"` allowlist wiring (`GptOss`, `Gemma4`, `Llama4`, `Exaone4`).
+- **vLLM V1 `SupportsHMA` (`v0.34.0`) + Mode 2 Broad-Model (`integrations/vllm/`):** Implemented multi-group atomic Full + SWA `OKVP1` prefix caching (`SupportsHMA`, `request_finished_all_groups`, `KVConnectorTransferResults.failed_recving`, vLLM `0.34.0` 4D `[B, H, N, C]` zero-copy views, `UniformTypeKVCacheSpecs`, exact `SlidingWindowManager` next-token window boundary with `extra_retained_tokens`, and read-only PP observer matching via `stage_groups.json`) plus Mode 2 broad-model support (`get_name() == "CUSTOM"`, `supports_sliding_window/sink/logits_soft_cap`, 4D SWA unpacking, `D = 512`, `scaling = 1.0`, `layer_id_map`). Real CUDA + `vLLM 0.34.0` `pytest tests/test_vllm_oasiskv.py`: **95/95 PASSED** (`41.02s`).
+
+#### A. Live SGLang (`a3f0bff5`, Modal A100-80GB, `W = 2,048, C = 8`, `streaming_prefill = true`)
+
+| Model (HF Checkpoint) | Arm | Short Greedy Parity vs. Stock | Long Passkey Prompt | Passkey Result | Long Total Time / Est. Decode |
+|---|---|---|---:|---|---|
+| **`gpt-oss 20B`** (`openai/gpt-oss-20b`) | **BasinKV `Quest + INT8`** | **100% Exact Match** | `28,010` tok | **PASS** (`74918.`) | `24.28s` |
+| **`Gemma 3 27B`** (`unsloth/gemma-3-27b-it`) | **BasinKV `Quest + INT8`** | **100% Exact Match** | `27,952` tok | **PASS** (`74918.`) | `7.61s` / **`24.75 t/s`** |
+| **`Gemma 3 27B`** (`unsloth/gemma-3-27b-it`) | **BasinKV `Sphere + WHT-INT4`** | **100% Exact Match** | `27,952` tok | **PASS** (`74918.`) | `7.45s` / `22.94 t/s` |
+| **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | **BasinKV `Quest + INT8`** | **100% Exact Match** | `27,956` tok | **PASS** (`74918.`) | `7.54s` |
+| **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | **BasinKV `Sphere + WHT-INT4`** | **100% Exact Match** | `27,956` tok | **PASS** (`74918.`) | `5.65s` / **`82.95 t/s`** |
+| **`Gemma 4 E4B` (Shared-KV)** (`google/gemma-4-E4B-it`) | **BasinKV `Quest + INT8`** | **100% Exact Match** | `27,952` tok | **PASS** (`74918.`) | `5.37s` |
+| **`Gemma 4 E4B` (Shared-KV)** (`google/gemma-4-E4B-it`) | **BasinKV `Sphere + WHT-INT4`** | **100% Exact Match** | `27,952` tok | **PASS** (`74918.`) | `4.46s` / **`72.22 t/s`** |
+
+#### B. Live Unmodified `vllm serve` (`vLLM 0.34.0`, Mode 1 `SupportsHMA`, `cache_mode = "nvme"`, Modal A100-80GB)
+
+| Model (HF Checkpoint) | Quant Tier | HMA Groups (`g0..gN`) | NVMe Footprint | Cold | Warm Hit | Restart NVMe Reload | Passkeys (Cold / Warm / Suffix-B / Reload) |
+|---|---|---|---:|---:|---:|---:|---|
+| **`Gemma 3 4B`** (`unsloth/gemma-3-4b-it`) | `int8` | 7 (`g0..g6`) | `897.98 MB` | `2.516s` | `0.607s` (`4.14x`) | `0.665s` (`3.78x`, exact) | **4/4 PASS** (`68241.`) |
+| **`Gemma 3 4B`** (`unsloth/gemma-3-4b-it`) | `wht_int4` | 7 (`g0..g6`) | **`455.98 MB`** (`1.97x` smaller) | `9.664s` | **`0.503s`** | **`0.556s`** (exact) | **4/4 PASS** (`68241.`) |
+| **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | `int8` | 6 (`g0..g5`) | `1,451.46 MB` | `3.258s` | `0.849s` (`3.84x`) | `0.941s` (`3.46x`) | **4/4 PASS** (`68241.`) |
+| **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | `wht_int4` | 6 (`g0..g5`) | **`736.46 MB`** (`1.97x` smaller) | `1.354s` | **`0.646s`** (`2.10x`, exact) | **`0.694s`** (exact) | **4/4 PASS** (`68241.`) |

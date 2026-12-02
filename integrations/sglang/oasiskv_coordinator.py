@@ -387,6 +387,9 @@ class OasisKVCoordinator:
     def pop_stream_d2h_event(self, layer: int, row: int) -> Any:
         return self._stream_d2h_done.pop((int(layer), int(row)), None)
 
+    def peek_stream_d2h_event(self, layer: int, row: int) -> Any:
+        return self._stream_d2h_done.get((int(layer), int(row)), None)
+
     def record_stream_h2d_event(self, row: int, ev: Any) -> None:
         self._stream_h2d_done[int(row)] = ev
 
@@ -443,6 +446,7 @@ class OasisKVCoordinator:
         row_t = torch.tensor([row], dtype=torch.int64, device=self.device)
         hs = pool._hs(row)
         for l in range(pool.layer_num):
+            c_l = pool.kv_source_idx(l)
             q_last = self._prefill_last_q[l, row]  # (H_q, D)
             if cfg.index_quant == "sphere_int4":
                 assert (
@@ -453,9 +457,9 @@ class OasisKVCoordinator:
                 )
                 scores = sphere_score_blocks(
                     q_last,
-                    pool.sphere_packed[l, row],
-                    pool.sphere_scale[l, row],
-                    pool.sphere_radii[l, row],
+                    pool.sphere_packed[c_l, row],
+                    pool.sphere_scale[c_l, row],
+                    pool.sphere_radii[c_l, row],
                     pool.sphere_signs,
                     num_valid=local_start,
                     rope_dim=cfg.resolved_sphere_rope_dim,
@@ -466,12 +470,12 @@ class OasisKVCoordinator:
                 assert pool.k_min is not None and pool.k_max is not None
                 scores = quest_score_blocks(
                     q_last.unsqueeze(0),
-                    pool.k_min[l, hs],
-                    pool.k_max[l, hs],
+                    pool.k_min[c_l, hs],
+                    pool.k_max[c_l, hs],
                     num_valid_blocks=M,
                     gqa_reduce=cfg.gqa_reduce,
-                    k_min_scale=pool.k_min_scale[l, hs] if pool.k_min_scale is not None else None,
-                    k_max_scale=pool.k_max_scale[l, hs] if pool.k_max_scale is not None else None,
+                    k_min_scale=pool.k_min_scale[c_l, hs] if pool.k_min_scale is not None else None,
+                    k_max_scale=pool.k_max_scale[c_l, hs] if pool.k_max_scale is not None else None,
                     quest_alpha=cfg.quest_alpha,
                 )
             scores = torch.where(elig_h, scores, float("-inf"))
@@ -526,7 +530,10 @@ class OasisKVCoordinator:
         return self.prefix_cache.cfg.cache_mode
 
     def _prefix_config_sig(self) -> dict[str, Any]:
-        return build_config_sig(self.cfg, model_id=self.prefix_cache_model_id)
+        sig = build_config_sig(self.cfg, model_id=self.prefix_cache_model_id)
+        if self.pool.has_shared_kv:
+            sig["layer_kv_source"] = list(self.pool.layer_kv_source)
+        return sig
 
     def match_prefix(
         self,
@@ -761,7 +768,7 @@ class OasisKVCoordinator:
                 blk_start = prev_len // pool.page_size
                 blk_end = (S + pool.page_size - 1) // pool.page_size
                 pool.ensure_host_chunks_for_range(row, blk_start, blk_end)
-            for l in range(pool.layer_num):
+            for l in pool.owner_layers:
                 k_suf = pool.k_buffer[l][page[:, None], h, off[:, None]]
                 v_suf = pool.v_buffer[l][page[:, None], h, off[:, None]]
                 pool.store_prefill_chunk(l, row, prev_len, k_suf, v_suf)
@@ -777,10 +784,17 @@ class OasisKVCoordinator:
         if pool.lazy_host_slabs and S > 0:
             n_blks = (S + pool.page_size - 1) // pool.page_size
             pool.ensure_host_chunks_for_range(row, 0, n_blks)
+        staged_owner_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for l in range(pool.layer_num):
             # Gather into temporaries first: kept pages are also staging pages being read.
-            k = pool.k_buffer[l][page[:, None], h, off[:, None]]
-            v = pool.v_buffer[l][page[:, None], h, off[:, None]]
+            src_l = pool.layer_kv_source[l]
+            if src_l == l:
+                k = pool.k_buffer[l][page[:, None], h, off[:, None]]
+                v = pool.v_buffer[l][page[:, None], h, off[:, None]]
+                if pool.shared_dependents[l]:
+                    staged_owner_kv[l] = (k, v)
+            else:
+                k, v = staged_owner_kv[src_l]
             pool.commit_prefill_layer(l, row, k, v)
         pool.seq_lens[row] = S
         self._prime_row_after_prefill(row, S)
@@ -1289,11 +1303,12 @@ class OasisKVCoordinator:
         elif self._uses_fused_scorer(bs):
             scores = self._la_scores[: bs * H]
             q_in = q3 if q3.dtype == cfg.kv_dtype else q3.to(cfg.kv_dtype)
+            c_l = pool.kv_source_idx(layer)
             assert pool.k_min is not None and pool.k_max is not None
             pool._uva_ext.quest_score_indexed(
                 q_in,
-                pool.k_min[layer],
-                pool.k_max[layer],
+                pool.k_min[c_l],
+                pool.k_max[c_l],
                 rows,
                 self.positions,
                 self.active,
@@ -1304,20 +1319,21 @@ class OasisKVCoordinator:
                 local_blocks=cfg.local_blocks,
                 quest_alpha=cfg.quest_alpha,
                 gqa_reduce=cfg.gqa_reduce,
-                k_min_scale_layer=pool.k_min_scale[layer] if pool.k_min_scale is not None else None,
-                k_max_scale_layer=pool.k_max_scale[layer] if pool.k_max_scale is not None else None,
+                k_min_scale_layer=pool.k_min_scale[c_l] if pool.k_min_scale is not None else None,
+                k_max_scale_layer=pool.k_max_scale[c_l] if pool.k_max_scale is not None else None,
             )
         else:
+            c_l = pool.kv_source_idx(layer)
             assert pool.k_min is not None and pool.k_max is not None
-            kmn = pool.k_min[layer].view(R1, H, M, D)[rows].reshape(bs * H, M, D)
-            kmx = pool.k_max[layer].view(R1, H, M, D)[rows].reshape(bs * H, M, D)
+            kmn = pool.k_min[c_l].view(R1, H, M, D)[rows].reshape(bs * H, M, D)
+            kmx = pool.k_max[c_l].view(R1, H, M, D)[rows].reshape(bs * H, M, D)
             smn = (
-                pool.k_min_scale[layer].view(R1, H, M, 1)[rows].reshape(bs * H, M, 1)
+                pool.k_min_scale[c_l].view(R1, H, M, 1)[rows].reshape(bs * H, M, 1)
                 if pool.k_min_scale is not None
                 else None
             )
             smx = (
-                pool.k_max_scale[layer].view(R1, H, M, 1)[rows].reshape(bs * H, M, 1)
+                pool.k_max_scale[c_l].view(R1, H, M, 1)[rows].reshape(bs * H, M, 1)
                 if pool.k_max_scale is not None
                 else None
             )

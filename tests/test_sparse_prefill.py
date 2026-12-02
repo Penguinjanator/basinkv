@@ -1014,3 +1014,73 @@ def test_cuda_sglang_sparse_prefill_multi_tile_parity(monkeypatch) -> None:
     torch.testing.assert_close(
         out_chunks[1][2].float(), ref.reshape(e, HQ * D), atol=3e-2, rtol=3e-2
     )
+
+
+def test_d512_sparse_prefill_reference_exact() -> None:
+    """CPU reference check: D=512 (Gemma 4 global geometry) dense-union matches exact causal attention."""
+    from oasiskv.sparse_prefill import _select_triton_block_m
+
+    assert _select_triton_block_m(128, True, 512) == 16
+    assert _select_triton_block_m(64, False, 512) == 16
+    assert _select_triton_block_m(24, True, 512) is None
+
+    prior_len, chunk_len, h_q, h_kv, d, block = 96, 32, 8, 2, 512, 16
+    q, k, v, signs, sp, ss, sr = _make_problem(
+        prior_len, chunk_len, h_q, h_kv, d, block, seed=512
+    )
+    cfg = SparsePrefillConfig(
+        enabled=True, q_block_size=16, sink_tokens=16, local_window=32,
+        topk_tokens=64, union_topk_tokens=128, dense_first_n_layers=0,
+        min_context_for_sparse=32, use_dp4a=True,
+    )
+    sel = select_sparse_prefill_blocks(
+        q, sp, ss, sr, prior_len, block, cfg, signs=signs, rope_dim=d // 4, layer_id=2,
+    )
+    k_u, v_u = gather_union_kv(k[:prior_len], v[:prior_len], sel)
+    out = block_sparse_prefill_attention(
+        q, k_u, v_u, sel, k_chunk=k[prior_len:], v_chunk=v[prior_len:], sm_scale=1.0 / math.sqrt(d),
+    )
+    ref = _dense_causal(q, k, v, prior_len)
+    assert sel.union_blocks.numel() == prior_len // block
+    torch.testing.assert_close(out, ref, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="requires CUDA GPU")
+@pytest.mark.parametrize("causal", [False, True])
+def test_cuda_triton_masked_prefill_d512_parity(causal: bool) -> None:
+    """Verify Triton FlashAttention-2 block-sparse prefill kernel at D=512 matches FP32 reference."""
+    from oasiskv.sparse_prefill import _HAS_TRITON, triton_masked_prefill_attn_with_lse
+
+    if not _HAS_TRITON:
+        pytest.skip("Triton not installed")
+
+    torch.manual_seed(512 + int(causal))
+    e, t_len, h_q, h_kv, d = 96, 256, 16, 2, 512
+    q = torch.randn((e, h_q, d), device="cuda", dtype=torch.bfloat16) * 0.3
+    k = torch.randn((t_len, h_kv, d), device="cuda", dtype=torch.bfloat16) * 0.3
+    v = torch.randn((t_len, h_kv, d), device="cuda", dtype=torch.bfloat16) * 0.3
+    q_block_size = 32
+    n_qblk = (e + q_block_size - 1) // q_block_size
+    if causal:
+        key_mask = None
+        sm_scale = 1.0  # Gemma 4 scaling=1.0
+    else:
+        key_mask = torch.zeros((n_qblk, h_kv, t_len), device="cuda", dtype=torch.bool)
+        key_mask[:, :, :32] = True
+        key_mask[0, 0, 96:144] = True
+        key_mask[1, 1, 160:224] = True
+        # Leave (qb=2, h_kv=0) completely masked to verify NaN-safe empty-row handling.
+        key_mask[2, 0, :] = False
+        sm_scale = 1.0 / math.sqrt(d)
+
+    out_tri, lse_tri = triton_masked_prefill_attn_with_lse(
+        q, k, v, sm_scale, key_mask=key_mask, q_block_size=q_block_size, causal=causal, lse_base="log2",
+    )
+    out_ref, lse_ref = masked_prefill_attn_with_lse(
+        q, k, v, sm_scale, key_mask=key_mask, q_block_size=q_block_size, causal=causal, lse_base="log2", use_triton=False,
+    )
+    torch.testing.assert_close(out_tri, out_ref, atol=2.5e-2, rtol=2.5e-2)
+    finite = torch.isfinite(lse_ref)
+    assert torch.equal(torch.isfinite(lse_tri), finite)
+    if finite.any():
+        torch.testing.assert_close(lse_tri[finite], lse_ref[finite], atol=3e-2, rtol=3e-2)
