@@ -1,6 +1,6 @@
 # BasinKV for SGLang
 
-Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill, and `OKVP1` RAM/NVMe prefix caching.
+Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill, and `OKVP1` RAM/NVMe prefix caching (note: hybrid SWA models currently require `cache_mode = "off"`).
 
 For v0.1 compatibility, server flags and Python modules retain the `oasiskv` namespace.
 
@@ -77,10 +77,10 @@ python3 -m sglang.launch_server \
 | File | Role |
 |---|---|
 | [`apply_wiring.py`](apply_wiring.py) | Exact-anchor installer that copies the 4 runtime modules into an SGLang checkout and patches upstream hooks. |
-| [`oasiskv_memory_pool.py`](oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, and `OKVP1` snapshot/spill support. |
+| [`oasiskv_memory_pool.py`](oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, and `OKVP1` snapshot/spill support. |
 | [`oasiskv_draft_ring.py`](oasiskv_draft_ring.py) | Static O(R x W_draft) ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP speculative decoding. |
 | [`oasiskv_coordinator.py`](oasiskv_coordinator.py) | Prefill staging admission, block-boundary tail rotation, async `bg_stream` lookahead prefetch, speculative commit, and warmup restore. |
-| [`oasiskv_backend.py`](oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify + streaming/sparse prefill integration). |
+| [`oasiskv_backend.py`](oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, graph-safe SWA delegation, Gemma 4 `scaling = 1.0` & `D = 512`, `logit_cap`, `sinks`, Inkling 2 `rel_bias`, and streaming/sparse prefill). |
 | [`WIRING_PATCH.md`](WIRING_PATCH.md) | File-by-file upstream hook map, runtime lifecycle contract, validation status, and known scope limits. |
 
 ---
@@ -88,10 +88,10 @@ python3 -m sglang.launch_server \
 ## 4. Verification Commands
 
 ```bash
-# Fast CPU parity, lifecycle, streaming prefill, draft ring, and prefix cache tests
-pytest tests/test_sglang_oasiskv.py tests/test_sglang_sphere_index.py \
-  tests/test_sglang_streaming_prefill.py tests/test_oasiskv_draft_ring.py \
-  tests/test_prefix_cache.py -q
+# Fast CPU parity, lifecycle, broad model (Gemma 4 / Inkling 2 / gpt-oss), streaming prefill, draft ring, and prefix cache tests
+pytest tests/test_sglang_oasiskv.py tests/test_broad_model_support.py \
+  tests/test_sglang_sphere_index.py tests/test_sglang_streaming_prefill.py \
+  tests/test_oasiskv_draft_ring.py tests/test_prefix_cache.py -q
 
 # Live GPU serving benchmark (A100 / H100)
 python3 benchmarks/oasiskv/bench_sglang_gpu.py \

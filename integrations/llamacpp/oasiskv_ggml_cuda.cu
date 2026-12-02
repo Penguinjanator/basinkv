@@ -267,7 +267,7 @@ __device__ __forceinline__ HOT_T convert_elem(IN_T x) {
 }
 
 inline bool is_supported_sphere_dim(int32_t D) noexcept {
-    return D == 64 || D == 128 || D == 192 || D == 256 || D == 320;
+    return D == 64 || D == 128 || D == 192 || D == 256 || D == 320 || D == 512;
 }
 
 // ----------------------------------------------------------------------------
@@ -323,7 +323,7 @@ __device__ __forceinline__ float warp_max_all_f32(float v) {
 }
 
 // In-register orthonormal Walsh-Hadamard Transform across a 32-thread warp (zero shared memory).
-// Power-of-2 D in {64, 128, 256}: full-D WHT (1 / sqrt(D)).
+// Power-of-2 D in {64, 128, 256, 512}: full-D WHT (1 / sqrt(D)).
 // Non-power-of-2 D in {192, 320}: 64-element block-diagonal WHT (1 / 8).
 template <int D_CONST>
 __device__ __forceinline__ void warp_wht_inplace(float* v, int lane) {
@@ -379,9 +379,41 @@ __device__ __forceinline__ void warp_wht_inplace(float* v, int lane) {
             v[r]     = a + b;
             v[4 + r] = a - b;
         }
+    } else if constexpr (D_CONST == 512) {
+        // Stage 6 (bit 6, chunk stride 1: c ^ 1 -> pairs (0,1), (2,3), (4,5), (6,7))
+        #pragma unroll
+        for (int base = 0; base < 16; base += 4) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                float a = v[base + r];
+                float b = v[base + 2 + r];
+                v[base + r]     = a + b;
+                v[base + 2 + r] = a - b;
+            }
+        }
+        // Stage 7 (bit 7, chunk stride 2: c ^ 2 -> pairs (0,2), (1,3), (4,6), (5,7))
+        #pragma unroll
+        for (int base = 0; base < 16; base += 8) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float a = v[base + r];
+                float b = v[base + 4 + r];
+                v[base + r]     = a + b;
+                v[base + 4 + r] = a - b;
+            }
+        }
+        // Stage 8 (bit 8, chunk stride 4: c ^ 4 -> pairs (0,4), (1,5), (2,6), (3,7))
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float a = v[r];
+            float b = v[8 + r];
+            v[r]     = a + b;
+            v[8 + r] = a - b;
+        }
     }
 
     constexpr float inv_sqrt =
+        (D_CONST == 512) ? 0.04419417382415922f :
         (D_CONST == 256) ? 0.0625f :
         (D_CONST == 128) ? 0.08838834764831845f :
                            0.125f;
@@ -1168,14 +1200,14 @@ __global__ void quest_score_int8_general_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// 1c. Fused SphereIndex INT4 WHT Scorer (D in {64, 128, 192, 256, 320})
+// 1c. Fused SphereIndex INT4 WHT Scorer (D in {64, 128, 192, 256, 320, 512})
 //     In-register warp-shuffle query RWHT + (qn_rope, qn_nope) norms +
 //     vectorized uint4/uint2/uint32_t INT4 sub-warp dot products +
 //     beta * (qn_rope * r_rope + qn_nope * r_nope) + GQA MAX/MEAN reduction.
 // ----------------------------------------------------------------------------
 // Grid: ((M + 63) / 64, H_kv), Block: 256 (8 warps)
-template <typename Q_T, int D_CONST>
-__global__ __launch_bounds__(256, 4) void sphere_score_blocks_int4_kernel(
+template <typename Q_T, int D_CONST, int MIN_BLOCKS = (D_CONST == 512 ? 2 : 4)>
+__global__ __launch_bounds__(256, MIN_BLOCKS) void sphere_score_blocks_int4_kernel(
     const Q_T* __restrict__ q,          // [H_q, D]
     const uint8_t* __restrict__ packed, // [H_kv, M, D/2]
     const float* __restrict__ scale,    // [H_kv, M]
@@ -1197,16 +1229,17 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_int4_kernel(
 ) {
     constexpr int NUM_WARPS = 8;
     constexpr int C = D_CONST / 64;
-    constexpr int SUBWARP = (D_CONST == 64 || D_CONST == 128) ? 4 : 8;
+    constexpr int SUBWARP = (D_CONST == 64 || D_CONST == 128) ? 4 : (D_CONST == 512 ? 16 : 8);
     constexpr int SUBWARPS_PER_WARP = 32 / SUBWARP;
     constexpr int SUBWARPS_PER_CTA = NUM_WARPS * SUBWARPS_PER_WARP;
     constexpr int BLOCKS_PER_CTA = 64;
-    constexpr int ITERS_PER_SUBWARP = BLOCKS_PER_CTA / SUBWARPS_PER_CTA;  // 1 or 2
-    constexpr int ELEMS_PER_LANE = D_CONST / SUBWARP;  // 16, 32, 24, 32, 40
+    constexpr int ITERS_PER_SUBWARP = BLOCKS_PER_CTA / SUBWARPS_PER_CTA;  // 1, 2, or 4
+    constexpr int ELEMS_PER_LANE = D_CONST / SUBWARP;  // 16, 32, 24, 32, 40, 32
     constexpr int Q_TILE =
         (D_CONST <= 128) ? 32 :
         (D_CONST <= 256) ? 16 :
-                           12;
+        (D_CONST == 320) ? 12 :
+                           8;
 
     const int32_t tile_start = static_cast<int32_t>(blockIdx.x) * BLOCKS_PER_CTA;
     const int32_t h_kv = static_cast<int32_t>(blockIdx.y);
@@ -1321,7 +1354,7 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_int4_kernel(
                     if constexpr (D_CONST == 64) {
                         dst_gl = d >> 4;
                         dst_k = d & 15;
-                    } else if constexpr (D_CONST == 128 || D_CONST == 256) {
+                    } else if constexpr (D_CONST == 128 || D_CONST == 256 || D_CONST == 512) {
                         dst_gl = d >> 5;
                         dst_k = d & 31;
                     } else {
@@ -1359,7 +1392,7 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_int4_kernel(
                 }
                 unpack_u32_to_8f(raw.x, kv + 0);
                 unpack_u32_to_8f(raw.y, kv + 8);
-            } else if constexpr (D_CONST == 128 || D_CONST == 256) {
+            } else if constexpr (D_CONST == 128 || D_CONST == 256 || D_CONST == 512) {
                 const uint8_t* p = p_blk + gl * 16;
                 uint4 raw;
                 if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
@@ -3763,14 +3796,19 @@ __global__ void materialize_tail_and_cur_kernel(
 // ----------------------------------------------------------------------------
 // 7. GQA-Aware FP16 Attention Mask Builder for Unmodified `ggml_flash_attn_ext`
 // ----------------------------------------------------------------------------
-// Grid: (H_q), Block: 256
-// `ggml_flash_attn_ext` indexes the mask head as `iq2 % mask->ne[2]` (NOT `iq2 / G`),
-// so we expand KV head `h_kv = iq / G` across all `H_q` query heads and replicate
-// across `mask_n_q_pad` rows:
-//   C row-major: [H_q, mask_n_q_pad, W * B] <=> ggml ne = [W * B, mask_n_q_pad, H_q, 1]
+// Grid: (mask_heads), Block: 256
+// `ggml_flash_attn_ext` indexes the mask head as `iq2 % mask->ne[2]` (NOT `iq2 / G`).
+// - Shared mode (`mask_heads == 1`, default when `layer_retrieval_head_masks` is empty):
+//   All KV heads share identical slot occupancy, so we read head 0 and emit
+//   C row-major [1, mask_n_q_pad, W * B] <=> ggml ne = [W * B, mask_n_q_pad, 1, 1]
+//   (unlocks `gqa_opt_applies == true` for D=512 MMA FlashAttention and indexed bias).
+// - Per-head mode (`mask_heads == H_q`, when `layer_retrieval_head_masks` is active):
+//   Expand KV head `h_kv = iq / G` across all `H_q` query heads:
+//   C row-major [H_q, mask_n_q_pad, W * B] <=> ggml ne = [W * B, mask_n_q_pad, H_q, 1].
 __global__ void build_hot_slab_mask_f16_kernel(
     const int32_t* __restrict__ gpu_to_cpu,  // [H_kv, W]
-    __half* __restrict__ mask_f16,           // [H_q, mask_n_q_pad, W * B]
+    __half* __restrict__ mask_f16,           // [mask_heads, mask_n_q_pad, W * B]
+    int32_t mask_heads,
     int32_t H_q,
     int32_t H_kv,
     int32_t W,
@@ -3780,14 +3818,17 @@ __global__ void build_hot_slab_mask_f16_kernel(
     const int32_t* __restrict__ d_seq_len_ptr
 ) {
     int32_t iq = static_cast<int32_t>(blockIdx.x);
-    if (iq >= H_q) return;
+    if (iq >= mask_heads) return;
 
     if (d_seq_len_ptr != nullptr) {
         seq_len = *d_seq_len_ptr;
     }
 
-    int32_t G = H_q / H_kv;
-    int32_t h_kv = iq / G;
+    int32_t h_kv = 0;
+    if (mask_heads > 1) {
+        int32_t G = H_q / H_kv;
+        h_kv = iq / G;
+    }
     int32_t kv_len = W * B;
     int32_t open_blk = (seq_len > 0) ? ((seq_len - 1) / B) : -1;
     int32_t open_valid = (seq_len > 0) ? (seq_len - open_blk * B) : 0;
@@ -3805,13 +3846,62 @@ __global__ void build_hot_slab_mask_f16_kernel(
         bool valid = (blk >= 0) && ((blk != open_blk) || (off < open_valid));
         __half val = valid ? h_zero : h_ninf;
         if (mask_n_q_pad == 1) {
-            // Single-token decode fast path: 1 row per query head (saves 64x mask VRAM & writes)
+            // Single-token decode fast path: 1 row per mask head (saves 64x mask VRAM & writes)
             head_out[idx] = val;
         } else {
             for (int32_t r = 0; r < mask_n_q_pad; ++r) {
                 head_out[static_cast<int64_t>(r) * kv_len + idx] = val;
             }
         }
+    }
+}
+
+// CUDA-graph-safe indexed relative-position table builder for Inkling 2 / relative-bias models.
+// Grid: (1), Block: 256
+// Writes `hot_rel_pos[W * B]` (int32_t, ggml ne = [W * B, 1]):
+//   - Sparse slots `slot in [sink_blocks, lstart)` -> `n_relative_extent` (head-invariant overflow bin)
+//   - Sink + local-ring + open-block slots -> head-0 `blk = gpu_to_cpu[slot]`; if unfilled or past
+//     `open_valid` on `open_blk`, writes `n_relative_extent`; otherwise `dist = (seq_len - 1) - (blk*B + off)`
+//     clamped to `n_relative_extent` whenever `dist < 0 || dist >= n_relative_extent`.
+__global__ void build_hot_rel_pos_kernel(
+    const int32_t* __restrict__ gpu_to_cpu,   // [H_kv, W] (head 0 read for head-invariant sink + local)
+    int32_t* __restrict__ hot_rel_pos,        // [W * B]
+    int32_t W,
+    int32_t B,
+    int32_t sink_blocks,
+    int32_t lstart,
+    int32_t n_relative_extent,
+    int32_t seq_len,
+    const int32_t* __restrict__ d_seq_len_ptr
+) {
+    if (d_seq_len_ptr != nullptr) {
+        seq_len = *d_seq_len_ptr;
+    }
+
+    const int32_t kv_len = W * B;
+    const int32_t q_pos = seq_len - 1;
+    const int32_t open_blk = (seq_len > 0) ? ((seq_len - 1) / B) : -1;
+    const int32_t open_valid = (seq_len > 0) ? (seq_len - open_blk * B) : 0;
+
+    for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < kv_len; idx += static_cast<int32_t>(blockDim.x)) {
+        if (seq_len <= 0) {
+            hot_rel_pos[idx] = n_relative_extent;
+            continue;
+        }
+        const int32_t slot = idx / B;
+        const int32_t off = idx - slot * B;
+        if (slot >= sink_blocks && slot < lstart) {
+            hot_rel_pos[idx] = n_relative_extent;
+            continue;
+        }
+        const int32_t blk = gpu_to_cpu[slot];
+        if (blk < 0 || (blk == open_blk && off >= open_valid)) {
+            hot_rel_pos[idx] = n_relative_extent;
+            continue;
+        }
+        const int32_t tok_pos = blk * B + off;
+        const int32_t dist = q_pos - tok_pos;
+        hot_rel_pos[idx] = (dist >= 0 && dist < n_relative_extent) ? dist : n_relative_extent;
     }
 }
 
@@ -4153,12 +4243,14 @@ inline void dispatch_flush_rotate(
             else if (cfg.head_dim == 192) { LAUNCH_FLUSH_SPHERE(192, true); }
             else if (cfg.head_dim == 256) { LAUNCH_FLUSH_SPHERE(256, true); }
             else if (cfg.head_dim == 320) { LAUNCH_FLUSH_SPHERE(320, true); }
+            else if (cfg.head_dim == 512) { LAUNCH_FLUSH_SPHERE(512, true); }
         } else {
             if (cfg.head_dim == 64)       { LAUNCH_FLUSH_SPHERE(64, false); }
             else if (cfg.head_dim == 128) { LAUNCH_FLUSH_SPHERE(128, false); }
             else if (cfg.head_dim == 192) { LAUNCH_FLUSH_SPHERE(192, false); }
             else if (cfg.head_dim == 256) { LAUNCH_FLUSH_SPHERE(256, false); }
             else if (cfg.head_dim == 320) { LAUNCH_FLUSH_SPHERE(320, false); }
+            else if (cfg.head_dim == 512) { LAUNCH_FLUSH_SPHERE(512, false); }
         }
         #undef LAUNCH_FLUSH_SPHERE
         return;
@@ -4182,6 +4274,7 @@ inline void dispatch_flush_rotate(
         else if (cfg.head_dim == 192) { LAUNCH_FLUSH_QUEST_WHT4(192); }
         else if (cfg.head_dim == 256) { LAUNCH_FLUSH_QUEST_WHT4(256); }
         else if (cfg.head_dim == 320) { LAUNCH_FLUSH_QUEST_WHT4(320); }
+        else if (cfg.head_dim == 512) { LAUNCH_FLUSH_QUEST_WHT4(512); }
         #undef LAUNCH_FLUSH_QUEST_WHT4
         return;
     }
@@ -4385,12 +4478,14 @@ inline void dispatch_prefill_full(
             else if (cfg.head_dim == 192) { LAUNCH_PREFILL_SPHERE(192, true); }
             else if (cfg.head_dim == 256) { LAUNCH_PREFILL_SPHERE(256, true); }
             else if (cfg.head_dim == 320) { LAUNCH_PREFILL_SPHERE(320, true); }
+            else if (cfg.head_dim == 512) { LAUNCH_PREFILL_SPHERE(512, true); }
         } else {
             if (cfg.head_dim == 64)       { LAUNCH_PREFILL_SPHERE(64, false); }
             else if (cfg.head_dim == 128) { LAUNCH_PREFILL_SPHERE(128, false); }
             else if (cfg.head_dim == 192) { LAUNCH_PREFILL_SPHERE(192, false); }
             else if (cfg.head_dim == 256) { LAUNCH_PREFILL_SPHERE(256, false); }
             else if (cfg.head_dim == 320) { LAUNCH_PREFILL_SPHERE(320, false); }
+            else if (cfg.head_dim == 512) { LAUNCH_PREFILL_SPHERE(512, false); }
         }
         #undef LAUNCH_PREFILL_SPHERE
         return;
@@ -4410,6 +4505,7 @@ inline void dispatch_prefill_full(
         else if (cfg.head_dim == 192) { LAUNCH_PREFILL_QUEST_WHT4(192); }
         else if (cfg.head_dim == 256) { LAUNCH_PREFILL_QUEST_WHT4(256); }
         else if (cfg.head_dim == 320) { LAUNCH_PREFILL_QUEST_WHT4(320); }
+        else if (cfg.head_dim == 512) { LAUNCH_PREFILL_QUEST_WHT4(512); }
         #undef LAUNCH_PREFILL_QUEST_WHT4
         return;
     }
@@ -4571,6 +4667,8 @@ inline void dispatch_sphere_score(
         LAUNCH_SPHERE_SCORE(256);
     } else if (D == 320) {
         LAUNCH_SPHERE_SCORE(320);
+    } else if (D == 512) {
+        LAUNCH_SPHERE_SCORE(512);
     }
     #undef LAUNCH_SPHERE_SCORE
 }
@@ -4598,6 +4696,7 @@ inline void dispatch_uva_gather(
         else if (cfg.head_dim == 192) { LAUNCH_UVA_GATHER_WHT4(192); }
         else if (cfg.head_dim == 256) { LAUNCH_UVA_GATHER_WHT4(256); }
         else if (cfg.head_dim == 320) { LAUNCH_UVA_GATHER_WHT4(320); }
+        else if (cfg.head_dim == 512) { LAUNCH_UVA_GATHER_WHT4(512); }
         #undef LAUNCH_UVA_GATHER_WHT4
         return;
     }
@@ -4650,6 +4749,7 @@ inline void dispatch_staged_gather(
         else if (cfg.head_dim == 192) { LAUNCH_STAGED_GATHER_WHT4(192); }
         else if (cfg.head_dim == 256) { LAUNCH_STAGED_GATHER_WHT4(256); }
         else if (cfg.head_dim == 320) { LAUNCH_STAGED_GATHER_WHT4(320); }
+        else if (cfg.head_dim == 512) { LAUNCH_STAGED_GATHER_WHT4(512); }
         #undef LAUNCH_STAGED_GATHER_WHT4
         return;
     }
@@ -4703,6 +4803,7 @@ inline void dispatch_dequant_prefix_tile(
         else if (cfg.head_dim == 192) { LAUNCH_DEQUANT_TILE_WHT4(192); }
         else if (cfg.head_dim == 256) { LAUNCH_DEQUANT_TILE_WHT4(256); }
         else if (cfg.head_dim == 320) { LAUNCH_DEQUANT_TILE_WHT4(320); }
+        else if (cfg.head_dim == 512) { LAUNCH_DEQUANT_TILE_WHT4(512); }
         #undef LAUNCH_DEQUANT_TILE_WHT4
         return;
     }
@@ -4792,6 +4893,7 @@ inline void dispatch_reseed_uva(
         else if (cfg.head_dim == 192) { LAUNCH_RESEED_UVA_WHT4(192); }
         else if (cfg.head_dim == 256) { LAUNCH_RESEED_UVA_WHT4(256); }
         else if (cfg.head_dim == 320) { LAUNCH_RESEED_UVA_WHT4(320); }
+        else if (cfg.head_dim == 512) { LAUNCH_RESEED_UVA_WHT4(512); }
         #undef LAUNCH_RESEED_UVA_WHT4
         return;
     }
@@ -4872,6 +4974,7 @@ inline void dispatch_prefill_materialize(
             else if (cfg.head_dim == 192) { LAUNCH_DEQUANT_UVA_WHT4(192); }
             else if (cfg.head_dim == 256) { LAUNCH_DEQUANT_UVA_WHT4(256); }
             else if (cfg.head_dim == 320) { LAUNCH_DEQUANT_UVA_WHT4(320); }
+            else if (cfg.head_dim == 512) { LAUNCH_DEQUANT_UVA_WHT4(512); }
             #undef LAUNCH_DEQUANT_UVA_WHT4
         }
         dispatch_materialize_tail_and_cur<HOT_T, IN_T>(
@@ -4936,7 +5039,23 @@ inline bool validate_config(const OasisGgmlConfig& cfg, std::string& err) {
         err = "sparse_blocks exceeds max supported (2048)";
         return false;
     }
-    if (cfg.max_seq_len <= 0 || cfg.max_blocks() < cfg.resident_blocks()) {
+    const int64_t res_blocks64 =
+        static_cast<int64_t>(cfg.sink_blocks) +
+        static_cast<int64_t>(cfg.sparse_blocks) +
+        static_cast<int64_t>(cfg.local_blocks);
+    const int64_t blk64_top = static_cast<int64_t>(cfg.block_size);
+    if (res_blocks64 <= 0 || res_blocks64 > INT32_MAX ||
+        res_blocks64 > static_cast<int64_t>(INT32_MAX) / blk64_top) {
+        err = "resident_blocks * block_size overflows int32";
+        return false;
+    }
+    if (cfg.max_seq_len <= 0) {
+        err = "max_seq_len must accommodate at least resident_blocks * block_size tokens";
+        return false;
+    }
+    const int64_t max_blocks64 =
+        (static_cast<int64_t>(cfg.max_seq_len) + blk64_top - 1LL) / blk64_top;
+    if (max_blocks64 > INT32_MAX || max_blocks64 < res_blocks64) {
         err = "max_seq_len must accommodate at least resident_blocks * block_size tokens";
         return false;
     }
@@ -4960,7 +5079,7 @@ inline bool validate_config(const OasisGgmlConfig& cfg, std::string& err) {
     }
     if (cfg.index_mode == OasisIndexMode::SPHERE_INT4) {
         if (!is_supported_sphere_dim(cfg.head_dim)) {
-            err = "SphereIndex INT4 WHT requires head_dim in {64, 128, 192, 256, 320}";
+            err = "SphereIndex INT4 WHT requires head_dim in {64, 128, 192, 256, 320, 512}";
             return false;
         }
         if (!std::isfinite(cfg.sphere_beta) || cfg.sphere_beta < 0.0f) {
@@ -4970,7 +5089,7 @@ inline bool validate_config(const OasisGgmlConfig& cfg, std::string& err) {
     }
     if (cfg.host_quant == OasisHostQuantMode::WHT_INT4) {
         if (!is_supported_sphere_dim(cfg.head_dim)) {
-            err = "WHT-INT4 host KV compression requires head_dim in {64, 128, 192, 256, 320}";
+            err = "WHT-INT4 host KV compression requires head_dim in {64, 128, 192, 256, 320, 512}";
             return false;
         }
     }
@@ -4985,6 +5104,30 @@ inline bool validate_config(const OasisGgmlConfig& cfg, std::string& err) {
     if (cfg.mask_n_q_pad < 1) {
         err = "mask_n_q_pad must be >= 1";
         return false;
+    }
+    if (cfg.n_relative_extent < 0) {
+        err = "n_relative_extent must be >= 0";
+        return false;
+    }
+    if (cfg.n_relative_extent > 0) {
+        if (cfg.has_per_head_mask()) {
+            err = "n_relative_extent > 0 requires uniform head occupancy (empty layer_retrieval_head_masks)";
+            return false;
+        }
+        // Keep all tokens with distance < n_relative_extent strictly inside the head-invariant
+        // local ring + open block even at open_off == 0: requires (local_blocks - 1) * B + 1 >= extent.
+        const int64_t extent64 = static_cast<int64_t>(cfg.n_relative_extent);
+        const int64_t blk64    = static_cast<int64_t>(cfg.block_size);
+        const int64_t min_local = 1LL + ((extent64 - 1LL + blk64 - 1LL) / blk64);
+        if (static_cast<int64_t>(cfg.local_blocks) < min_local) {
+            err = "n_relative_extent > 0 requires local_blocks >= 1 + ceil((n_relative_extent - 1) / block_size)";
+            return false;
+        }
+        if (static_cast<int64_t>(cfg.resident_blocks()) <=
+            static_cast<int64_t>(cfg.sink_blocks) + static_cast<int64_t>(cfg.local_blocks)) {
+            err = "n_relative_extent > 0 requires resident_blocks() > sink_blocks + local_blocks";
+            return false;
+        }
     }
     if (cfg.device_id < 0) {
         err = "device_id must be >= 0";
@@ -5094,7 +5237,11 @@ OasisGgmlMemoryFootprint OasisGgmlPool::estimate_memory_footprint(const OasisGgm
         sizeof(uint64_t) +                              // admitted_counter
         H_q * D * sizeof(float);                        // q_staging (sized for F32/F16/BF16)
     if (cfg.enable_mask) {
-        per_layer_meta += H_q * mask_pad * W * B * sizeof(uint16_t);
+        const size_t mask_heads = static_cast<size_t>(std::max<int32_t>(1, cfg.mask_head_count()));
+        per_layer_meta += mask_heads * mask_pad * W * B * sizeof(uint16_t);
+    }
+    if (cfg.n_relative_extent > 0) {
+        per_layer_meta += W * B * sizeof(int32_t);
     }
     fp.gpu_metadata_bytes = L * per_layer_meta + H_kv * M * sizeof(float) +
                             (need_wht_signs ? (D * sizeof(float)) : 0u);
@@ -5188,8 +5335,10 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
 
     layers_.resize(static_cast<size_t>(cfg_.n_full_layers));
 
+    const int64_t mask_heads = cfg_.mask_head_count();
     const size_t hot_bytes = static_cast<size_t>(cfg_.hot_slab_bytes());
-    const size_t mask_bytes = static_cast<size_t>(H_q * mask_pad * W * B) * sizeof(uint16_t);
+    const size_t mask_bytes = static_cast<size_t>(mask_heads * mask_pad * W * B) * sizeof(uint16_t);
+    const size_t rel_pos_bytes = static_cast<size_t>(W * B) * sizeof(int32_t);
     const size_t host_kv_bytes = static_cast<size_t>(H_kv * M * B * HK_DIM) * sizeof(int8_t);
     const size_t host_scale_bytes = static_cast<size_t>(H_kv * M * B) * sizeof(float);
     const size_t idx_kv_bytes = static_cast<size_t>(H_kv * M * D) * sizeof(int8_t);
@@ -5380,6 +5529,7 @@ OasisGgmlStatus OasisGgmlPool::init(const OasisGgmlConfig& cfg) {
         if (!alloc_gpu(&st.hot_k, hot_bytes, "cudaMalloc(hot_k)") ||
             !alloc_gpu(&st.hot_v, hot_bytes, "cudaMalloc(hot_v)") ||
             (cfg_.enable_mask && !alloc_gpu(&st.attn_mask_f16, mask_bytes, "cudaMalloc(attn_mask_f16)")) ||
+            (cfg_.n_relative_extent > 0 && !alloc_gpu(reinterpret_cast<void**>(&st.hot_rel_pos), rel_pos_bytes, "cudaMalloc(hot_rel_pos)")) ||
             !idx_ok ||
             !alloc_gpu(reinterpret_cast<void**>(&st.d_seq_len), sizeof(int32_t), "cudaMalloc(d_seq_len)") ||
             !alloc_gpu(reinterpret_cast<void**>(&st.d_step), sizeof(int64_t), "cudaMalloc(d_step)") ||
@@ -5451,6 +5601,7 @@ void OasisGgmlPool::destroy() {
         if (st.hot_k) cudaFree(st.hot_k);
         if (st.hot_v) cudaFree(st.hot_v);
         if (st.attn_mask_f16) cudaFree(st.attn_mask_f16);
+        if (st.hot_rel_pos) cudaFree(st.hot_rel_pos);
         if (st.host_k_i8) cudaFreeHost(st.host_k_i8);
         if (st.host_v_i8) cudaFreeHost(st.host_v_i8);
         if (st.host_k_scale) cudaFreeHost(st.host_k_scale);
@@ -5559,6 +5710,21 @@ OasisGgmlStatus OasisGgmlPool::set_layer_retrieval_head_mask(int32_t layer, uint
         last_error_ = "set_layer_retrieval_head_mask: mixed masks require n_head_kv <= 64";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
+    if (cfg_.n_relative_extent > 0) {
+        const uint64_t all_bits = (cfg_.n_head_kv >= 64) ? ~0ULL : ((1ULL << cfg_.n_head_kv) - 1ULL);
+        if ((mask & all_bits) != all_bits) {
+            last_error_ = "set_layer_retrieval_head_mask: n_relative_extent > 0 requires all KV heads to remain retrieval heads";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    }
+    if (!cfg_.has_per_head_mask()) {
+        const uint64_t all_bits = (cfg_.n_head_kv >= 64) ? ~0ULL : ((1ULL << cfg_.n_head_kv) - 1ULL);
+        const uint64_t masked = mask & all_bits;
+        if (masked != all_bits && masked != 0ULL) {
+            last_error_ = "set_layer_retrieval_head_mask: mixed masks require non-empty layer_retrieval_head_masks at init";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    }
     vs = sync_background();
     if (vs != OasisGgmlStatus::OK) return vs;
     vs = sync_layer_host_state_if_dirty(layer, nullptr);
@@ -5652,40 +5818,76 @@ OasisGgmlStatus OasisGgmlPool::join_bg_in_capture(cudaStream_t main_stream) {
 }
 
 OasisGgmlStatus OasisGgmlPool::refresh_mask(int32_t layer, cudaStream_t stream) {
-    if (!cfg_.enable_mask) return OasisGgmlStatus::OK;
     auto& st = layers_[static_cast<size_t>(layer)];
-    build_hot_slab_mask_f16_kernel<<<static_cast<unsigned int>(cfg_.n_head_q), 256, 0, stream>>>(
-        st.gpu_to_cpu,
-        reinterpret_cast<__half*>(st.attn_mask_f16),
-        cfg_.n_head_q,
-        cfg_.n_head_kv,
-        cfg_.resident_blocks(),
-        cfg_.block_size,
-        cfg_.mask_n_q_pad,
-        st.seq_len,
-        nullptr
-    );
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return set_cuda_error(err, "build_hot_slab_mask_f16_kernel");
+    if (cfg_.enable_mask) {
+        const int32_t mask_heads = cfg_.mask_head_count();
+        build_hot_slab_mask_f16_kernel<<<static_cast<unsigned int>(mask_heads), 256, 0, stream>>>(
+            st.gpu_to_cpu,
+            reinterpret_cast<__half*>(st.attn_mask_f16),
+            mask_heads,
+            cfg_.n_head_q,
+            cfg_.n_head_kv,
+            cfg_.resident_blocks(),
+            cfg_.block_size,
+            cfg_.mask_n_q_pad,
+            st.seq_len,
+            nullptr
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "build_hot_slab_mask_f16_kernel");
+    }
+    if (cfg_.n_relative_extent > 0 && st.hot_rel_pos != nullptr) {
+        build_hot_rel_pos_kernel<<<1, 256, 0, stream>>>(
+            st.gpu_to_cpu,
+            st.hot_rel_pos,
+            cfg_.resident_blocks(),
+            cfg_.block_size,
+            cfg_.sink_blocks,
+            cfg_.local_slot_start(),
+            cfg_.n_relative_extent,
+            st.seq_len,
+            nullptr
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "build_hot_rel_pos_kernel");
+    }
     return OasisGgmlStatus::OK;
 }
 
 OasisGgmlStatus OasisGgmlPool::refresh_mask_dynamic(int32_t layer, cudaStream_t stream) {
-    if (!cfg_.enable_mask) return OasisGgmlStatus::OK;
     auto& st = layers_[static_cast<size_t>(layer)];
-    build_hot_slab_mask_f16_kernel<<<static_cast<unsigned int>(cfg_.n_head_q), 256, 0, stream>>>(
-        st.gpu_to_cpu,
-        reinterpret_cast<__half*>(st.attn_mask_f16),
-        cfg_.n_head_q,
-        cfg_.n_head_kv,
-        cfg_.resident_blocks(),
-        cfg_.block_size,
-        cfg_.mask_n_q_pad,
-        0,
-        st.d_seq_len
-    );
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return set_cuda_error(err, "build_hot_slab_mask_f16_kernel(dynamic)");
+    if (cfg_.enable_mask) {
+        const int32_t mask_heads = cfg_.mask_head_count();
+        build_hot_slab_mask_f16_kernel<<<static_cast<unsigned int>(mask_heads), 256, 0, stream>>>(
+            st.gpu_to_cpu,
+            reinterpret_cast<__half*>(st.attn_mask_f16),
+            mask_heads,
+            cfg_.n_head_q,
+            cfg_.n_head_kv,
+            cfg_.resident_blocks(),
+            cfg_.block_size,
+            cfg_.mask_n_q_pad,
+            0,
+            st.d_seq_len
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "build_hot_slab_mask_f16_kernel(dynamic)");
+    }
+    if (cfg_.n_relative_extent > 0 && st.hot_rel_pos != nullptr) {
+        build_hot_rel_pos_kernel<<<1, 256, 0, stream>>>(
+            st.gpu_to_cpu,
+            st.hot_rel_pos,
+            cfg_.resident_blocks(),
+            cfg_.block_size,
+            cfg_.sink_blocks,
+            cfg_.local_slot_start(),
+            cfg_.n_relative_extent,
+            0,
+            st.d_seq_len
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return set_cuda_error(err, "build_hot_rel_pos_kernel(dynamic)");
+    }
     return OasisGgmlStatus::OK;
 }
 
@@ -8160,13 +8362,14 @@ OasisGgmlStatus OasisGgmlPool::get_hot_kv_ptrs(
     const int64_t D = cfg_.head_dim;
     const int64_t kv_len = cfg_.hot_kv_len();
     const int64_t H_kv = cfg_.n_head_kv;
-    const int64_t H_q = cfg_.n_head_q;
+    const int64_t mask_heads = cfg_.mask_head_count();
     const int64_t mask_pad = cfg_.mask_n_q_pad;
     constexpr size_t kElemBytes = 2u;  // F16 or BF16
 
     out_view->k_data = st.hot_k;
     out_view->v_data = st.hot_v;
     out_view->mask_f16_data = st.attn_mask_f16;
+    out_view->rel_pos_data = st.hot_rel_pos;
     out_view->logical_seq_len = st.seq_len;
     out_view->hot_kv_len = static_cast<int32_t>(kv_len);
     out_view->dtype = cfg_.kv_dtype;
@@ -8192,20 +8395,37 @@ OasisGgmlStatus OasisGgmlPool::get_hot_kv_ptrs(
         out_view->nb[3] = static_cast<size_t>(kv_len * H_kv * D) * kElemBytes;
     }
 
-    // GGML GQA mask dims: ne = [W*B, mask_n_q_pad, H_q, 1] (GGML_TYPE_F16)
+    // GGML GQA mask dims: ne = [W*B, mask_n_q_pad, mask_heads, 1] (GGML_TYPE_F16)
     if (cfg_.enable_mask) {
         out_view->mask_ne[0] = kv_len;
         out_view->mask_ne[1] = mask_pad;
-        out_view->mask_ne[2] = H_q;
+        out_view->mask_ne[2] = mask_heads;
         out_view->mask_ne[3] = 1;
         out_view->mask_nb[0] = sizeof(uint16_t);
         out_view->mask_nb[1] = static_cast<size_t>(kv_len) * sizeof(uint16_t);
         out_view->mask_nb[2] = static_cast<size_t>(mask_pad * kv_len) * sizeof(uint16_t);
-        out_view->mask_nb[3] = static_cast<size_t>(H_q * mask_pad * kv_len) * sizeof(uint16_t);
+        out_view->mask_nb[3] = static_cast<size_t>(mask_heads * mask_pad * kv_len) * sizeof(uint16_t);
     } else {
         for (int i = 0; i < 4; ++i) {
             out_view->mask_ne[i] = 0;
             out_view->mask_nb[i] = 0;
+        }
+    }
+
+    // Optional GGML indexed relative-position dims: ne = [W*B, 1, 1, 1] (GGML_TYPE_I32)
+    if (cfg_.n_relative_extent > 0 && st.hot_rel_pos != nullptr) {
+        out_view->rel_pos_ne[0] = kv_len;
+        out_view->rel_pos_ne[1] = 1;
+        out_view->rel_pos_ne[2] = 1;
+        out_view->rel_pos_ne[3] = 1;
+        out_view->rel_pos_nb[0] = sizeof(int32_t);
+        out_view->rel_pos_nb[1] = static_cast<size_t>(kv_len) * sizeof(int32_t);
+        out_view->rel_pos_nb[2] = static_cast<size_t>(kv_len) * sizeof(int32_t);
+        out_view->rel_pos_nb[3] = static_cast<size_t>(kv_len) * sizeof(int32_t);
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            out_view->rel_pos_ne[i] = 0;
+            out_view->rel_pos_nb[i] = 0;
         }
     }
     return OasisGgmlStatus::OK;

@@ -11,7 +11,7 @@ heavy-tailed transformer K/V outlier channels uniformly across all `D` coordinat
 cutting DDR5 RAM, NVMe `OKVP1` checkpoints, and PCIe gather bandwidth by ~2.0x vs INT8
 (~3.88x vs BF16/FP16 at `D=256`: `132 B/tok` vs `260 B/tok` INT8 vs `512 B/tok` BF16).
 
-Supports `head_dim in {64, 128, 192, 256, 320}` (full orthonormal WHT for power-of-2 D,
+Supports `head_dim in {64, 128, 192, 256, 320, 512}` (full orthonormal WHT for power-of-2 D,
 block-64 orthonormal WHT for 192/320), matching `sphere_index_cuda.py`.
 """
 
@@ -184,9 +184,41 @@ __device__ __forceinline__ void _warp_wht_inplace(float* v, int lane) {
             v[r]     = a + b;
             v[4 + r] = a - b;
         }
+    } else if constexpr (D_CONST == 512) {
+        // Stage 6 (bit 6, h = 64): (0,1), (2,3), (4,5), (6,7)
+        #pragma unroll
+        for (int base = 0; base < 16; base += 4) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                float a = v[base + r];
+                float b = v[base + 2 + r];
+                v[base + r]     = a + b;
+                v[base + 2 + r] = a - b;
+            }
+        }
+        // Stage 7 (bit 7, h = 128): (0,2), (1,3), (4,6), (5,7)
+        #pragma unroll
+        for (int base = 0; base < 16; base += 8) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float a = v[base + r];
+                float b = v[base + 4 + r];
+                v[base + r]     = a + b;
+                v[base + 4 + r] = a - b;
+            }
+        }
+        // Stage 8 (bit 8, h = 256): (0,4), (1,5), (2,6), (3,7)
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float a = v[r];
+            float b = v[8 + r];
+            v[r]     = a + b;
+            v[8 + r] = a - b;
+        }
     }
 
     constexpr float inv_sqrt =
+        (D_CONST == 512) ? 0.04419417382415922f :
         (D_CONST == 256) ? 0.0625f :
         (D_CONST == 128) ? 0.08838834764831845f :
                            0.125f;
@@ -468,6 +500,7 @@ int wht_int4_quantize_launch(
             else if (D == 192) wht_int4_quantize_kernel<T, 192><<<grid, block, 0, stream>>>(xp, signs_dev, out_packed_dev, out_scale_dev, N); \
             else if (D == 256) wht_int4_quantize_kernel<T, 256><<<grid, block, 0, stream>>>(xp, signs_dev, out_packed_dev, out_scale_dev, N); \
             else if (D == 320) wht_int4_quantize_kernel<T, 320><<<grid, block, 0, stream>>>(xp, signs_dev, out_packed_dev, out_scale_dev, N); \
+            else if (D == 512) wht_int4_quantize_kernel<T, 512><<<grid, block, 0, stream>>>(xp, signs_dev, out_packed_dev, out_scale_dev, N); \
             else return -3; \
         } while (0)
     if (dtype_tag == 0) { DISPATCH_Q(__half); }
@@ -501,6 +534,7 @@ int wht_int4_dequantize_launch(
             else if (D == 192) wht_int4_dequantize_kernel<T, 192><<<grid, block, 0, stream>>>(packed_dev, scale_dev, signs_dev, op, N); \
             else if (D == 256) wht_int4_dequantize_kernel<T, 256><<<grid, block, 0, stream>>>(packed_dev, scale_dev, signs_dev, op, N); \
             else if (D == 320) wht_int4_dequantize_kernel<T, 320><<<grid, block, 0, stream>>>(packed_dev, scale_dev, signs_dev, op, N); \
+            else if (D == 512) wht_int4_dequantize_kernel<T, 512><<<grid, block, 0, stream>>>(packed_dev, scale_dev, signs_dev, op, N); \
             else return -3; \
         } while (0)
     if (dtype_tag == 0) { DISPATCH_DQ(__half); }
@@ -551,6 +585,7 @@ int uva_gather_paged_hnd_wht_int4_chunked_launch(
             else if (D == 192) uva_gather_paged_hnd_wht_int4_chunked_kernel<T, 192><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, gk, gv, block_table, rows, src_blk, dst_slot, valid, bs, H, C, R1, W, M, B); \
             else if (D == 256) uva_gather_paged_hnd_wht_int4_chunked_kernel<T, 256><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, gk, gv, block_table, rows, src_blk, dst_slot, valid, bs, H, C, R1, W, M, B); \
             else if (D == 320) uva_gather_paged_hnd_wht_int4_chunked_kernel<T, 320><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, gk, gv, block_table, rows, src_blk, dst_slot, valid, bs, H, C, R1, W, M, B); \
+            else if (D == 512) uva_gather_paged_hnd_wht_int4_chunked_kernel<T, 512><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, gk, gv, block_table, rows, src_blk, dst_slot, valid, bs, H, C, R1, W, M, B); \
             else return -3; \
         } while (0)
     if (dtype_tag == 0) { DISPATCH_G(__half); }
@@ -597,6 +632,7 @@ int uva_load_prefill_blocks_wht_int4_chunked_launch(
             else if (D == 192) uva_load_prefill_blocks_wht_int4_chunked_kernel<T, 192><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, dk, dv, block_ids, U_tile, row, t_len, H, R1, M, B); \
             else if (D == 256) uva_load_prefill_blocks_wht_int4_chunked_kernel<T, 256><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, dk, dv, block_ids, U_tile, row, t_len, H, R1, M, B); \
             else if (D == 320) uva_load_prefill_blocks_wht_int4_chunked_kernel<T, 320><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, dk, dv, block_ids, U_tile, row, t_len, H, R1, M, B); \
+            else if (D == 512) uva_load_prefill_blocks_wht_int4_chunked_kernel<T, 512><<<grid, block, 0, stream>>>(chunk_ptrs, num_chunks, chunk_blk_shift, off_v, off_ks, off_vs, signs_dev, dk, dv, block_ids, U_tile, row, t_len, H, R1, M, B); \
             else return -3; \
         } while (0)
     if (dtype_tag == 0) { DISPATCH_B(__half); }

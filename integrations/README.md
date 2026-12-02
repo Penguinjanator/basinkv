@@ -24,6 +24,8 @@ This directory houses BasinKV's three serving engine integrations, all sharing t
 | **`pcie_quant` (`none \| int8 \| wht_int4`)** | `int8`, `wht_int4` (`--oasiskv-kv-quant`) | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` | `none`, `int8`, `wht_int4` |
 | **Block index (`quest` / `sphere`)** | Native CUDA (`--oasiskv-index quest` default, or `sphere --oasiskv-beta 0.10`) | Fused CUDA (`index_quant="int8"` + `quest_alpha=0.25`, or `"sphere_int4"`) | N/A (dense GPU decode; host KV format only) | Fused CUDA (`index_quant="int8"` or `"sphere_int4"`) |
 | **Hybrid GDN/Mamba + Full-Attn** | Yes (`llama_memory_hybrid` untouched `mem_recr`) | Yes (`HybridLinearKVPool` + `HybridLinearAttnBackend`) | Single KV group only (rejects multi-group HMA explicitly) | Single KV group (extensible via `HybridLinear` router) |
+| **SWA Hybrids & `D = 512` (Gemma 4 31B/26B-A4B, Gemma 2/3, gpt-oss)** | Yes (`llama_kv_cache_iswa`, shared `ne[2]=1` mask, `D = 512` Quest/Sphere/WHT-INT4) | Yes (`SWAKVPool`, `OasisSWATokenToKVPoolAllocator`, `scaling=1.0`, `logit_cap`, `sinks`, `D = 512`) | Planned (vLLM HMA multi-group support) | Planned (vLLM HMA multi-group support) |
+| **Looped ShortConv + SWA + Rel-Bias (Inkling 2 Mini)** | Yes (`llama_memory_hybrid_iswa_rel`, `hot_rel_pos`, auto `local_blocks >= 65`) | Yes (`InklingShortConvHybridAttnBackend` + `rel_bias`, auto `local_blocks >= 65`) | N/A | N/A |
 | **MTP / Speculative Decoding** | Rejected explicitly (`--oasiskv`) | Yes: Hybrid `NEXTN` MTP + Static Draft Ring + FlashInfer verify | Supported by upstream vLLM | Planned (follows SGLang verify path) |
 | **CUDA Graphs** | Full decode CUDA graphs (`use_uva_ == true`, 0 invalidations) | Full decode + verify CUDA graphs | `PIECEWISE` (`requires_piecewise_for_cudagraph() == True`) | `UNIFORM_SINGLE_TOKEN_DECODE` (static metadata buffers) |
 | **Multi-User Concurrency** | Single-sequence (`-np 1`) | Full batched ragged serving (`B = 16 x 64K = 1.024M` verified) | Full vLLM V1 continuous batching + TP/PP | Full vLLM V1 continuous batching |
@@ -73,7 +75,7 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-cli llama-bench llama-ser
 ### Upstream PR Packaging Checklist (`ggml-org/llama.cpp`)
 
 1. **Zero external deps & zero warnings:** `oasiskv_ggml.h` + `oasiskv_ggml_cuda.cu` have zero PyTorch/CUB/Thrust/cuBLAS dependencies and compile with `-Wall -Wextra` at 0 warnings on CUDA and `-DGGML_CUDA=OFF` CPU builds.
-2. **Default-OFF isolation:** Keep `--oasiskv` default OFF so unmodified `llama.cpp` paths have zero overhead; all unsupported topologies (multi-seq `n_seq_max > 1`, SWA, MLA, DSA, MTP) fail loudly at init.
+2. **Default-OFF isolation:** Keep `--oasiskv` default OFF so unmodified `llama.cpp` paths have zero overhead; all unsupported topologies (multi-seq `n_seq_max > 1`, shared-KV layers such as Gemma 4 E2B/E4B, MLA, DSA, MTP) fail loudly at init.
 3. **Standalone verification artifact:** Include `make ARCH=sm_80 test` (`integrations/llamacpp/test_oasiskv_ggml.cu`) and `llama-bench` parity commands in the PR description.
 4. **Refresh patch on rebase:** After rebasing `/tmp/llama.cpp` to a newer upstream commit, regenerate `integrations/llamacpp/llamacpp_wiring.patch` (excluding `oasiskv_ggml.*`) and update `PINNED_COMMIT` in `apply_llamacpp_wiring.py`.
 

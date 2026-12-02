@@ -600,19 +600,21 @@ void run_end_to_end_decode_test(
     CHECK_CUDA(cudaMemcpy(&total_admitted, st.admitted_counter, sizeof(uint64_t), cudaMemcpyDeviceToHost));
     REQUIRE(total_admitted > 0, "Expected non-zero UVA admissions over 64 decode steps");
 
-    // Verify hot-slab view metadata & GQA mask [W*B, mask_n_q_pad, H_q, 1]
+    // Verify hot-slab view metadata & shared GQA mask [W*B, mask_n_q_pad, mask_heads, 1]
     OasisGgmlHotKvView view{};
     CHECK_OK(pool.get_hot_kv_ptrs(0, &view));
+    const int32_t mask_heads = cfg.mask_head_count();
     REQUIRE(view.ne[0] == D && view.ne[1] == W * B && view.ne[2] == H_kv && view.ne[3] == 1,
             "Unexpected OasisGgmlHotKvView KV ne[] shape");
     REQUIRE(view.mask_ne[0] == W * B && view.mask_ne[1] == mask_n_q_pad &&
-            view.mask_ne[2] == H_q && view.mask_ne[3] == 1,
+            view.mask_ne[2] == mask_heads && view.mask_ne[3] == 1,
             "Unexpected OasisGgmlHotKvView GQA mask_ne[] shape");
+    REQUIRE(mask_heads == 1, "Default config (empty layer_retrieval_head_masks) must emit shared ne[2]==1 mask");
     REQUIRE(view.logical_seq_len == total_len, "logical_seq_len mismatch");
 
     std::vector<HOT_T> hot_k(static_cast<size_t>(cfg.hot_slab_elems()));
     std::vector<HOT_T> hot_v(static_cast<size_t>(cfg.hot_slab_elems()));
-    std::vector<__half> mask_f16(static_cast<size_t>(H_q) * mask_n_q_pad * W * B);
+    std::vector<__half> mask_f16(static_cast<size_t>(mask_heads) * mask_n_q_pad * W * B);
     CHECK_CUDA(cudaMemcpy(hot_k.data(), view.k_data, hot_k.size() * sizeof(HOT_T), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(hot_v.data(), view.v_data, hot_v.size() * sizeof(HOT_T), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(mask_f16.data(), view.mask_f16_data, mask_f16.size() * sizeof(__half), cudaMemcpyDeviceToHost));
@@ -621,14 +623,15 @@ void run_end_to_end_decode_test(
     int32_t open_valid = total_len - open_blk * B;
     const int32_t kv_len = W * B;
 
-    // Verify GQA mask: every query head iq maps to h_kv = iq / G, replicated across mask_n_q_pad rows
+    // Verify shared/per-head FP16 mask: every KV head must match mask occupancy, replicated across mask_n_q_pad rows
     for (int32_t iq = 0; iq < H_q; ++iq) {
         int32_t h_kv = iq / G;
+        int32_t m_h = (mask_heads == 1) ? 0 : iq;
         for (int32_t r = 0; r < mask_n_q_pad; ++r) {
             for (int32_t s = 0; s < W; ++s) {
                 int32_t blk = g2c[static_cast<size_t>(h_kv) * W + s];
                 for (int32_t t = 0; t < B; ++t) {
-                    size_t midx = (static_cast<size_t>(iq) * mask_n_q_pad + r) * kv_len + s * B + t;
+                    size_t midx = (static_cast<size_t>(m_h) * mask_n_q_pad + r) * kv_len + s * B + t;
                     float mval = __half2float(mask_f16[midx]);
                     bool expect_valid = (blk >= 0) && ((blk != open_blk) || (t < open_valid));
                     if (expect_valid) {
@@ -1270,7 +1273,7 @@ void test_non_uva_parity() {
         }
 
         const size_t hot_bytes = static_cast<size_t>(cfg.hot_slab_bytes());
-        const size_t mask_bytes = static_cast<size_t>(H_q) * W * B * sizeof(uint16_t);
+        const size_t mask_bytes = static_cast<size_t>(cfg.mask_head_count()) * W * B * sizeof(uint16_t);
         std::vector<uint8_t> rk(hot_bytes), rv(hot_bytes), rm(mask_bytes);
         std::vector<uint8_t> nk(hot_bytes), nv(hot_bytes), nm(mask_bytes);
         std::vector<int32_t> rg2c(static_cast<size_t>(H_kv) * W), ng2c(static_cast<size_t>(H_kv) * W);
@@ -1376,7 +1379,7 @@ void test_truncate_parity() {
 
                 std::vector<int32_t> g2c(static_cast<size_t>(H_kv) * W);
                 std::vector<int32_t> c2g(static_cast<size_t>(H_kv) * M);
-                std::vector<uint16_t> mask_raw(static_cast<size_t>(H_q) * W * B);
+                std::vector<uint16_t> mask_raw(static_cast<size_t>(cfg.mask_head_count()) * W * B);
                 CHECK_CUDA(cudaMemcpy(g2c.data(), st.gpu_to_cpu, g2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(c2g.data(), st.cpu_to_gpu, c2g.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(mask_raw.data(), st.attn_mask_f16, mask_raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
@@ -1763,10 +1766,10 @@ void run_sphere_parity_case(
 }
 
 void test_sphere_index_parity() {
-    std::printf("[TEST 4e] SphereIndex INT4 WHT parity (D=64/128/192/256/320, rope_dim=0/64/D, G=4..12, decode+truncate UVA & non-UVA)... ");
+    std::printf("[TEST 4e] SphereIndex INT4 WHT parity (D=64..512, rope_dim=0/64/D, G=1..12, decode+truncate UVA & non-UVA)... ");
     std::fflush(stdout);
 
-    // 1) Sweep D in {64, 128, 192, 256, 320}, rope_dim in {0, 64, D}, G in {4, 6, 8, 12}, MAX & MEAN
+    // 1) Sweep D in {64, 128, 192, 256, 320, 512}, rope_dim in {0, 64, D}, G in {1, 4, 6, 8, 12}, MAX & MEAN
     run_sphere_parity_case<__half, __half>(16, 4, 64,  0,   0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  false);
     run_sphere_parity_case<__half, __half>(16, 4, 64,  64,  0.10f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::F16,  false);
     run_sphere_parity_case<float,  __half>(16, 4, 128, 0,   0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
@@ -1777,6 +1780,11 @@ void test_sphere_index_parity() {
     run_sphere_parity_case<float,  __nv_bfloat16>(24, 2, 256, 256, 0.10f, OasisGgmlGqaReduce::MAX, OasisGgmlDType::BF16, true);
     run_sphere_parity_case<float,  __half>(24, 2, 320, 64,  0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
     run_sphere_parity_case<__nv_bfloat16, __nv_bfloat16>(16, 4, 320, 320, 0.10f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::BF16, false);
+    // D = 512 (Gemma 4 31B/26B-A4B global heads): G in {1, 4, 8}, MAX & MEAN, F16 & BF16
+    run_sphere_parity_case<float,  __half>(4,  4, 512, 0,   0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
+    run_sphere_parity_case<__half, __half>(16, 4, 512, 256, 0.10f, OasisGgmlGqaReduce::MEAN, OasisGgmlDType::F16,  false);
+    run_sphere_parity_case<float,  __half>(32, 4, 512, 512, 0.10f, OasisGgmlGqaReduce::MAX,  OasisGgmlDType::F16,  true);
+    run_sphere_parity_case<float,  __nv_bfloat16>(16, 2, 512, 512, 0.10f, OasisGgmlGqaReduce::MAX, OasisGgmlDType::BF16, true);
 
     // 2) Full chunked prefill + decode boundary sealing + lookahead + truncate_all in BOTH UVA & non-UVA!
     for (int non_uva = 0; non_uva < 2; ++non_uva) {
@@ -2026,7 +2034,7 @@ void test_cuda_graph_decode_parity() {
 
         // Verify 100% BIT-EXACT parity across both layers after Turn 1!
         const size_t hot_bytes = static_cast<size_t>(cfg.hot_slab_bytes());
-        const size_t mask_bytes = static_cast<size_t>(H_q) * W * B * sizeof(uint16_t);
+        const size_t mask_bytes = static_cast<size_t>(cfg.mask_head_count()) * W * B * sizeof(uint16_t);
         const int32_t flushed_blks = total_len / B;
 
         for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
@@ -2227,7 +2235,10 @@ void test_wht_int4_host_kv_parity() {
         {false, OasisGgmlDType::F16,  OasisIndexMode::SPHERE_INT4, 256, OasisGgmlLayout::GGML_HND},
         {false, OasisGgmlDType::BF16, OasisIndexMode::QUEST_INT8,  128, OasisGgmlLayout::GGML_HND},
         {false, OasisGgmlDType::F16,  OasisIndexMode::SPHERE_INT4, 192, OasisGgmlLayout::GGML_NHD},
+        {false, OasisGgmlDType::F16,  OasisIndexMode::SPHERE_INT4, 512, OasisGgmlLayout::GGML_HND},
+        {false, OasisGgmlDType::BF16, OasisIndexMode::QUEST_INT8,  512, OasisGgmlLayout::GGML_NHD},
         {true,  OasisGgmlDType::F16,  OasisIndexMode::SPHERE_INT4, 256, OasisGgmlLayout::GGML_HND},
+        {true,  OasisGgmlDType::F16,  OasisIndexMode::SPHERE_INT4, 512, OasisGgmlLayout::GGML_HND},
         {true,  OasisGgmlDType::BF16, OasisIndexMode::QUEST_INT8,  64,  OasisGgmlLayout::GGML_NHD},
     };
 
@@ -2786,7 +2797,7 @@ void test_async_double_buffered_non_uva_parity() {
 
         const int32_t flushed_blks = total_toks / B;
         const size_t hot_bytes = static_cast<size_t>(cfg.hot_slab_bytes());
-        const size_t mask_bytes = static_cast<size_t>(H_q) * W * B * sizeof(uint16_t);
+        const size_t mask_bytes = static_cast<size_t>(cfg.mask_head_count()) * W * B * sizeof(uint16_t);
 
         for (int32_t l = 0; l < L; ++l) {
             const auto& su = pool_uva.layer_state(l);
@@ -2951,12 +2962,20 @@ void test_two_group_head_aware_ring_skip() {
     const auto& sr = pool_ref.layer_state(0);
     const auto& s2 = pool_2grp.layer_state(0);
 
+    OasisGgmlHotKvView vref{}, v2grp{};
+    CHECK_OK(pool_ref.get_hot_kv_ptrs(0, &vref));
+    CHECK_OK(pool_2grp.get_hot_kv_ptrs(0, &v2grp));
+    REQUIRE(vref.mask_ne[2] == 1, "Unmasked reference pool must use shared ne[2]==1 hot_mask");
+    REQUIRE(v2grp.mask_ne[2] == H_q, "Per-head layer_retrieval_head_masks pool must preserve ne[2]==H_q hot_mask");
+
     std::vector<int32_t> rg2c(static_cast<size_t>(H_kv) * W), g2c2(static_cast<size_t>(H_kv) * W);
     std::vector<uint8_t> admit2(static_cast<size_t>(H_kv) * cfg_2grp.transfer_cap_c);
     const size_t hot_bytes = static_cast<size_t>(cfg_ref.hot_slab_bytes());
-    const size_t mask_bytes = static_cast<size_t>(H_q) * W * B * sizeof(uint16_t);
+    const size_t ref_mask_bytes = static_cast<size_t>(cfg_ref.mask_head_count()) * W * B * sizeof(uint16_t);
+    const size_t grp_mask_bytes = static_cast<size_t>(cfg_2grp.mask_head_count()) * W * B * sizeof(uint16_t);
     std::vector<uint8_t> rk(hot_bytes), rv(hot_bytes), k2(hot_bytes), v2(hot_bytes);
-    std::vector<__half> rm(static_cast<size_t>(H_q) * W * B), m2(static_cast<size_t>(H_q) * W * B);
+    std::vector<__half> rm(static_cast<size_t>(cfg_ref.mask_head_count()) * W * B);
+    std::vector<__half> m2(static_cast<size_t>(cfg_2grp.mask_head_count()) * W * B);
 
     CHECK_CUDA(cudaMemcpy(rg2c.data(), sr.gpu_to_cpu, rg2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(g2c2.data(), s2.gpu_to_cpu, g2c2.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -2965,8 +2984,8 @@ void test_two_group_head_aware_ring_skip() {
     CHECK_CUDA(cudaMemcpy(rv.data(), sr.hot_v, hot_bytes, cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(k2.data(), s2.hot_k, hot_bytes, cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(v2.data(), s2.hot_v, hot_bytes, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(rm.data(), sr.attn_mask_f16, mask_bytes, cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(m2.data(), s2.attn_mask_f16, mask_bytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(rm.data(), sr.attn_mask_f16, ref_mask_bytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(m2.data(), s2.attn_mask_f16, grp_mask_bytes, cudaMemcpyDeviceToHost));
 
     const size_t head_bytes = static_cast<size_t>(W) * B * D * sizeof(uint16_t);
     const size_t slot_bytes = static_cast<size_t>(B) * D * sizeof(uint16_t);
@@ -2981,9 +3000,9 @@ void test_two_group_head_aware_ring_skip() {
                 "Retrieval head hot_v must be unaffected by masking other heads");
         for (int32_t g = 0; g < G; ++g) {
             const size_t iq = static_cast<size_t>(h * G + g);
-            REQUIRE(std::memcmp(rm.data() + iq * W * B, m2.data() + iq * W * B,
+            REQUIRE(std::memcmp(rm.data(), m2.data() + iq * W * B,
                                 static_cast<size_t>(W) * B * sizeof(__half)) == 0,
-                    "Retrieval head attn_mask_f16 must be unaffected");
+                    "Retrieval head attn_mask_f16 must match shared reference mask");
         }
     }
 
@@ -3053,6 +3072,412 @@ void test_two_group_head_aware_ring_skip() {
     CHECK_CUDA(cudaFree(d_q));
     pool_2grp.destroy();
     pool_ref.destroy();
+    std::printf("PASS\n");
+}
+
+// ============================================================================
+// TEST 4k: Broad Model Support — D=512 Quest/Sphere/WHT-INT4, Shared hot_mask
+//          (ne[2]==1), & Inkling 2 Relative-Position Bias (hot_rel_pos)
+// ============================================================================
+void test_broad_model_support_d512_and_rel_pos() {
+    std::printf("[TEST 4k] D=512 (Quest INT8 + Sphere + WHT-INT4), shared hot_mask (ne[2]==1), & Inkling 2 hot_rel_pos ... ");
+    std::fflush(stdout);
+
+    // ------------------------------------------------------------------------
+    // 1) D = 512 Quest INT8 + INT8 KV roundtrip, needle retrieval, & shared hot_mask (ne[2]==1)
+    // ------------------------------------------------------------------------
+    {
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers  = 1;
+        cfg.n_head_q       = 16;  // Gemma 4 26B-A4B global geometry (H_q=16, H_kv=2, D=512, G=8)
+        cfg.n_head_kv      = 2;
+        cfg.head_dim       = 512;
+        cfg.block_size     = 16;
+        cfg.sink_blocks    = 4;
+        cfg.sparse_blocks  = 12;
+        cfg.local_blocks   = 8;   // W = 24, hot_kv_len = 384
+        cfg.max_seq_len    = 1024;
+        cfg.transfer_cap_c = 4;
+        cfg.quest_alpha    = 0.25f;
+        cfg.index_mode     = OasisIndexMode::QUEST_INT8;
+        cfg.host_quant     = OasisHostQuantMode::INT8;
+        cfg.kv_dtype       = OasisGgmlDType::F16;
+        cfg.layout         = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask    = true;
+        cfg.mask_n_q_pad   = 1;
+
+        OasisGgmlPool pool;
+        CHECK_OK(pool.init(cfg));
+
+        const int32_t H_q  = cfg.n_head_q;
+        const int32_t H_kv = cfg.n_head_kv;
+        const int32_t D    = cfg.head_dim;
+        const int32_t B    = cfg.block_size;
+        const int32_t W    = cfg.resident_blocks();
+
+        OasisGgmlHotKvView view{};
+        CHECK_OK(pool.get_hot_kv_ptrs(0, &view));
+        REQUIRE(view.ne[0] == 512 && view.ne[1] == W * B && view.ne[2] == H_kv,
+                "D=512 hot KV view shape mismatch");
+        REQUIRE(view.mask_ne[0] == W * B && view.mask_ne[1] == 1 && view.mask_ne[2] == 1 && view.mask_ne[3] == 1,
+                "Shared hot_mask must have ne = [W*B, 1, 1, 1]");
+        REQUIRE(view.rel_pos_data == nullptr, "rel_pos_data must be nullptr when n_relative_extent == 0");
+
+        // Verify empty mask (all -INF)
+        std::vector<__half> mask_h(static_cast<size_t>(W) * B);
+        CHECK_CUDA(cudaMemcpy(mask_h.data(), view.mask_f16_data, mask_h.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        for (int32_t j = 0; j < W * B; ++j) {
+            float mv = __half2float(mask_h[j]);
+            REQUIRE(std::isinf(mv) && mv < 0.0f, "Empty shared hot_mask must be all -INF");
+        }
+
+        // Prefill 581 tokens (36 full blocks + 5 open-tail tokens; sparse slots partially unfilled initially!)
+        const int32_t prefill_len = 581;
+        const int32_t dec_steps = 12;
+        const int32_t total_len = prefill_len + dec_steps;
+        std::mt19937 rng(51201);
+        std::normal_distribution<float> dist(0.0f, 0.3f);
+
+        std::vector<float> hk(static_cast<size_t>(total_len) * H_kv * D);
+        std::vector<float> hv(static_cast<size_t>(total_len) * H_kv * D);
+        for (size_t i = 0; i < hk.size(); ++i) {
+            hk[i] = dist(rng);
+            hv[i] = dist(rng);
+        }
+        // Plant strong needle at block 6 for head 0 and block 10 for head 1
+        for (int32_t t = 0; t < B; ++t) {
+            for (int32_t d = 0; d < D; ++d) {
+                hk[(static_cast<size_t>(6 * B + t) * H_kv + 0) * D + d] = (d < 64) ? 5.0f : 0.0f;
+                hk[(static_cast<size_t>(10 * B + t) * H_kv + 1) * D + d] = (d >= 448) ? 5.0f : 0.0f;
+            }
+        }
+        std::vector<float> hq(static_cast<size_t>(H_q) * D, 0.0f);
+        for (int32_t g = 0; g < H_q / H_kv; ++g) {
+            for (int32_t d = 0; d < 64; ++d) hq[static_cast<size_t>(0 * (H_q / H_kv) + g) * D + d] = 2.0f;
+            for (int32_t d = 448; d < 512; ++d) hq[static_cast<size_t>(1 * (H_q / H_kv) + g) * D + d] = 2.0f;
+        }
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, hk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, hv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, hq.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        CHECK_OK(pool.append_prefill_chunk_f32(0, d_k, d_v, 0, prefill_len, OasisGgmlLayout::GGML_NHD));
+        for (int32_t s = 0; s < dec_steps; ++s) {
+            const int32_t pos = prefill_len + s;
+            CHECK_OK(pool.wait_layer_ready(0));
+            CHECK_OK(pool.append_decode_token_f32(
+                0,
+                d_k + static_cast<size_t>(pos) * H_kv * D,
+                d_v + static_cast<size_t>(pos) * H_kv * D,
+                pos));
+            CHECK_OK(pool.submit_lookahead_f32(0, d_q));
+        }
+        CHECK_OK(pool.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // Verify both heads retrieved their distinct needles AND share identical slot occupancy in hot_mask!
+        const auto& st = pool.layer_state(0);
+        std::vector<int32_t> g2c(static_cast<size_t>(H_kv) * W);
+        CHECK_CUDA(cudaMemcpy(g2c.data(), st.gpu_to_cpu, g2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(mask_h.data(), view.mask_f16_data, mask_h.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+
+        bool found_h0_needle = false;
+        bool found_h1_needle = false;
+        const int32_t open_blk = (total_len - 1) / B;
+        const int32_t open_valid = total_len - open_blk * B;
+        for (int32_t slot = 0; slot < W; ++slot) {
+            const int32_t b0 = g2c[static_cast<size_t>(0) * W + slot];
+            const int32_t b1 = g2c[static_cast<size_t>(1) * W + slot];
+            REQUIRE((b0 >= 0) == (b1 >= 0), "Shared hot_mask requires identical slot occupancy across KV heads");
+            if (slot >= cfg.sink_blocks && slot < cfg.local_slot_start()) {
+                if (b0 == 6) found_h0_needle = true;
+                if (b1 == 10) found_h1_needle = true;
+            }
+            for (int32_t o = 0; o < B; ++o) {
+                const bool expect_valid = (b0 >= 0) && ((b0 != open_blk) || (o < open_valid));
+                const float mv = __half2float(mask_h[static_cast<size_t>(slot) * B + o]);
+                if (expect_valid) {
+                    REQUIRE(mv == 0.0f, "D=512 shared hot_mask must unmask valid tokens");
+                } else {
+                    REQUIRE(std::isinf(mv) && mv < 0.0f, "D=512 shared hot_mask must mask unfilled sparse & open-tail tokens");
+                }
+            }
+        }
+        REQUIRE(found_h0_needle && found_h1_needle, "D=512 Quest INT8 failed to retrieve per-head needle blocks");
+
+        // Also check dense partial open-tail masking explicitly after truncate to 37 tokens (2 full + 5 open tail)
+        CHECK_OK(pool.truncate_all(37));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaMemcpy(g2c.data(), st.gpu_to_cpu, g2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(mask_h.data(), view.mask_f16_data, mask_h.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        int32_t unmasked_cnt = 0;
+        for (int32_t slot = 0; slot < W; ++slot) {
+            const int32_t b0 = g2c[slot];
+            for (int32_t o = 0; o < B; ++o) {
+                const bool expect_valid = (b0 >= 0) && ((b0 != 2) || (o < 5));
+                const float mv = __half2float(mask_h[static_cast<size_t>(slot) * B + o]);
+                if (expect_valid) {
+                    REQUIRE(mv == 0.0f, "Truncated dense shared hot_mask valid token mismatch");
+                    ++unmasked_cnt;
+                } else {
+                    REQUIRE(std::isinf(mv) && mv < 0.0f, "Truncated dense shared hot_mask unfilled/tail must be -INF");
+                }
+            }
+        }
+        REQUIRE(unmasked_cnt == 37, "Truncated dense shared hot_mask must unmask exactly 37 tokens");
+
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_q));
+        pool.destroy();
+    }
+
+    // ------------------------------------------------------------------------
+    // 2) Inkling 2 hot_rel_pos validation & exactness (n_relative_extent=1024, B=16)
+    //    - Rejects local_blocks=64 (open_off==0 off-by-one) & sparse_blocks==0
+    //    - Rejects set_layer_retrieval_head_mask(0, 0ULL) when n_relative_extent > 0
+    //    - Verifies exact hot_rel_pos for local_blocks=65 (eager + CUDA-graph dynamic parity)
+    // ------------------------------------------------------------------------
+    {
+        OasisGgmlConfig bad_cfg{};
+        bad_cfg.n_full_layers     = 1;
+        bad_cfg.n_head_q          = 24;
+        bad_cfg.n_head_kv         = 8;
+        bad_cfg.head_dim          = 128;
+        bad_cfg.block_size        = 16;
+        bad_cfg.sink_blocks       = 4;
+        bad_cfg.local_blocks      = 64;  // 1 block too small: (64-1)*16 + 1 = 1009 < 1024 at open_off==0
+        bad_cfg.sparse_blocks     = 192 - bad_cfg.sink_blocks - bad_cfg.local_blocks;
+        bad_cfg.max_seq_len       = 8192;
+        bad_cfg.transfer_cap_c    = 4;
+        bad_cfg.n_relative_extent = 1024;
+        bad_cfg.kv_dtype          = OasisGgmlDType::F16;
+        bad_cfg.layout            = OasisGgmlLayout::GGML_HND;
+
+        OasisGgmlPool bad_pool;
+        REQUIRE(bad_pool.init(bad_cfg) == OasisGgmlStatus::INVALID_ARGUMENT,
+                "n_relative_extent=1024, B=16 must reject local_blocks=64");
+
+        bad_cfg.local_blocks  = 65;
+        bad_cfg.sparse_blocks = 0;  // resident_blocks() == sink_blocks + local_blocks
+        REQUIRE(bad_pool.init(bad_cfg) == OasisGgmlStatus::INVALID_ARGUMENT,
+                "n_relative_extent > 0 must reject resident_blocks() <= sink_blocks + local_blocks");
+    }
+
+    {
+        const int32_t local_blks = 65;
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers     = 1;
+        cfg.n_head_q          = 24;   // Inkling 2 Mini global geometry
+        cfg.n_head_kv         = 8;
+        cfg.head_dim          = 128;
+        cfg.block_size        = 16;
+        cfg.sink_blocks       = 4;
+        cfg.local_blocks      = local_blks;
+        cfg.sparse_blocks     = 192 - cfg.sink_blocks - cfg.local_blocks;  // W = 192 (3072 tokens)
+        cfg.max_seq_len       = 8192;
+        cfg.transfer_cap_c    = 4;
+        cfg.index_mode        = OasisIndexMode::SPHERE_INT4;
+        cfg.host_quant        = OasisHostQuantMode::WHT_INT4;
+        cfg.rope_dim          = 0;
+        cfg.n_relative_extent = 1024;
+        cfg.kv_dtype          = OasisGgmlDType::F16;
+        cfg.layout            = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask       = true;
+        cfg.mask_n_q_pad      = 1;
+
+        OasisGgmlPool pool_eager, pool_graph;
+        CHECK_OK(pool_eager.init(cfg));
+        CHECK_OK(pool_graph.init(cfg));
+
+        // Reject any non-all-ones retrieval head mask when n_relative_extent > 0
+        REQUIRE(pool_eager.set_layer_retrieval_head_mask(0, 0ULL) == OasisGgmlStatus::INVALID_ARGUMENT,
+                "set_layer_retrieval_head_mask(0, 0) must be rejected when n_relative_extent > 0");
+        REQUIRE(pool_eager.set_layer_retrieval_head_mask(0, 0x55ULL) == OasisGgmlStatus::INVALID_ARGUMENT,
+                "Mixed retrieval head mask must be rejected when n_relative_extent > 0");
+        CHECK_OK(pool_eager.set_layer_retrieval_head_mask(0, ~0ULL));
+
+        const int32_t H_q  = cfg.n_head_q;
+        const int32_t H_kv = cfg.n_head_kv;
+        const int32_t D    = cfg.head_dim;
+        const int32_t B    = cfg.block_size;
+        const int32_t W    = cfg.resident_blocks();
+        const int32_t lstart = cfg.local_slot_start();
+        const int32_t extent = cfg.n_relative_extent;
+
+        OasisGgmlHotKvView view{};
+        CHECK_OK(pool_eager.get_hot_kv_ptrs(0, &view));
+        REQUIRE(view.rel_pos_data != nullptr && view.rel_pos_ne[0] == W * B && view.rel_pos_ne[1] == 1,
+                "hot_rel_pos view metadata mismatch");
+        REQUIRE(view.mask_ne[2] == 1, "Inkling 2 hot_mask must have shared ne[2]==1 for indexed bias");
+
+        auto verify_rel_pos = [&](const OasisGgmlPool& pool, int32_t expected_seq_len, const char* tag) {
+            const auto& st = pool.layer_state(0);
+            std::vector<int32_t> g2c(static_cast<size_t>(H_kv) * W);
+            std::vector<int32_t> rel(static_cast<size_t>(W) * B);
+            CHECK_CUDA(cudaMemcpy(g2c.data(), st.gpu_to_cpu, g2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(rel.data(), st.hot_rel_pos, rel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+            const int32_t q_pos = expected_seq_len - 1;
+            const int32_t open_blk = (expected_seq_len > 0) ? ((expected_seq_len - 1) / B) : -1;
+            const int32_t open_valid = (expected_seq_len > 0) ? (expected_seq_len - open_blk * B) : 0;
+
+            for (int32_t slot = 0; slot < W; ++slot) {
+                // Verify head-invariance of sink and local slots
+                if (slot < cfg.sink_blocks || slot >= lstart) {
+                    for (int32_t h = 1; h < H_kv; ++h) {
+                        REQUIRE(g2c[static_cast<size_t>(h) * W + slot] == g2c[slot],
+                                "Sink and local-ring slots must be head-invariant");
+                    }
+                }
+                const int32_t blk0 = g2c[slot];
+                for (int32_t o = 0; o < B; ++o) {
+                    int32_t expected = extent;
+                    if (expected_seq_len > 0 && !(slot >= cfg.sink_blocks && slot < lstart)) {
+                        if (blk0 >= 0 && !(blk0 == open_blk && o >= open_valid)) {
+                            const int32_t dist = q_pos - (blk0 * B + o);
+                            if (dist >= 0 && dist < extent) {
+                                expected = dist;
+                            }
+                        }
+                    }
+                    const int32_t got = rel[static_cast<size_t>(slot) * B + o];
+                    if (got != expected) {
+                        std::fprintf(stderr, "hot_rel_pos mismatch (%s, local=%d, seq=%d, slot=%d, blk=%d, o=%d): got=%d exp=%d\n",
+                                     tag, local_blks, expected_seq_len, slot, blk0, o, got, expected);
+                        std::exit(1);
+                    }
+                }
+            }
+            // When local_blocks >= 65, verify EVERY resident sparse block has dist >= 1024 on ALL KV heads!
+            if (local_blks >= 65 && expected_seq_len > 0) {
+                for (int32_t h = 0; h < H_kv; ++h) {
+                    for (int32_t slot = cfg.sink_blocks; slot < lstart; ++slot) {
+                        const int32_t blk = g2c[static_cast<size_t>(h) * W + slot];
+                        if (blk >= 0) {
+                            const int32_t max_tok_pos = blk * B + (B - 1);
+                            REQUIRE(q_pos - max_tok_pos >= extent,
+                                    "local_blocks=65 must keep all dist < 1024 tokens out of sparse slots");
+                        }
+                    }
+                }
+            }
+        };
+
+        // Case A: Empty state -> all 1024
+        verify_rel_pos(pool_eager, 0, "empty");
+
+        // Prepare random K/V/Q
+        const int32_t prefill_dense = 500;   // dense regime (< W*B)
+        const int32_t prefill_sparse = 4096; // exact block boundary (open_off == 0 on next decode!)
+        const int32_t dec_steps = 20;
+        const int32_t total_len = prefill_sparse + dec_steps;
+        std::mt19937 rng(20260 + local_blks);
+        std::normal_distribution<float> dist(0.0f, 0.5f);
+        std::vector<float> hk(static_cast<size_t>(total_len) * H_kv * D);
+        std::vector<float> hv(static_cast<size_t>(total_len) * H_kv * D);
+        std::vector<float> hq(static_cast<size_t>(H_q) * D);
+        for (size_t i = 0; i < hk.size(); ++i) { hk[i] = dist(rng); hv[i] = dist(rng); }
+        for (auto& x : hq) x = dist(rng);
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, hk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, hv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, hq.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Case B: Dense regime (seq_len = 500, sink + local < 1024, sparse slots empty -> 1024)
+        CHECK_OK(pool_eager.append_prefill_chunk_f32(0, d_k, d_v, 0, prefill_dense, OasisGgmlLayout::GGML_NHD));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        verify_rel_pos(pool_eager, prefill_dense, "dense-500");
+
+        // Case C: Continue into sparse regime (4096 tokens -> next token has open_off == 0!)
+        CHECK_OK(pool_eager.append_prefill_chunk_f32(
+            0,
+            d_k + static_cast<size_t>(prefill_dense) * H_kv * D,
+            d_v + static_cast<size_t>(prefill_dense) * H_kv * D,
+            prefill_dense, prefill_sparse - prefill_dense, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(pool_eager.submit_lookahead_f32(0, d_q, nullptr, 32));
+        CHECK_OK(pool_eager.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        verify_rel_pos(pool_eager, prefill_sparse, "sparse-4096");
+
+        const bool test_graph = pool_graph.is_using_uva();
+        cudaStream_t gstream = nullptr;
+        float *d_step_k = nullptr, *d_step_v = nullptr;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+
+        if (test_graph) {
+            // Mirror prefill on pool_graph and compare eager vs CUDA-graph decode across open_off == 0..19!
+            CHECK_OK(pool_graph.append_prefill_chunk_f32(0, d_k, d_v, 0, prefill_sparse, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(pool_graph.submit_lookahead_f32(0, d_q, nullptr, 32));
+            CHECK_OK(pool_graph.sync_background());
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            CHECK_CUDA(cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking));
+            CHECK_CUDA(cudaMalloc(&d_step_k, static_cast<size_t>(H_kv) * D * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_step_v, static_cast<size_t>(H_kv) * D * sizeof(float)));
+
+            CHECK_OK(pool_graph.join_all_pending_to_stream(gstream));
+            CHECK_CUDA(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal));
+            CHECK_OK(pool_graph.append_decode_token_graph_f32(0, d_step_k, d_step_v, gstream));
+            CHECK_OK(pool_graph.submit_lookahead_graph_f32(0, d_q, gstream));
+            CHECK_OK(pool_graph.join_bg_in_capture(gstream));
+            CHECK_CUDA(cudaStreamEndCapture(gstream, &graph));
+            CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+        }
+
+        for (int32_t s = 0; s < dec_steps; ++s) {
+            const int32_t pos = prefill_sparse + s;
+            CHECK_OK(pool_eager.wait_layer_ready(0));
+            CHECK_OK(pool_eager.append_decode_token_f32(
+                0,
+                d_k + static_cast<size_t>(pos) * H_kv * D,
+                d_v + static_cast<size_t>(pos) * H_kv * D,
+                pos));
+            CHECK_OK(pool_eager.submit_lookahead_f32(0, d_q));
+
+            if (test_graph) {
+                CHECK_CUDA(cudaMemcpyAsync(d_step_k, d_k + static_cast<size_t>(pos) * H_kv * D,
+                                           static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyDeviceToDevice, gstream));
+                CHECK_CUDA(cudaMemcpyAsync(d_step_v, d_v + static_cast<size_t>(pos) * H_kv * D,
+                                           static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyDeviceToDevice, gstream));
+                pool_graph.mark_device_state_dirty();
+                CHECK_CUDA(cudaGraphLaunch(graph_exec, gstream));
+            }
+
+            if (s == 0 || s == 15 || s == dec_steps - 1) {
+                CHECK_OK(pool_eager.sync_background());
+                verify_rel_pos(pool_eager, pos + 1, "decode-eager");
+                if (test_graph) {
+                    CHECK_CUDA(cudaStreamSynchronize(gstream));
+                    CHECK_OK(pool_graph.sync_host_state(gstream));
+                    verify_rel_pos(pool_graph, pos + 1, "decode-graph");
+                }
+            }
+        }
+
+        if (test_graph) {
+            CHECK_CUDA(cudaGraphExecDestroy(graph_exec));
+            CHECK_CUDA(cudaGraphDestroy(graph));
+            CHECK_CUDA(cudaStreamDestroy(gstream));
+            CHECK_CUDA(cudaFree(d_step_k));
+            CHECK_CUDA(cudaFree(d_step_v));
+        }
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_q));
+        pool_graph.destroy();
+        pool_eager.destroy();
+    }
+
     std::printf("PASS\n");
 }
 
@@ -3260,6 +3685,7 @@ int main() {
     test_okvs1_state_export_import_parity();
     test_async_double_buffered_non_uva_parity();
     test_two_group_head_aware_ring_skip();
+    test_broad_model_support_d512_and_rel_pos();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

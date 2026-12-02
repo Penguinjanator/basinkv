@@ -83,6 +83,17 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
         raise ValueError(
             f"--enable-oasiskv requires --attention-backend oasiskv, got {sorted(backends)}."
         )
+    try:
+        _mc = model_config_of(server_args)
+    except Exception:
+        _mc = None
+    _hf_text = getattr(_mc, "hf_text_config", None) if _mc is not None else None
+    _num_kv_shared = int(getattr(_hf_text, "num_kv_shared_layers", 0) or 0)
+    if _num_kv_shared > 0:
+        raise ValueError(
+            f"--enable-oasiskv does not yet support shared-KV layers "
+            f"(num_kv_shared_layers={_num_kv_shared}, e.g. Gemma 4 E2B/E4B; scheduled for Phase 3)."
+        )
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() != "NONE":
         if (cfg.speculative_eagle_topk or 1) != 1:
@@ -385,17 +396,18 @@ edit("mem_cache/kv_cache_configurator.py",
             self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
         )
         extra_ctx = get_req_to_token_extra_context_len()
-        target_layers = (
-            len(
+        if self.is_hybrid_swa:
+            target_layers = len(self.layer_info.full_attention_layer_ids)
+        elif self.mambaish_config is not None:
+            target_layers = len(
                 [
                     i
                     for i in self.mambaish_config.full_attention_layer_ids
                     if self.layer_info.start_layer <= i < self.layer_info.end_layer
                 ]
             )
-            if self.mambaish_config is not None
-            else self.layer_info.num_effective_layers
-        )
+        else:
+            target_layers = self.layer_info.num_effective_layers
         max_draft = int(get_spec().speculative_num_draft_tokens or 1)
         from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
         from sglang.srt.mem_cache.oasiskv_draft_ring import (
@@ -561,6 +573,180 @@ edit("mem_cache/kv_cache_configurator.py",
                     )
 ''')
 edit("mem_cache/kv_cache_configurator.py",
+'''        if get_memory().enable_unified_memory:
+            capacity = allocator.size_full
+''',
+'''        if get_memory().enable_unified_memory or get_memory().enable_oasiskv:
+            capacity = allocator.size_full
+''')
+edit("mem_cache/kv_cache_configurator.py",
+'''            if self.is_hybrid_swa:
+                token_to_kv_pool = self._build_hybrid_swa_kv_pool(
+                    full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+                    swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                    mha_pool_class=mha_pool_class,
+                )
+''',
+'''            if self.is_hybrid_swa:
+                token_to_kv_pool = self._build_hybrid_swa_kv_pool(
+                    full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+                    swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                    mha_pool_class=mha_pool_class,
+                    req_to_token_pool=req_to_token_pool,
+                )
+''')
+edit("mem_cache/kv_cache_configurator.py",
+'''    def _build_hybrid_swa_kv_pool(
+        self,
+        *,
+        full_max_total_num_tokens: Optional[int],
+        swa_max_total_num_tokens: Optional[int],
+        mha_pool_class: type,
+    ) -> KVCache:
+''',
+'''    def _build_hybrid_swa_kv_pool(
+        self,
+        *,
+        full_max_total_num_tokens: Optional[int],
+        swa_max_total_num_tokens: Optional[int],
+        mha_pool_class: type,
+        req_to_token_pool: Optional[ReqToTokenPool] = None,
+    ) -> KVCache:
+''')
+edit("mem_cache/kv_cache_configurator.py",
+'''        token_to_kv_pool = SWAKVPool(
+            size=full_max_total_num_tokens,
+            size_swa=size_swa,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            post_capture_active=self.post_capture_kv_active,
+            head_num=self.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            ),
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=swa_attention_layer_ids,
+            full_attention_layer_ids=full_attention_layer_ids,
+            device=self.device,
+            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            token_to_kv_pool_class=swa_pool_class,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            **kwargs,
+        )
+''',
+'''        full_kv_pool_class = None
+        if get_memory().enable_oasiskv and not self.is_draft_worker:
+            num_kv_shared = int(
+                getattr(self.model_config.hf_text_config, "num_kv_shared_layers", 0) or 0
+            )
+            if num_kv_shared > 0:
+                raise ValueError(
+                    f"--enable-oasiskv does not yet support shared-KV layers "
+                    f"(num_kv_shared_layers={num_kv_shared}, e.g. Gemma 4 E2B/E4B; scheduled for Phase 3)."
+                )
+            assert req_to_token_pool is not None, (
+                "--enable-oasiskv hybrid SWA pool build requires req_to_token_pool"
+            )
+            from sglang.srt.mem_cache.oasiskv_draft_ring import (
+                strip_draft_ring_config,
+            )
+            from sglang.srt.mem_cache.oasiskv_memory_pool import build_oasiskv_pool
+
+            _rel_extent = int(
+                getattr(self.model_config.hf_text_config, "rel_extent", 0)
+                or getattr(self.model_config.hf_config, "rel_extent", 0)
+                or 0
+            )
+            oasis_full_pool = build_oasiskv_pool(
+                max_total_num_tokens=full_max_total_num_tokens,
+                page_size=self.pool_page_size,
+                kv_dtype=self.kv_cache_dtype,
+                num_q_heads=self.model_config.get_num_attention_heads(
+                    get_parallel().attn_tp_size
+                ),
+                num_kv_heads=self.model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                ),
+                head_dim=self.model_config.head_dim,
+                num_layers=len(full_attention_layer_ids),
+                start_layer=0,
+                max_context_len=req_to_token_pool.req_to_token.shape[1],
+                num_rows=req_to_token_pool.req_to_token.shape[0],
+                device=self.device,
+                config_json=strip_draft_ring_config(get_memory().oasiskv_config),
+                rel_extent=_rel_extent,
+            )
+            full_kv_pool_class = lambda **_kw: oasis_full_pool
+        token_to_kv_pool = SWAKVPool(
+            size=full_max_total_num_tokens,
+            size_swa=size_swa,
+            page_size=self.pool_page_size,
+            dtype=self.kv_cache_dtype,
+            post_capture_active=self.post_capture_kv_active,
+            head_num=self.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            ),
+            head_dim=self.model_config.head_dim,
+            swa_attention_layer_ids=swa_attention_layer_ids,
+            full_attention_layer_ids=full_attention_layer_ids,
+            device=self.device,
+            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            token_to_kv_pool_class=swa_pool_class,
+            full_kv_pool_class=full_kv_pool_class,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            **kwargs,
+        )
+''')
+edit("mem_cache/kv_cache_configurator.py",
+'''                elif self.is_hybrid_swa:
+                    token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
+                        sizes.full_max_total_num_tokens,
+                        sizes.swa_max_total_num_tokens,
+                        page_size=get_schedule().page_size,
+                        dtype=self.kv_cache_dtype,
+                        device=self.device,
+                        kvcache=token_to_kv_pool,
+                        need_sort=need_sort,
+                        req_to_token_pool=req_to_token_pool,
+                    )
+''',
+'''                elif self.is_hybrid_swa:
+                    if getattr(
+                        getattr(token_to_kv_pool, "full_kv_pool", None),
+                        "is_oasiskv",
+                        False,
+                    ):
+                        from sglang.srt.mem_cache.oasiskv_memory_pool import (
+                            OasisSWATokenToKVPoolAllocator,
+                        )
+
+                        token_to_kv_pool_allocator = OasisSWATokenToKVPoolAllocator(
+                            token_to_kv_pool.full_kv_pool.logical_size,
+                            sizes.swa_max_total_num_tokens,
+                            page_size=get_schedule().page_size,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            kvcache=token_to_kv_pool,
+                            need_sort=need_sort,
+                            req_to_token_pool=req_to_token_pool,
+                        )
+                        import sglang.srt.mem_cache.oasiskv_memory_pool as _oasiskv_mp
+
+                        token_to_kv_pool_allocator._oasiskv_reserved_draft_tokens = getattr(
+                            _oasiskv_mp, "_RESERVED_DRAFT_TOKENS_BY_CFG", {}
+                        ).pop(id(self), None)
+                    else:
+                        token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
+                            sizes.full_max_total_num_tokens,
+                            sizes.swa_max_total_num_tokens,
+                            page_size=get_schedule().page_size,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            kvcache=token_to_kv_pool,
+                            need_sort=need_sort,
+                            req_to_token_pool=req_to_token_pool,
+                        )
+''')
+edit("mem_cache/kv_cache_configurator.py",
 '''                else:
                     if get_memory().enable_hisparse:
                         from sglang.srt.mem_cache.sparsity import (
@@ -679,6 +865,12 @@ edit("model_executor/model_runner.py",
             else self.token_to_kv_pool
         )
         _par = get_parallel()
+        _rel_extent = int(
+            getattr(oasis_pool, "rel_extent", 0)
+            or getattr(getattr(self.model_config, "hf_text_config", None), "rel_extent", 0)
+            or getattr(getattr(self.model_config, "hf_config", None), "rel_extent", 0)
+            or 0
+        )
         self.oasiskv_coordinator = OasisKVCoordinator(
             pool=oasis_pool,
             allocator=self.token_to_kv_pool_allocator,
@@ -691,6 +883,7 @@ edit("model_executor/model_runner.py",
             tp_size=int(getattr(_par, "tp_size", 1) or 1),
             pp_rank=int(getattr(_par, "pp_rank", 0) or 0),
             pp_size=int(getattr(_par, "pp_size", 1) or 1),
+            rel_extent=_rel_extent,
         )
 
     def maybe_init_hisparse_coordinator(self):
@@ -1447,6 +1640,7 @@ edit("managers/schedule_batch.py",
             self.oasiskv_coordinator is not None
             and getattr(self.oasiskv_coordinator, "cache_mode", "off") != "off"
             and getattr(self.token_to_kv_pool_allocator, "state", None) is None
+            and not getattr(self.token_to_kv_pool_allocator, "has_window_pool", False)
         ):
             from sglang.srt.mem_cache.allocation import alloc_req_slots, kv_storage_of
 
@@ -1525,5 +1719,54 @@ if _ic_path.exists():
         )
         if _ic_old in _ic_src:
             _ic_path.write_text(_ic_src.replace(_ic_old, _ic_new, 1))
+
+# ---- 15. models/inkling_common/attn.py: accept attention_backend == "oasiskv" while keeping
+#          ShortConv, QK-norm, log-scaling tau, and forwarding rel_logits via rel_bias=.
+_inkling_attn_path = SG / "models/inkling_common/attn.py"
+if _inkling_attn_path.exists():
+    edit("models/inkling_common/attn.py",
+'''        attention_backend = serving_attention_backend(forward_batch)
+        assert attention_backend in ("fa4", "triton")
+''',
+'''        attention_backend = serving_attention_backend(forward_batch)
+        assert attention_backend in ("fa4", "triton", "oasiskv")
+''')
+    edit("models/inkling_common/attn.py",
+'''            if fa4:
+                attn_output = self.attn(
+                    q,
+                    k,
+                    v,
+                    forward_batch,
+                    save_kv_cache=not prologue_did_store,
+                    score_mod=get_inkling_relative_attention_score_mod(self.rel_extent),
+                    aux_tensors=[rel_logits],
+                    **extra_attn_kwargs,
+                )
+            else:
+''',
+'''            if fa4:
+                attn_output = self.attn(
+                    q,
+                    k,
+                    v,
+                    forward_batch,
+                    save_kv_cache=not prologue_did_store,
+                    score_mod=get_inkling_relative_attention_score_mod(self.rel_extent),
+                    aux_tensors=[rel_logits],
+                    **extra_attn_kwargs,
+                )
+            elif attention_backend == "oasiskv":
+                attn_output = self.attn(
+                    q,
+                    k,
+                    v,
+                    forward_batch,
+                    save_kv_cache=not prologue_did_store,
+                    rel_bias=rel_logits,
+                    **extra_attn_kwargs,
+                )
+            else:
+''')
 
 print("wiring applied")

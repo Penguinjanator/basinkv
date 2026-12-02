@@ -30,7 +30,7 @@ from typing import Any
 
 import torch
 
-SUPPORTED_HEAD_DIMS: tuple[int, ...] = (64, 128, 192, 256, 320)
+SUPPORTED_HEAD_DIMS: tuple[int, ...] = (64, 128, 192, 256, 320, 512)
 _FP16_MAX: float = 65504.0
 _SCALE_MIN: float = 1e-30
 _SPHERE_LIBS: dict[tuple[int, int], _SphereLibWrapper] = {}
@@ -109,7 +109,7 @@ __device__ __forceinline__ float _warp_max_all(float v) {
 // In-register orthonormal Walsh-Hadamard Transform across a 32-thread warp (zero shared memory).
 // Layout: lane l in [0, 31] owns C = D/64 pairs (v[2*c], v[2*c+1]) at dimensions
 //   d = c * 64 + 2 * l + r,  c in [0, C-1], r in {0, 1}.
-// - Power-of-2 D in {64, 128, 256}: full-D orthonormal WHT (1 / sqrt(D)).
+// - Power-of-2 D in {64, 128, 256, 512}: full-D orthonormal WHT (1 / sqrt(D)).
 // - Non-power-of-2 D in {192, 320}: block-diagonal 64-element orthonormal WHT (1 / sqrt(64)).
 template <int D_CONST>
 __device__ __forceinline__ void _warp_wht_inplace(float* v, int lane) {
@@ -168,9 +168,41 @@ __device__ __forceinline__ void _warp_wht_inplace(float* v, int lane) {
             v[r]     = a + b;
             v[4 + r] = a - b;
         }
+    } else if constexpr (D_CONST == 512) {
+        // Stage 6 (bit 6, h = 64): (0,1), (2,3), (4,5), (6,7)
+        #pragma unroll
+        for (int base = 0; base < 16; base += 4) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                float a = v[base + r];
+                float b = v[base + 2 + r];
+                v[base + r]     = a + b;
+                v[base + 2 + r] = a - b;
+            }
+        }
+        // Stage 7 (bit 7, h = 128): (0,2), (1,3), (4,6), (5,7)
+        #pragma unroll
+        for (int base = 0; base < 16; base += 8) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float a = v[base + r];
+                float b = v[base + 4 + r];
+                v[base + r]     = a + b;
+                v[base + 4 + r] = a - b;
+            }
+        }
+        // Stage 8 (bit 8, h = 256): (0,4), (1,5), (2,6), (3,7)
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float a = v[r];
+            float b = v[8 + r];
+            v[r]     = a + b;
+            v[8 + r] = a - b;
+        }
     }
 
     constexpr float inv_sqrt =
+        (D_CONST == 512) ? 0.04419417382415922f :
         (D_CONST == 256) ? 0.0625f :
         (D_CONST == 128) ? 0.08838834764831845f :
                            0.125f;
@@ -384,7 +416,7 @@ __device__ __forceinline__ void _unpack_u32_to_8f(uint32_t w, float* dst) {
 //     shared-memory bank conflicts, factoring scale_mu outside the inner dot product, adding
 //     beta * (qn_rope * r_rope + qn_nope * r_nope), and taking max over G * q_toks.
 template <typename Q_T, int D_CONST>
-__global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
+__global__ __launch_bounds__(256, (D_CONST == 512) ? 2 : 4) void sphere_score_blocks_kernel(
     const Q_T* __restrict__ q,          // (B_batch, q_toks, H_q, D)
     const uint8_t* __restrict__ packed, // (R, H_kv, M_max, D/2)
     const float* __restrict__ scale,    // (R, H_kv, M_max)
@@ -408,16 +440,17 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
 ) {
     constexpr int NUM_WARPS = 8;
     constexpr int C = D_CONST / 64;
-    constexpr int SUBWARP = (D_CONST == 64 || D_CONST == 128) ? 4 : 8;
+    constexpr int SUBWARP = (D_CONST == 64 || D_CONST == 128) ? 4 : ((D_CONST == 512) ? 16 : 8);
     constexpr int SUBWARPS_PER_WARP = 32 / SUBWARP;
     constexpr int SUBWARPS_PER_CTA = NUM_WARPS * SUBWARPS_PER_WARP;
     constexpr int BLOCKS_PER_CTA = 64;
-    constexpr int ITERS_PER_SUBWARP = BLOCKS_PER_CTA / SUBWARPS_PER_CTA;  // 1 or 2
-    constexpr int ELEMS_PER_LANE = D_CONST / SUBWARP;  // 16, 32, 24, 32, 40
+    constexpr int ITERS_PER_SUBWARP = BLOCKS_PER_CTA / SUBWARPS_PER_CTA;  // 1, 2, or 4
+    constexpr int ELEMS_PER_LANE = D_CONST / SUBWARP;  // 16, 32, 24, 32, 40, 32
     constexpr int Q_TILE =
         (D_CONST <= 128) ? 32 :
         (D_CONST <= 256) ? 16 :
-                           12;
+        (D_CONST == 320) ? 12 :
+                            8;
 
     const int64_t tile_start = static_cast<int64_t>(blockIdx.x) * BLOCKS_PER_CTA;
     const int64_t h_kv = static_cast<int64_t>(blockIdx.y);
@@ -530,7 +563,7 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
                     if constexpr (D_CONST == 64) {
                         dst_gl = d >> 4;
                         dst_k = d & 15;
-                    } else if constexpr (D_CONST == 128 || D_CONST == 256) {
+                    } else if constexpr (D_CONST == 128 || D_CONST == 256 || D_CONST == 512) {
                         dst_gl = d >> 5;
                         dst_k = d & 31;
                     } else {
@@ -557,7 +590,8 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
             }
 
             const uint8_t* p_blk = packed_base + b * (D_CONST / 2);
-            float kv[ELEMS_PER_LANE];
+            float kv[(D_CONST == 512) ? 1 : ELEMS_PER_LANE];
+            uint4 raw_512 = {0u, 0u, 0u, 0u};
 
             if constexpr (D_CONST == 64) {
                 const uint8_t* p = p_blk + gl * 8;
@@ -581,6 +615,15 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
                 _unpack_u32_to_8f(raw.y, kv + 8);
                 _unpack_u32_to_8f(raw.z, kv + 16);
                 _unpack_u32_to_8f(raw.w, kv + 24);
+            } else if constexpr (D_CONST == 512) {
+                // Keep 16B coalesced uint4 packed in 4 registers and unpack 8 nibbles at a time
+                // inside the ql loop so register pressure stays low and avoids local-memory spills.
+                const uint8_t* p = p_blk + gl * 16;
+                if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+                    raw_512 = *reinterpret_cast<const uint4*>(p);
+                } else {
+                    memcpy(&raw_512, p, sizeof(raw_512));
+                }
             } else {
                 // D = 192 (C=3) or D = 320 (C=5): C coalesced 32-byte rounds across 8 lanes
                 #pragma unroll
@@ -618,9 +661,25 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
             for (int ql = 0; ql < q_n; ++ql) {
                 const float* sq_ptr = smem_q + ql * D_CONST + gl;
                 float acc = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < ELEMS_PER_LANE; ++k) {
-                    acc = fmaf(sq_ptr[k * SUBWARP], kv[k], acc);
+                if constexpr (D_CONST == 512) {
+                    float kv8[8];
+                    _unpack_u32_to_8f(raw_512.x, kv8);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) acc = fmaf(sq_ptr[(0 + k) * SUBWARP], kv8[k], acc);
+                    _unpack_u32_to_8f(raw_512.y, kv8);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) acc = fmaf(sq_ptr[(8 + k) * SUBWARP], kv8[k], acc);
+                    _unpack_u32_to_8f(raw_512.z, kv8);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) acc = fmaf(sq_ptr[(16 + k) * SUBWARP], kv8[k], acc);
+                    _unpack_u32_to_8f(raw_512.w, kv8);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) acc = fmaf(sq_ptr[(24 + k) * SUBWARP], kv8[k], acc);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < ELEMS_PER_LANE; ++k) {
+                        acc = fmaf(sq_ptr[k * SUBWARP], kv[k], acc);
+                    }
                 }
                 #pragma unroll
                 for (int offset = SUBWARP >> 1; offset > 0; offset >>= 1) {
@@ -659,7 +718,7 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_kernel(
 
 // Signed INT8x4 dot product: sum_i a.i8[i] * b.i8[i] + c.
 // sm_61+ uses the native __dp4a; older arches use an exact FP32 inner loop (|a| <= 127, 0 <= b <= 15,
-// so every partial sum stays below 2^24 for D <= 320 and the FP32 result is bit-identical).
+// so every partial sum stays below 2^24 for D <= 512 and the FP32 result is bit-identical).
 __device__ __forceinline__ int _dp4a_s8(int a, int b, int c) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
     return __dp4a(a, b, c);
@@ -709,15 +768,18 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_dp4a_kernel(
 ) {
     constexpr int NUM_WARPS = 8;
     constexpr int C = D_CONST / 64;
-    constexpr int SUBWARP = (D_CONST == 64 || D_CONST == 128) ? 4 : 8;
+    constexpr int SUBWARP = (D_CONST == 64 || D_CONST == 128) ? 4 : ((D_CONST == 512) ? 16 : 8);
     constexpr int SUBWARPS_PER_WARP = 32 / SUBWARP;
     constexpr int SUBWARPS_PER_CTA = NUM_WARPS * SUBWARPS_PER_WARP;
     constexpr int BLOCKS_PER_CTA = 64;
-    constexpr int ITERS_PER_SUBWARP = BLOCKS_PER_CTA / SUBWARPS_PER_CTA;  // 1 or 2
+    constexpr int ITERS_PER_SUBWARP = BLOCKS_PER_CTA / SUBWARPS_PER_CTA;  // 1, 2, or 4
     constexpr int NW = D_CONST / 8;                 // 32-bit INT4 words per block
-    constexpr int WORDS_PER_LANE = NW / SUBWARP;    // 2, 4, 3, 4, 5
+    constexpr int WORDS_PER_LANE = NW / SUBWARP;    // 2, 4, 3, 4, 5, 4
     constexpr bool STRIDED = (D_CONST == 192 || D_CONST == 320);
-    constexpr int Q_TILE = (D_CONST <= 128) ? 64 : 32;
+    constexpr int Q_TILE =
+        (D_CONST <= 128) ? 64 :
+        (D_CONST <= 320) ? 32 :
+                           16;
 
     const int64_t tile_start = static_cast<int64_t>(blockIdx.x) * BLOCKS_PER_CTA;
     const int64_t h_kv = static_cast<int64_t>(blockIdx.y);
@@ -883,7 +945,7 @@ __global__ __launch_bounds__(256, 4) void sphere_score_blocks_dp4a_kernel(
                 }
                 kw[0] = raw.x;
                 kw[1] = raw.y;
-            } else if constexpr (D_CONST == 128 || D_CONST == 256) {
+            } else if constexpr (D_CONST == 128 || D_CONST == 256 || D_CONST == 512) {
                 const uint8_t* p = p_blk + gl * 16;
                 uint4 raw;
                 if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
@@ -1016,6 +1078,8 @@ int launch_sphere_seal_blocks(
                 sphere_seal_blocks_kernel<T, 256><<<grid, block, 0, stream>>>(kp, signs_dev, out_packed_dev, out_scale_dev, radii_h, N, B, rope_dim); \
             } else if (D == 320) { \
                 sphere_seal_blocks_kernel<T, 320><<<grid, block, 0, stream>>>(kp, signs_dev, out_packed_dev, out_scale_dev, radii_h, N, B, rope_dim); \
+            } else if (D == 512) { \
+                sphere_seal_blocks_kernel<T, 512><<<grid, block, 0, stream>>>(kp, signs_dev, out_packed_dev, out_scale_dev, radii_h, N, B, rope_dim); \
             } else { \
                 return -3; \
             } \
@@ -1076,6 +1140,8 @@ int launch_sphere_seal_single_blocks(
                 sphere_seal_single_blocks_kernel<T, 256><<<grid, block, 0, stream>>>(kp, signs_dev, dst_packed_dev, dst_scale_dev, radii_h, row_ids_dev, blk_ids_dev, B_active, R, H_kv, M_max, B, rope_dim, row_is_i64, blk_is_i64, blk_per_head); \
             } else if (D == 320) { \
                 sphere_seal_single_blocks_kernel<T, 320><<<grid, block, 0, stream>>>(kp, signs_dev, dst_packed_dev, dst_scale_dev, radii_h, row_ids_dev, blk_ids_dev, B_active, R, H_kv, M_max, B, rope_dim, row_is_i64, blk_is_i64, blk_per_head); \
+            } else if (D == 512) { \
+                sphere_seal_single_blocks_kernel<T, 512><<<grid, block, 0, stream>>>(kp, signs_dev, dst_packed_dev, dst_scale_dev, radii_h, row_ids_dev, blk_ids_dev, B_active, R, H_kv, M_max, B, rope_dim, row_is_i64, blk_is_i64, blk_per_head); \
             } else { \
                 return -3; \
             } \
@@ -1147,6 +1213,8 @@ int launch_sphere_score_blocks(
                 sphere_score_blocks_kernel<QT, 256><<<grid, block, 0, stream>>>(qp, packed_dev, scale_dev, radii_h, signs_dev, row_ids_dev, num_valid_dev, out_scores_dev, B_batch, q_toks, H_q, H_kv, R, M_max, M_cap, rope_dim, fixed_num_valid, beta, row_is_i64, nv_is_i64); \
             } else if (D == 320) { \
                 sphere_score_blocks_kernel<QT, 320><<<grid, block, 0, stream>>>(qp, packed_dev, scale_dev, radii_h, signs_dev, row_ids_dev, num_valid_dev, out_scores_dev, B_batch, q_toks, H_q, H_kv, R, M_max, M_cap, rope_dim, fixed_num_valid, beta, row_is_i64, nv_is_i64); \
+            } else if (D == 512) { \
+                sphere_score_blocks_kernel<QT, 512><<<grid, block, 0, stream>>>(qp, packed_dev, scale_dev, radii_h, signs_dev, row_ids_dev, num_valid_dev, out_scores_dev, B_batch, q_toks, H_q, H_kv, R, M_max, M_cap, rope_dim, fixed_num_valid, beta, row_is_i64, nv_is_i64); \
             } else { \
                 return -3; \
             } \
@@ -1218,6 +1286,8 @@ int launch_sphere_score_blocks_dp4a(
                 sphere_score_blocks_dp4a_kernel<QT, 256><<<grid, block, 0, stream>>>(qp, packed_dev, scale_dev, radii_h, signs_dev, row_ids_dev, num_valid_dev, out_scores_dev, B_batch, q_toks, H_q, H_kv, R, M_max, M_cap, rope_dim, fixed_num_valid, beta, row_is_i64, nv_is_i64); \
             } else if (D == 320) { \
                 sphere_score_blocks_dp4a_kernel<QT, 320><<<grid, block, 0, stream>>>(qp, packed_dev, scale_dev, radii_h, signs_dev, row_ids_dev, num_valid_dev, out_scores_dev, B_batch, q_toks, H_q, H_kv, R, M_max, M_cap, rope_dim, fixed_num_valid, beta, row_is_i64, nv_is_i64); \
+            } else if (D == 512) { \
+                sphere_score_blocks_dp4a_kernel<QT, 512><<<grid, block, 0, stream>>>(qp, packed_dev, scale_dev, radii_h, signs_dev, row_ids_dev, num_valid_dev, out_scores_dev, B_batch, q_toks, H_q, H_kv, R, M_max, M_cap, rope_dim, fixed_num_valid, beta, row_is_i64, nv_is_i64); \
             } else { \
                 return -3; \
             } \

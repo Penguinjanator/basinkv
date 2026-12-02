@@ -96,6 +96,18 @@ vllm serve Qwen/Qwen3-8B --no-enable-prefix-caching --kv-transfer-config '{
 
 ---
 
+## Supported Model Architectures
+
+| Model family | Examples | `llama.cpp` | `SGLang` | `vLLM V1` |
+|---|---|---|---|---|
+| **Dense GQA / MHA** (`D in {64..512}`) | `Qwen3-8B`, `Llama-3.1/3.3`, `Mistral`, `Phi-4` | Yes | Yes | Yes |
+| **Recurrent + Full-Attn Hybrids** | `Qwen3.5/3.6/3.8` (GDN), `Granite-4.0-H`, `Nemotron-H`, `Jamba`, `Falcon-H1` | Yes | Yes | Planned (HMA) |
+| **SWA + Full-Attn Hybrids (`D <= 512`)** | `Gemma 4 31B / 26B-A4B` (`D = 512`, `scaling = 1.0`), `Gemma 2/3` (`logit_cap`), `gpt-oss 20B/120B` (`sinks`) | Yes | Yes (`cache_mode = "off"`) | Planned (HMA) |
+| **Looped ShortConv + SWA + Rel-Bias** | `Inkling 2 Mini` (`D = 128`, `rel_extent = 1024`, auto `local_blocks >= 65`) | Yes | Yes (`cache_mode = "off"`) | Planned |
+| **Shared-KV (`num_kv_shared_layers > 0`) & MLA** | `Gemma 4 E2B/E4B`, `DeepSeek-V3/R1`, `GLM-5`, `Kimi K2` | Rejected cleanly | Rejected cleanly | Rejected cleanly |
+
+---
+
 ## Benchmarks
 
 | Engine & workload | Hardware | Stock baseline | **BasinKV** | Quality check |

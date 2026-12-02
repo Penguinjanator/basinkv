@@ -30,11 +30,17 @@
 //
 //   3) GQA Attention Mask for `ggml_flash_attn_ext`:
 //      - `ggml_flash_attn_ext` indexes the mask head dimension as `iq2 % mask->ne[2]`
-//        (NOT `iq2 / G`). Therefore, per-head sparse masks MUST expand KV heads to
-//        `H_q` query heads:
+//        (NOT `iq2 / G`).
+//      - By default (when `layer_retrieval_head_masks` is empty), all KV heads share
+//        identical slot occupancy (`gpu_to_cpu[h, s] >= 0`), so the mask is emitted as
+//        a shared single-head tensor:
+//          mask_ne = [W * B, mask_n_q_pad, 1, 1]     (GGML_TYPE_F16)
+//        which enables `gqa_opt_applies == true` (required for D=512 MMA FlashAttention)
+//        and `ggml_flash_attn_ext_add_indexed_bias` (Inkling 2 relative bias).
+//      - When per-head `layer_retrieval_head_masks` is active (non-empty), KV heads may
+//        have different slot occupancy (retrieval vs local-only), so the mask expands to:
 //          mask_ne = [W * B, mask_n_q_pad, H_q, 1]   (GGML_TYPE_F16)
-//        where query head `iq` copies KV head `iq / (H_q / H_kv)`, replicated
-//        across `mask_n_q_pad` rows (set `mask_n_q_pad = GGML_KQ_MASK_PAD` or 1).
+//        where query head `iq` copies KV head `iq / (H_q / H_kv)`.
 //      - Choose `W * B` as a multiple of 256 (e.g. `W = 128, B = 16 -> 2048`) to
 //        match `ggml_flash_attn_ext` CUDA tile alignment with zero extra padding.
 //
@@ -48,7 +54,7 @@
 //      - `idx_k_min_scale`, `idx_k_max_scale` : float  [H_kv, M]
 //      - Strict outward rounding with 1-ULP guard:
 //          q_min * s_min <= k_min  and  q_max * s_max >= k_max  (exact IEEE-754)
-//   2) `OasisIndexMode::SPHERE_INT4` (3.82x smaller index, D in {64, 128, 192, 256, 320}):
+//   2) `OasisIndexMode::SPHERE_INT4` (3.82x smaller index, D in {64, 128, 192, 256, 320, 512}):
 //      - `sphere_packed` : uint8_t [H_kv, M, D/2]  (pairs of signed INT4 in [-7, 7], nibble + 8)
 //      - `sphere_scale`  : float   [H_kv, M]       (FP32 scale >= 1e-30)
 //      - `sphere_radii`  : __half  [H_kv, M, 2]    (FP16 Euclidean (r_rope, r_nope) radii)
@@ -143,7 +149,7 @@ struct OasisGgmlConfig {
     int32_t n_full_layers  = 10;      // Full-attention layers only (GDN/SWA/Conv stay native)
     int32_t n_head_q       = 16;      // Query heads H_q (must be divisible by n_head_kv)
     int32_t n_head_kv      = 2;       // KV heads H_kv
-    int32_t head_dim       = 256;     // Head dimension D (SphereIndex: {64, 128, 192, 256, 320})
+    int32_t head_dim       = 256;     // Head dimension D (SphereIndex/WHT-INT4: {64, 128, 192, 256, 320, 512})
     int32_t block_size     = 16;      // Logical block size B (tokens per block)
     int32_t sink_blocks    = 4;       // Always-resident sink blocks [0, sink_blocks)
     int32_t sparse_blocks  = 112;     // Dynamic retrieved sparse slots per head (<= 2048)
@@ -163,18 +169,26 @@ struct OasisGgmlConfig {
     // to eligible successor `b + 1` (1 ULP below `b`) during lookahead selection.
     bool               successor_cofetch = true;
     int32_t device_id      = 0;       // CUDA device index
-    bool    enable_mask    = true;    // Maintain FP16 [W*B, mask_n_q_pad, H_q, 1] attention mask
+    bool    enable_mask    = true;    // Maintain FP16 [W*B, mask_n_q_pad, mask_heads, 1] attention mask
     int32_t mask_n_q_pad   = 1;       // Mask ne[1] rows (1 for single-token decode — avoids 64x padding waste)
+    int32_t n_relative_extent = 0;    // Optional indexed relative-position bias extent (e.g. 1024 for Inkling 2; 0 = disabled)
 
     // Optional 2-group head-aware W_h (local-only ring skip):
-    // - `layer_retrieval_head_masks`: empty => ~0ULL (all KV heads retrieval, 100% default behavior).
+    // - `layer_retrieval_head_masks`: empty => ~0ULL (all KV heads retrieval, 100% default behavior, shared ne[2]=1 mask).
     //   When non-empty, length must equal `n_full_layers`; bit `h` = 1 marks KV head `h` as retrieval,
-    //   bit `h` = 0 marks KV head `h` as local-only (skips index scoring, Top-K eviction, host gather & decode offload).
+    //   bit `h` = 0 marks KV head `h` as local-only (skips index scoring, Top-K eviction, host gather & decode offload;
+    //   uses per-head ne[2]=H_q mask).
     // - `local_only_window`: token ring budget for local-only heads (0 = use `local_blocks * block_size`).
     std::vector<uint64_t> layer_retrieval_head_masks;
     int32_t               local_only_window = 0;
 
     // Derived geometry helpers
+    bool has_per_head_mask() const noexcept {
+        return !layer_retrieval_head_masks.empty();
+    }
+    int32_t mask_head_count() const noexcept {
+        return has_per_head_mask() ? n_head_q : 1;
+    }
     int32_t resident_blocks() const noexcept {
         return sink_blocks + sparse_blocks + local_blocks;
     }
@@ -199,7 +213,12 @@ struct OasisGgmlConfig {
         return resident_blocks() * block_size;
     }
     int32_t max_blocks() const noexcept {
-        return (block_size > 0) ? ((max_seq_len + block_size - 1) / block_size) : 0;
+        if (block_size <= 0 || max_seq_len <= 0) {
+            return 0;
+        }
+        const int64_t blks = (static_cast<int64_t>(max_seq_len) + static_cast<int64_t>(block_size) - 1LL) /
+                             static_cast<int64_t>(block_size);
+        return (blks > INT32_MAX) ? INT32_MAX : static_cast<int32_t>(blks);
     }
     int32_t gqa_group_size() const noexcept {
         return (n_head_kv > 0) ? (n_head_q / n_head_kv) : 0;
@@ -239,15 +258,18 @@ struct OasisGgmlConfig {
 // Descriptor exposing the hot KV slab & GQA mask pointers with ggml-compatible
 // dimensions and byte strides so llama.cpp can wrap them via zero-copy views.
 struct OasisGgmlHotKvView {
-    void*   k_data         = nullptr;  // GPU device pointer (F16 or BF16)
-    void*   v_data         = nullptr;  // GPU device pointer (F16 or BF16)
-    void*   mask_f16_data  = nullptr;  // Optional GPU FP16 mask: ne = [W*B, mask_n_q_pad, H_q, 1]
-    int64_t ne[4]          = {0, 0, 0, 1};  // ggml_flash_attn_ext KV shape: [D, W*B, H_kv, 1]
-    size_t  nb[4]          = {0, 0, 0, 0};  // ggml_flash_attn_ext KV byte strides
-    int64_t mask_ne[4]     = {0, 0, 0, 1};  // ggml_flash_attn_ext mask shape: [W*B, mask_n_q_pad, H_q, 1]
-    size_t  mask_nb[4]     = {0, 0, 0, 0};  // ggml_flash_attn_ext mask byte strides
-    int32_t logical_seq_len = 0;            // Logical sequence length in host + hot tiers
-    int32_t hot_kv_len      = 0;            // Fixed slab capacity W * B
+    void*    k_data         = nullptr;  // GPU device pointer (F16 or BF16)
+    void*    v_data         = nullptr;  // GPU device pointer (F16 or BF16)
+    void*    mask_f16_data  = nullptr;  // Optional GPU FP16 mask: ne = [W*B, mask_n_q_pad, mask_heads, 1]
+    int32_t* rel_pos_data   = nullptr;  // Optional GPU I32 relative-pos indices: ne = [W*B, 1, 1, 1] (when n_relative_extent > 0)
+    int64_t  ne[4]          = {0, 0, 0, 1};  // ggml_flash_attn_ext KV shape: [D, W*B, H_kv, 1]
+    size_t   nb[4]          = {0, 0, 0, 0};  // ggml_flash_attn_ext KV byte strides
+    int64_t  mask_ne[4]     = {0, 0, 0, 1};  // ggml_flash_attn_ext mask shape: [W*B, mask_n_q_pad, mask_heads, 1]
+    size_t   mask_nb[4]     = {0, 0, 0, 0};  // ggml_flash_attn_ext mask byte strides
+    int64_t  rel_pos_ne[4]  = {0, 0, 0, 1};  // ggml_flash_attn_ext indexed-bias shape: [W*B, 1, 1, 1]
+    size_t   rel_pos_nb[4]  = {0, 0, 0, 0};  // ggml_flash_attn_ext indexed-bias byte strides
+    int32_t  logical_seq_len = 0;            // Logical sequence length in host + hot tiers
+    int32_t  hot_kv_len      = 0;            // Fixed slab capacity W * B
     OasisGgmlDType  dtype   = OasisGgmlDType::F16;
     OasisGgmlLayout layout  = OasisGgmlLayout::GGML_HND;
 };
@@ -262,9 +284,10 @@ struct OasisGgmlMemoryFootprint {
 
 struct OasisGgmlLayerState {
     // Fixed-shape GPU hot KV slab
-    void* hot_k         = nullptr;  // (H_kv, W, B, D) or (W, B, H_kv, D)
-    void* hot_v         = nullptr;
-    void* attn_mask_f16 = nullptr;  // __half [H_q, mask_n_q_pad, W * B] <=> ggml [W*B, mask_n_q_pad, H_q, 1]
+    void*    hot_k         = nullptr;  // (H_kv, W, B, D) or (W, B, H_kv, D)
+    void*    hot_v         = nullptr;
+    void*    attn_mask_f16 = nullptr;  // __half [mask_heads, mask_n_q_pad, W * B] <=> ggml [W*B, mask_n_q_pad, mask_heads, 1]
+    int32_t* hot_rel_pos   = nullptr;  // int32_t [W * B] <=> ggml [W*B, 1] (allocated when n_relative_extent > 0)
 
     // Pinned host INT8 KV tier (host pointers + UVA mapped device pointers)
     int8_t* host_k_i8        = nullptr;  // [H_kv, M, B, D]

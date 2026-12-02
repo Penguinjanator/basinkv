@@ -32,6 +32,7 @@ from __future__ import annotations
 from collections import deque
 import ctypes
 import json
+import math
 import os
 import time
 from typing import Any, Sequence
@@ -59,10 +60,18 @@ from oasiskv.sphere_index_cuda import (
 
 try:  # pragma: no cover - inherit real SGLang bases when installed
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator as _AllocatorBase
+    from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator as _SglangPagedAllocator
+    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator as _SWAAllocatorBase
+    from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator as _SglangTokenAllocator
     from sglang.srt.mem_cache.memory_pool import KVCache as _KVCacheBase
+    _HAS_SGLANG_SWA_ALLOC = True
 except ImportError:
     _AllocatorBase = object  # type: ignore[misc,assignment]
+    _SWAAllocatorBase = object  # type: ignore[misc,assignment]
+    _SglangPagedAllocator = None  # type: ignore[misc,assignment]
+    _SglangTokenAllocator = None  # type: ignore[misc,assignment]
     _KVCacheBase = object  # type: ignore[misc,assignment]
+    _HAS_SGLANG_SWA_ALLOC = False
 
 PAD_PAGE = 0
 
@@ -465,6 +474,19 @@ def oasiskv_spec_reserved_bytes(
     return draft_pool_bytes + verify_scratch_bytes, draft_logical_tokens, verify_scratch_bytes
 
 
+def min_local_blocks_for_rel_extent(rel_extent: int, block_size: int) -> int:
+    """Minimum local_blocks so every token with `dist < rel_extent` stays in the local ring.
+
+    At a block boundary (`q_pos % B == 0`), the open block holds only 1 token and `L - 1` prior
+    full blocks hold `(L - 1) * B` tokens, so the newest evicted block has minimum distance
+    `(L - 1) * B + 1`. Requiring `(L - 1) * B + 1 >= rel_extent` gives
+    `L >= ceil((rel_extent - 1) / B) + 1`.
+    """
+    if rel_extent <= 0:
+        return 0
+    return math.ceil((int(rel_extent) - 1) / int(block_size)) + 1
+
+
 def build_oasiskv_pool(
     *,
     max_total_num_tokens: int,
@@ -479,6 +501,7 @@ def build_oasiskv_pool(
     num_rows: int,
     device: torch.device | str,
     config_json: str | None,
+    rel_extent: int = 0,
 ) -> "OasisMHATokenToKVPool":
     """SGLang glue: `--oasiskv-config` JSON + model geometry -> pool.
 
@@ -490,6 +513,7 @@ def build_oasiskv_pool(
         "resident_tokens",
         "sink_blocks",
         "local_blocks",
+        "rel_extent",
         "transfer_cap_c",
         "pcie_quant",
         "index_quant",
@@ -584,6 +608,24 @@ def build_oasiskv_pool(
                     host_ram_gb = max(1.0, round(0.40 * (_phys_bytes / (1024 ** 3)), 2))
             except (AttributeError, ValueError, OSError):
                 pass
+    eff_rel_extent = max(int(rel_extent or 0), int(extra.pop("rel_extent", 0) or 0))
+    if eff_rel_extent > 0:
+        min_local = min_local_blocks_for_rel_extent(eff_rel_extent, page_size)
+        eff_local = max(int(extra.get("local_blocks", 8)), min_local)
+        extra["local_blocks"] = eff_local
+        eff_sink = int(extra.get("sink_blocks", 4))
+        if "resident_tokens" not in extra:
+            default_res_blocks = 2048 // page_size
+            if default_res_blocks <= eff_sink + eff_local:
+                extra["resident_tokens"] = (eff_sink + eff_local + max(16, eff_local)) * page_size
+        else:
+            req_res_tokens = int(extra["resident_tokens"])
+            if req_res_tokens // page_size <= eff_sink + eff_local:
+                raise ValueError(
+                    f"rel_extent={eff_rel_extent} requires local_blocks >= {min_local}; "
+                    f"resident_tokens={req_res_tokens} (blocks={req_res_tokens // page_size}) "
+                    f"must exceed sink_blocks ({eff_sink}) + local_blocks ({eff_local})."
+                )
     max_seq = -(-max_context_len // page_size) * page_size
     cfg = OasisConfig(
         num_layers=num_layers, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
@@ -599,6 +641,7 @@ def build_oasiskv_pool(
         host_chunk_blocks=host_chunk_blocks,
         host_ram_gb=host_ram_gb,
         max_host_slabs=max_host_slabs,
+        rel_extent=eff_rel_extent,
     )
     pool.sparse_prefill_cfg = sparse_prefill_cfg
     return pool
@@ -623,7 +666,17 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         host_ram_gb: float | None = None,
         max_host_slabs: int | None = None,
         slabs_per_superblock: int = 32,
+        rel_extent: int = 0,
     ) -> None:
+        if rel_extent < 0:
+            raise ValueError(f"rel_extent must be non-negative, got {rel_extent}")
+        if rel_extent > 0:
+            min_local = min_local_blocks_for_rel_extent(rel_extent, cfg.block_size)
+            if cfg.local_blocks < min_local:
+                raise ValueError(
+                    f"rel_extent={rel_extent} requires local_blocks >= {min_local} "
+                    f"(ceil(({rel_extent} - 1) / {cfg.block_size}) + 1), got {cfg.local_blocks}"
+                )
         if num_pages < cfg.resident_blocks:
             raise ValueError(f"num_pages ({num_pages}) must hold at least one request (W={cfg.resident_blocks})")
         if cfg.streaming_prefill and num_pages < cfg.batch_size * cfg.resident_blocks:
@@ -653,6 +706,7 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         self.requires_physical_write_loc = False
         self.logical_size = cfg.batch_size * cfg.max_seq_len
         # SGLang KVCache base-class surface attributes
+        self.rel_extent: int = int(rel_extent)
         self.layer_shard_enabled = False
         self.post_capture_active = False
         self.rows_are_dcp_collapsed = False
@@ -925,6 +979,11 @@ class OasisMHATokenToKVPool(_KVCacheBase):
         k_bytes = sum(t.numel() * t.element_size() for t in self.k_buffer)
         v_bytes = sum(t.numel() * t.element_size() for t in self.v_buffer)
         return k_bytes, v_bytes
+
+    @property
+    def post_capture_backed_bytes(self) -> int:
+        k_bytes, v_bytes = self.get_kv_size_bytes()
+        return k_bytes + v_bytes
 
     @property
     def index_bytes(self) -> int:
@@ -3610,7 +3669,9 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
         # Streaming prefill: first logical page of a fresh request (p == 0) -> its W reserved GPU pages.
         self._streaming_reserved_phys: dict[int, list[int]] = {}
         self.clear()
-        kvcache.register_mapping(self.logical_to_phys_page)
+        oasis_pool.register_mapping(self.logical_to_phys_page)
+        if kvcache is not oasis_pool and not hasattr(kvcache, "swa_kv_pool") and hasattr(kvcache, "register_mapping"):
+            kvcache.register_mapping(self.logical_to_phys_page)
         oasis_pool.set_decode_consume_callback(self._on_decode_chunks_consumed)
 
     def _on_decode_chunks_consumed(self, n_chunks: int) -> None:
@@ -3770,8 +3831,10 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
         last_loc: torch.Tensor,
         extend_num_tokens: int,
         consumer: Any = None,
+        num_new_pages: int | None = None,
     ) -> torch.Tensor | None:
         """Paged extend allocation (SGLang signature). Returns logical token locs or None."""
+        del num_new_pages
         B = self.page_size
         W = self._oasis_pool.cfg.resident_blocks
         pre = [int(x) for x in prefix_lens_cpu.tolist()]
@@ -4053,6 +4116,10 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
             return
         self._free_now(free_index)
 
+    def free_segment(self, free_index: torch.Tensor, *, start_pos: int = 0) -> None:
+        del start_pos
+        self.free(free_index)
+
     def _free_now(self, free_index: torch.Tensor) -> None:
         lpages = torch.unique(free_index.to(torch.int64) // self.page_size)
         lpages = lpages[lpages > 0]
@@ -4085,3 +4152,579 @@ class OasisTokenToKVPoolAllocator(_AllocatorBase):
                     self._oasis_pool._unreserve_decode_slabs(removed * self._oasis_pool.layer_num)
         assert not (set(pages) & set(self.free_logical_pages)), "double free of logical page"
         self.free_logical_pages.extend(pages)
+
+
+class _SimplePagedSWAAllocator(_AllocatorBase):
+    """Minimal page-granular SWA allocator fallback when SGLang's paged allocator is not installed."""
+
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        device: torch.device | str,
+        kvcache: Any = None,
+    ) -> None:
+        self.size = int(size)
+        self.page_size = int(page_size)
+        self.dtype = dtype
+        self.device = torch.device(device)
+        self._kvcache = kvcache
+        self.debug_mode = False
+        self.num_pages = self.size // self.page_size
+        self.clear()
+
+    def clear(self) -> None:
+        self.free_pages_list: list[int] = list(range(1, self.num_pages + 1))
+
+    def available_size(self) -> int:
+        return len(self.free_pages_list) * self.page_size
+
+    def _take(self, n: int) -> list[int]:
+        out = self.free_pages_list[:n]
+        del self.free_pages_list[:n]
+        return out
+
+    def alloc(self, need_size: int) -> torch.Tensor | None:
+        if need_size <= 0:
+            return torch.empty((0,), dtype=torch.int64, device=self.device)
+        B = self.page_size
+        n_pages = (need_size + B - 1) // B
+        if n_pages > len(self.free_pages_list):
+            return None
+        pages = self._take(n_pages)
+        out = [p * B + off for p in pages for off in range(B)][:need_size]
+        return torch.tensor(out, dtype=torch.int64, device=self.device)
+
+    def alloc_extend(
+        self,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+        extend_num_tokens: int,
+        num_new_pages: int | None = None,
+    ) -> torch.Tensor | None:
+        del prefix_lens, seq_lens, num_new_pages
+        B = self.page_size
+        pre = [int(x) for x in prefix_lens_cpu.tolist()]
+        seq = [int(x) for x in seq_lens_cpu.tolist()]
+        last = [int(x) for x in last_loc.cpu().tolist()]
+        new_pages = [(s + B - 1) // B - (p + B - 1) // B for p, s in zip(pre, seq)]
+        need = sum(new_pages)
+        if need > len(self.free_pages_list):
+            return None
+        out: list[int] = []
+        for p, s, ll, n_new in zip(pre, seq, last, new_pages):
+            pages = self._take(n_new)
+            it = iter(pages)
+            cur = ll // B if p % B else None
+            for pos in range(p, s):
+                if pos % B == 0:
+                    cur = next(it)
+                out.append(cur * B + pos % B)
+        assert len(out) == extend_num_tokens, (len(out), extend_num_tokens)
+        return torch.tensor(out, dtype=torch.int64, device=self.device)
+
+    def alloc_decode(
+        self,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+    ) -> torch.Tensor | None:
+        del seq_lens
+        B = self.page_size
+        seq = [int(x) for x in seq_lens_cpu.tolist()]
+        last = [int(x) for x in last_loc.cpu().tolist()]
+        need = sum(1 for s in seq if (s - 1) % B == 0)
+        if need > len(self.free_pages_list):
+            return None
+        out: list[int] = []
+        for s, ll in zip(seq, last):
+            if (s - 1) % B == 0:
+                p = self._take(1)[0]
+                out.append(p * B)
+            else:
+                out.append(ll + 1)
+        return torch.tensor(out, dtype=torch.int64, device=self.device)
+
+    def free(self, free_index: torch.Tensor) -> None:
+        if free_index.numel() == 0:
+            return
+        pages = torch.unique(free_index.to(torch.int64) // self.page_size)
+        pages = pages[pages > 0]
+        self.free_page_ids(pages)
+
+    def free_page_ids(self, page_ids: torch.Tensor) -> None:
+        if page_ids.numel() == 0:
+            return
+        pids = [int(p) for p in torch.unique(page_ids.to(torch.int64)).tolist() if int(p) > 0]
+        if not pids:
+            return
+        assert not (set(pids) & set(self.free_pages_list)), "double free of SWA page"
+        self.free_pages_list.extend(pids)
+
+
+class OasisSWATokenToKVPoolAllocator(_SWAAllocatorBase):
+    """Hybrid SWA + OasisKV allocator wrapping `OasisTokenToKVPoolAllocator` (full) + native SWA allocator.
+
+    Inherits from `SWATokenToKVPoolAllocator` when SGLang is installed so upstream SWA helpers
+    (`SWAPrefillBudget`, `is_swa_req_ring`, `id_spaces`, `window_pool_names`) work transparently,
+    while providing a complete standalone fallback for CPU unit tests.
+    """
+
+    _swa_req_ring = False
+
+    def __init__(
+        self,
+        size: int,
+        size_swa: int,
+        page_size: int,
+        dtype: torch.dtype,
+        device: torch.device | str,
+        kvcache: Any,
+        need_sort: bool = False,
+        req_to_token_pool: Any = None,
+        *,
+        swa_attn_allocator: Any = None,
+    ) -> None:
+        full_kv_pool = getattr(kvcache, "full_kv_pool", None)
+        if full_kv_pool is None or not getattr(full_kv_pool, "is_oasiskv", False):
+            raise TypeError(
+                "OasisSWATokenToKVPoolAllocator requires a SWAKVPool whose full_kv_pool is an OasisMHATokenToKVPool"
+            )
+        swa_kv_pool = getattr(kvcache, "swa_kv_pool", None)
+        self._kvcache = kvcache
+        self._oasis_pool: OasisMHATokenToKVPool = full_kv_pool
+        self.dtype = dtype
+        self.device = torch.device(device)
+        self.page_size = int(page_size)
+        self.need_sort = bool(need_sort)
+        self.is_oasiskv = True
+        self.hands_out_virtual_ids = False
+        self.supports_fused_decode_write = False
+        self.free_pages = None
+        self.release_pages = None
+        self.free_group = None
+        self.swa_free_group: list[torch.Tensor] = []
+        self.swa_page_ids_group: list[torch.Tensor] = []
+        self._free_group_depth = 0
+
+        self.full_attn_allocator = OasisTokenToKVPoolAllocator(int(size), kvcache=full_kv_pool)
+        self._size_full = self.full_attn_allocator.size
+        self._size_swa = int(size_swa)
+
+        if swa_attn_allocator is not None:
+            self.swa_attn_allocator = swa_attn_allocator
+        elif _HAS_SGLANG_SWA_ALLOC:
+            if self.page_size == 1:
+                self.swa_attn_allocator = _SglangTokenAllocator(
+                    int(size_swa),
+                    dtype,
+                    str(device),
+                    swa_kv_pool,
+                    need_sort,
+                )
+            else:
+                from sglang.srt.platforms import current_platform
+
+                paged_cls = current_platform.get_paged_allocator_cls() or _SglangPagedAllocator
+                self.swa_attn_allocator = paged_cls(
+                    int(size_swa),
+                    self.page_size,
+                    dtype,
+                    str(device),
+                    swa_kv_pool,
+                    need_sort,
+                )
+        else:
+            self.swa_attn_allocator = _SimplePagedSWAAllocator(
+                int(size_swa),
+                self.page_size,
+                dtype,
+                self.device,
+                swa_kv_pool,
+            )
+
+        # Covers full logical IDs 0 .. _size_full + page_size - 1, plus trailing -1 sentinel.
+        self.full_to_swa_index_mapping = torch.cat(
+            [
+                torch.zeros(
+                    self._size_full + self.page_size,
+                    dtype=torch.int64,
+                    device=self.device,
+                ),
+                torch.tensor([-1], dtype=torch.int64, device=self.device),
+            ]
+        )
+
+        ring_size = getattr(kvcache, "swa_req_ring_size", None)
+        self._swa_req_ring = ring_size is not None
+        self._req_to_token_pool = req_to_token_pool
+        if self._swa_req_ring:
+            assert req_to_token_pool is not None, (
+                "per-request SWA ring: capacity is counted in req slots"
+            )
+            self._swa_ring_cost = ((int(ring_size) + self.page_size - 1) // self.page_size) * self.page_size
+            self._size_swa = req_to_token_pool.available_size() * self._swa_ring_cost
+        else:
+            self._swa_ring_cost = 0
+
+        self.clear()
+        self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+
+    @property
+    def has_window_pool(self) -> bool:
+        return True
+
+    @property
+    def swa_req_ring(self) -> bool:
+        return self._swa_req_ring
+
+    @property
+    def swa_ring_cost_tokens(self) -> int:
+        return self._swa_ring_cost
+
+    @property
+    def size(self) -> int:
+        return min(self.size_full, self._size_swa)
+
+    @property
+    def size_full(self) -> int:
+        return self.full_attn_allocator.size_full
+
+    @property
+    def size_swa(self) -> int:
+        return self._size_swa
+
+    def get_kvcache(self) -> Any:
+        return self._kvcache
+
+    def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
+        return self._kvcache.translate_loc_from_full_to_swa(kv_indices)
+
+    def set_full_to_swa_mapping(self, full_indices: torch.Tensor, swa_indices: torch.Tensor) -> None:
+        if full_indices.numel() == 0:
+            return
+        assert full_indices.numel() == swa_indices.numel()
+        self.full_to_swa_index_mapping[full_indices.to(torch.int64)] = swa_indices.to(
+            self.full_to_swa_index_mapping.dtype
+        )
+
+    def clear_full_to_swa_mapping(self, full_indices: torch.Tensor) -> None:
+        if full_indices.numel() == 0:
+            return
+        self.full_to_swa_index_mapping.index_fill_(0, full_indices.to(torch.int64), 0)
+
+    def full_available_size(self) -> int:
+        return self.full_attn_allocator.available_size()
+
+    def swa_available_size(self) -> int:
+        if self._swa_req_ring:
+            return self._req_to_token_pool.available_size() * self._swa_ring_cost
+        return self.swa_attn_allocator.available_size()
+
+    def owner_available_size(self) -> int:
+        return self.full_available_size()
+
+    def available_size(self) -> int:
+        if self._swa_req_ring:
+            return self.full_attn_allocator.available_size()
+        return min(
+            self.full_attn_allocator.available_size(),
+            self.swa_attn_allocator.available_size(),
+        )
+
+    def conserve_available_size(self) -> int:
+        return self.full_attn_allocator.conserve_available_size()
+
+    def new_pages_available(self, num_full_pages: int, num_swa_pages: int) -> bool:
+        full_ok = num_full_pages <= self.full_attn_allocator.available_size() // self.page_size
+        if self._swa_req_ring:
+            return full_ok
+        return full_ok and (num_swa_pages <= self.swa_attn_allocator.available_size() // self.page_size)
+
+    def alloc(self, need_size: int) -> torch.Tensor | None:
+        alloc_full = self.full_attn_allocator.alloc(need_size)
+        if alloc_full is None:
+            return None
+        if self._swa_req_ring:
+            return alloc_full
+        alloc_swa = self.swa_attn_allocator.alloc(need_size)
+        if alloc_swa is None:
+            self.full_attn_allocator.free(alloc_full)
+            return None
+        self.set_full_to_swa_mapping(alloc_full, alloc_swa)
+        return alloc_full
+
+    def _rollback_full_alloc(self, alloc_full: torch.Tensor) -> None:
+        """Roll back ONLY newly allocated full pages/slots from a failed hybrid alloc call.
+
+        When `page_size > 1`, continuation tokens on pre-existing live pages have `loc % B != 0`,
+        while every newly allocated logical page begins at `loc % B == 0`. Freeing only those
+        newly allocated page heads leaves all pre-existing live pages and mappings intact.
+        """
+        if alloc_full.numel() == 0:
+            return
+        B = self.page_size
+        if B == 1:
+            self.full_attn_allocator.free(alloc_full)
+            return
+        new_page_heads = alloc_full[(alloc_full.to(torch.int64) % B) == 0]
+        if new_page_heads.numel() > 0:
+            self.full_attn_allocator.free(new_page_heads)
+
+    def alloc_extend(
+        self,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+        extend_num_tokens: int,
+        consumer: Any = None,
+    ) -> torch.Tensor | None:
+        if self._swa_req_ring:
+            return self.full_attn_allocator.alloc_extend(
+                prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc, extend_num_tokens, consumer=consumer
+            )
+        B = self.page_size
+        pre = [int(x) for x in prefix_lens_cpu.tolist()]
+        seq = [int(x) for x in seq_lens_cpu.tolist()]
+        num_new_pages = sum((s + B - 1) // B - (p + B - 1) // B for p, s in zip(pre, seq))
+        if num_new_pages > self.swa_attn_allocator.available_size() // B:
+            return None
+        swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        alloc_full = self.full_attn_allocator.alloc_extend(
+            prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc, extend_num_tokens, consumer=consumer
+        )
+        if alloc_full is None:
+            return None
+        if self.page_size == 1:
+            alloc_swa = self.swa_attn_allocator.alloc(extend_num_tokens)
+        else:
+            try:
+                alloc_swa = self.swa_attn_allocator.alloc_extend(
+                    prefix_lens,
+                    prefix_lens_cpu,
+                    seq_lens,
+                    seq_lens_cpu,
+                    swa_last_loc,
+                    extend_num_tokens,
+                    num_new_pages=num_new_pages,
+                )
+            except TypeError:
+                alloc_swa = self.swa_attn_allocator.alloc_extend(
+                    prefix_lens,
+                    prefix_lens_cpu,
+                    seq_lens,
+                    seq_lens_cpu,
+                    swa_last_loc,
+                    extend_num_tokens,
+                )
+        if alloc_swa is None:
+            self._rollback_full_alloc(alloc_full)
+            return None
+        self.set_full_to_swa_mapping(alloc_full, alloc_swa)
+        return alloc_full
+
+    def alloc_decode(
+        self,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor | None,
+        req_to_token_write: Any = None,
+    ) -> torch.Tensor | None:
+        del req_to_token_write
+        if last_loc is None:
+            raise ValueError("OasisSWATokenToKVPoolAllocator.alloc_decode requires last_loc")
+        if self._swa_req_ring:
+            return self.full_attn_allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        B = self.page_size
+        seq = [int(x) for x in seq_lens_cpu.tolist()]
+        num_new_swa_pages = len(seq) if B == 1 else sum(1 for s in seq if (s - 1) % B == 0)
+        if num_new_swa_pages > self.swa_attn_allocator.available_size() // B:
+            return None
+        swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        alloc_full = self.full_attn_allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        if alloc_full is None:
+            return None
+        if self.page_size == 1:
+            alloc_swa = self.swa_attn_allocator.alloc(int(alloc_full.numel()))
+        else:
+            alloc_swa = self.swa_attn_allocator.alloc_decode(seq_lens, seq_lens_cpu, swa_last_loc)
+        if alloc_swa is None:
+            self._rollback_full_alloc(alloc_full)
+            return None
+        self.set_full_to_swa_mapping(alloc_full, alloc_swa)
+        return alloc_full
+
+    def alloc_logical_only(
+        self,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+        extend_num_tokens: int,
+    ) -> torch.Tensor | None:
+        """Reserve logical full-layer slots (zero OasisKV staging pages) + peer SWA slots for spec decode."""
+        if self._swa_req_ring:
+            return self.full_attn_allocator.alloc_logical_only(
+                prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc, extend_num_tokens
+            )
+        B = self.page_size
+        pre = [int(x) for x in prefix_lens_cpu.tolist()]
+        seq = [int(x) for x in seq_lens_cpu.tolist()]
+        num_new_pages = sum((s + B - 1) // B - (p + B - 1) // B for p, s in zip(pre, seq))
+        if num_new_pages > self.swa_attn_allocator.available_size() // B:
+            return None
+        swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        alloc_full = self.full_attn_allocator.alloc_logical_only(
+            prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc, extend_num_tokens
+        )
+        if alloc_full is None:
+            return None
+        if self.page_size == 1:
+            alloc_swa = self.swa_attn_allocator.alloc(extend_num_tokens)
+        else:
+            try:
+                alloc_swa = self.swa_attn_allocator.alloc_extend(
+                    prefix_lens,
+                    prefix_lens_cpu,
+                    seq_lens,
+                    seq_lens_cpu,
+                    swa_last_loc,
+                    extend_num_tokens,
+                    num_new_pages=num_new_pages,
+                )
+            except TypeError:
+                alloc_swa = self.swa_attn_allocator.alloc_extend(
+                    prefix_lens,
+                    prefix_lens_cpu,
+                    seq_lens,
+                    seq_lens_cpu,
+                    swa_last_loc,
+                    extend_num_tokens,
+                )
+        if alloc_swa is None:
+            self._rollback_full_alloc(alloc_full)
+            return None
+        self.set_full_to_swa_mapping(alloc_full, alloc_swa)
+        return alloc_full
+
+    def _expand_pages(self, indices: torch.Tensor) -> torch.Tensor:
+        base = (indices.to(torch.int64) // self.page_size) * self.page_size
+        offsets = torch.arange(self.page_size, dtype=torch.int64, device=indices.device)
+        return (base[:, None] + offsets[None, :]).reshape(-1)
+
+    def free_swa(self, free_index: torch.Tensor) -> None:
+        if self._swa_req_ring or free_index.numel() == 0:
+            return
+        if self.page_size == 1:
+            mapping_indices = free_index.to(torch.int64)
+        else:
+            mapping_indices = self._expand_pages(free_index)
+        swa_indices = self.full_to_swa_index_mapping[mapping_indices]
+        self.clear_full_to_swa_mapping(mapping_indices)
+        if self._free_group_depth > 0:
+            self.swa_free_group.append(swa_indices)
+            return
+        valid = swa_indices[swa_indices > 0]
+        if valid.numel() > 0:
+            self.swa_attn_allocator.free(valid)
+
+    def free_swa_segment(self, free_index: torch.Tensor, *, start_pos: int = 0) -> None:
+        del start_pos
+        self.free_swa(free_index)
+
+    def free_full(self, free_index: torch.Tensor) -> None:
+        if free_index.numel() == 0:
+            return
+        self.full_attn_allocator.free(free_index)
+
+    def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int = 0) -> None:
+        del start_pos
+        self.free_full(free_index)
+
+    def free(self, free_index: torch.Tensor) -> None:
+        if free_index.numel() == 0:
+            return
+        self.free_swa(free_index)
+        self.free_full(free_index)
+
+    def free_segment(self, free_index: torch.Tensor, *, start_pos: int = 0) -> None:
+        del start_pos
+        self.free(free_index)
+
+    def free_group_begin(self) -> None:
+        self._free_group_depth += 1
+        self.full_attn_allocator.free_group_begin()
+
+    def free_group_end(self) -> None:
+        if self._free_group_depth <= 0:
+            return
+        self._free_group_depth -= 1
+        if self._free_group_depth == 0:
+            if self.swa_free_group:
+                combined = torch.cat(self.swa_free_group)
+                self.swa_free_group.clear()
+                valid = combined[combined > 0]
+                if valid.numel() > 0:
+                    self.swa_attn_allocator.free(valid)
+            if self.swa_page_ids_group:
+                combined_p = torch.cat(self.swa_page_ids_group)
+                self.swa_page_ids_group.clear()
+                if not self._swa_req_ring:
+                    self.swa_attn_allocator.free_page_ids(combined_p)
+        self.full_attn_allocator.free_group_end()
+
+    def clear(self) -> None:
+        self.swa_attn_allocator.clear()
+        self.full_attn_allocator.clear()
+        self.full_to_swa_index_mapping[:-1].fill_(0)
+        self.free_group = None
+        self.swa_free_group = []
+        self.swa_page_ids_group = []
+        self._free_group_depth = 0
+
+    # ---- OasisKV coordinator delegation helpers (operate on the full OasisKV side) ----
+    def set_reclaim_callback(self, cb) -> None:
+        self.full_attn_allocator.set_reclaim_callback(cb)
+
+    def phys_available_pages(self) -> int:
+        return self.full_attn_allocator.phys_available_pages()
+
+    def get_extend_allocation_demand(
+        self,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        conservative_num_tokens: int = 0,
+        shard_size: int = 1,
+    ) -> int:
+        return self.full_attn_allocator.get_extend_allocation_demand(
+            prefix_lens_cpu, seq_lens_cpu, conservative_num_tokens=conservative_num_tokens, shard_size=shard_size
+        )
+
+    def alloc_device_buffer(self, logical_locs: torch.Tensor) -> tuple[list[int], list[int]]:
+        return self.full_attn_allocator.alloc_device_buffer(logical_locs)
+
+    def alloc_restored_prefix(self, prefix_len: int) -> tuple[torch.Tensor, list[int]] | None:
+        # Prefix/session restore only carries full-attention KV snapshots; restoring full IDs
+        # without restoring peer SWA KV and `full_to_swa_index_mapping` would leave SWA window
+        # reads pointing at padding slot 0. Disable until SWA window snapshots are co-restored.
+        del prefix_len
+        return None
+
+    def release_staging_pages_for_locs(self, logical_locs: torch.Tensor) -> list[int]:
+        return self.full_attn_allocator.release_staging_pages_for_locs(logical_locs)
+
+    def free_phys_pages_list(self, pages: Sequence[int]) -> None:
+        self.full_attn_allocator.free_phys_pages_list(pages)
+
+    def claim_streaming_pages(self, first_lpage: int) -> list[int] | None:
+        return self.full_attn_allocator.claim_streaming_pages(first_lpage)
+
+    def promote_extend_slab_reservations(self, logical_locs: torch.Tensor, p: int, e: int) -> None:
+        self.full_attn_allocator.promote_extend_slab_reservations(logical_locs, p, e)

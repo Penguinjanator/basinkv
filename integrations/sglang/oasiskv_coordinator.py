@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -42,7 +43,12 @@ from oasiskv.selector import (
 )
 from oasiskv.sphere_index_cuda import sphere_score_blocks
 
-from .oasiskv_memory_pool import OasisMHATokenToKVPool, OasisTokenToKVPoolAllocator
+from .oasiskv_memory_pool import (
+    OasisMHATokenToKVPool,
+    OasisSWATokenToKVPoolAllocator,
+    OasisTokenToKVPoolAllocator,
+    min_local_blocks_for_rel_extent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +200,7 @@ class OasisKVCoordinator:
     def __init__(
         self,
         pool: OasisMHATokenToKVPool,
-        allocator: OasisTokenToKVPoolAllocator,
+        allocator: OasisTokenToKVPoolAllocator | OasisSWATokenToKVPoolAllocator,
         req_to_token: torch.Tensor,
         max_bs: int,
         max_draft_tokens: int = 0,
@@ -207,14 +213,24 @@ class OasisKVCoordinator:
         tp_size: int = 1,
         pp_rank: int = 0,
         pp_size: int = 1,
+        rel_extent: int = 0,
     ) -> None:
         self.pool = pool
         self.allocator = allocator
         self.cfg = pool.cfg
+        self.rel_extent = max(int(rel_extent or 0), int(getattr(pool, "rel_extent", 0) or 0))
+        if self.rel_extent > 0:
+            min_local = min_local_blocks_for_rel_extent(self.rel_extent, self.cfg.block_size)
+            if self.cfg.local_blocks < min_local:
+                raise ValueError(
+                    f"rel_extent={self.rel_extent} requires local_blocks >= {min_local} "
+                    f"(ceil(({self.rel_extent} - 1) / {self.cfg.block_size}) + 1), got {self.cfg.local_blocks}"
+                )
         self.req_to_token = req_to_token
         self.device = pool.device
         self.use_cuda = self.device.type == "cuda"
         self.max_bs = max_bs
+        self._has_swa_window_pool = bool(getattr(allocator, "has_window_pool", False))
         if prefix_cache is None and config_json is not None:
             pc_cfg, pc_min_blks, pc_model_id = parse_prefix_cache_config(
                 config_json,
@@ -224,12 +240,28 @@ class OasisKVCoordinator:
                 pp_rank=pp_rank,
                 pp_size=pp_size,
             )
+            if self._has_swa_window_pool and pc_cfg is not None and (pc_cfg.cache_mode or "off") != "off":
+                raise ValueError(
+                    "OasisKV prefix/session cache restore is not yet supported on hybrid SWA models "
+                    "(restoring full-attention KV alone would leave SWA window KV unpopulated); "
+                    "set cache_mode='off'."
+                )
             self.prefix_cache: OasisPrefixCache | None = (
                 OasisPrefixCache(pc_cfg) if pc_cfg is not None else None
             )
             self.prefix_cache_min_blocks = pc_min_blks
             self.prefix_cache_model_id = pc_model_id
         else:
+            if (
+                self._has_swa_window_pool
+                and prefix_cache is not None
+                and (getattr(getattr(prefix_cache, "cfg", None), "cache_mode", None) or "off") != "off"
+            ):
+                raise ValueError(
+                    "OasisKV prefix/session cache restore is not yet supported on hybrid SWA models "
+                    "(restoring full-attention KV alone would leave SWA window KV unpopulated); "
+                    "set cache_mode='off'."
+                )
             self.prefix_cache = prefix_cache
             self.prefix_cache_min_blocks = max(1, int(prefix_cache_min_blocks))
             self.prefix_cache_model_id = str(prefix_cache_model_id)
@@ -503,7 +535,7 @@ class OasisKVCoordinator:
         leave_last_token: bool = True,
     ) -> tuple[int, str, CacheTier] | None:
         """Find longest block-aligned cached prefix for `token_ids` (RAM or NVMe per `cache_mode`)."""
-        if self.prefix_cache is None or self.cache_mode == "off":
+        if self._has_swa_window_pool or self.prefix_cache is None or self.cache_mode == "off":
             return None
         search_ids = token_ids[:-1] if (leave_last_token and len(token_ids) > 1) else token_ids
         if len(search_ids) < self.prefix_cache_min_blocks * self.cfg.block_size:
@@ -652,7 +684,7 @@ class OasisKVCoordinator:
         delete_after_restore: bool = True,
     ) -> tuple[int, torch.Tensor, bytes | None] | None:
         """Restore a spilled multi-turn session into `row`, returning `(seq_len, logical_locs, recurrent_state)`."""
-        if self.prefix_cache is None or self.cache_mode == "off":
+        if self._has_swa_window_pool or self.prefix_cache is None or self.cache_mode == "off":
             return None
         claim = self.prefix_cache.begin_session_restore(str(session_id), consume=delete_after_restore)
         if claim is None:
