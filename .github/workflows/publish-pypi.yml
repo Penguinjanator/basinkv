@@ -1,0 +1,90 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and verify distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches pyproject.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - << 'EOF'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{version}"
+          assert tag == expected, f"Git tag {tag!r} does not match pyproject.toml version {expected!r}"
+          print(f"Tag {tag} matches pyproject.toml version {version}")
+          EOF
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Validate distribution metadata and wheel contents
+        run: |
+          twine check dist/*
+          python3 - << 'EOF'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              assert any(n.endswith("oasiskv/integrations/vllm/__init__.py") for n in names), "Missing vLLM plugin module"
+              ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+              assert len(ep_files) == 1
+              ep_text = zf.read(ep_files[0]).decode("utf-8")
+              assert "vllm.general_plugins" in ep_text
+              assert "oasiskv = oasiskv.integrations.vllm:register" in ep_text
+              for forbidden in ("integrations/", "tests/", "benchmarks/", "scripts/"):
+                  bad = [n for n in names if n.startswith(forbidden)]
+                  assert not bad, f"Unexpected top-level path in wheel: {bad[:5]}"
+          print(f"Verified wheel: {wheels[0]} ({len(names)} files)")
+          EOF
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/basinkv
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
