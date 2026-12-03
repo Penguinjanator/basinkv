@@ -1,0 +1,1319 @@
+{
+  "hardware": {
+    "gpu_name": "NVIDIA A100-SXM4-80GB",
+    "vram_gib": 79.28,
+    "host_ram_gib": 1024.0,
+    "pcie_h2d_pinned_gbps": 23.84,
+    "hbm_copy_gbps": 1542.2,
+    "torch_version": "2.6.0+cu124",
+    "cuda_version": "12.4",
+    "flash_sdp_enabled": true,
+    "driver_version": "620.70.06",
+    "pcie_gen_current": "4",
+    "pcie_gen_max": "4",
+    "pcie_width_current": "16",
+    "pcie_width_max": "16"
+  },
+  "config": {
+    "presets": [
+      {
+        "name": "qwen35_35b_a3b",
+        "description": "Qwen3.5/3.6-35B-A3B hybrid MoE (10 full-attn layers, H_q=16, H_kv=2, D=256)",
+        "num_layers": 10,
+        "num_q_heads": 16,
+        "num_kv_heads": 2,
+        "head_dim": 256,
+        "block_size": 16,
+        "quest_alpha": 0.25,
+        "default_compute_ms": 6.0
+      },
+      {
+        "name": "llama3_8b",
+        "description": "Llama-3-8B / Qwen-8B dense (32 full-attn layers, H_q=32, H_kv=8, D=128)",
+        "num_layers": 32,
+        "num_q_heads": 32,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "block_size": 16,
+        "quest_alpha": 1.0,
+        "default_compute_ms": 9.0
+      }
+    ],
+    "seq_lens": [
+      16384,
+      32768,
+      65536,
+      131072
+    ],
+    "W": 2048,
+    "B": 16,
+    "cap": 4,
+    "index_mode": "sphere_int4",
+    "host_quant": "int8",
+    "kv_dtype": "fp16",
+    "cuda_graph": true,
+    "compute_ms_override": null,
+    "steps": 30,
+    "warmup": 4,
+    "sync_steps": 3,
+    "repeats": 5,
+    "seed": 42
+  },
+  "parity": {
+    "qwen35_35b_a3b": {
+      "passed": true,
+      "cuda_graph": true,
+      "admitted_blocks": 224,
+      "arm3_vs_arm4_max_abs_diff": 0.0,
+      "arm4_vs_prod_max_abs_diff": 0.0,
+      "min_needle_cosine_vs_dense": 0.999994
+    },
+    "llama3_8b": {
+      "passed": true,
+      "cuda_graph": true,
+      "admitted_blocks": 896,
+      "arm3_vs_arm4_max_abs_diff": 0.0,
+      "arm4_vs_prod_max_abs_diff": 0.0,
+      "min_needle_cosine_vs_dense": 1.0
+    }
+  },
+  "results": [
+    {
+      "preset": "qwen35_35b_a3b",
+      "seq_len": 16384,
+      "num_layers": 10,
+      "num_q_heads": 16,
+      "num_kv_heads": 2,
+      "head_dim": 256,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 0.312,
+      "hot_kv_mib": 40.0,
+      "compute_only_ms": 5.985,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 0.516,
+            "tok_per_s": 1937.9,
+            "samples_ms": [
+              0.5169,
+              0.5171,
+              0.516,
+              0.5153,
+              0.5155
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 13.5536,
+            "tok_per_s": 73.78,
+            "samples_ms": [
+              13.7958,
+              13.6347,
+              13.5055,
+              13.5536,
+              13.5337
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 320.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 2.3008,
+            "tok_per_s": 434.64,
+            "samples_ms": [
+              2.3212,
+              2.3025,
+              2.3008,
+              2.3002,
+              2.2989
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 2.3518,
+            "tok_per_s": 425.22,
+            "samples_ms": [
+              2.3719,
+              2.3519,
+              2.3499,
+              2.3497,
+              2.3518
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.051,
+            "pcie_offload_latency_overhead_pct": 2.22,
+            "basinkv_vs_sparse_vram_tok_s_pct": 97.83,
+            "basinkv_vs_dense_ram_sync_x": 5.76,
+            "sparse_vram_vs_dense_vram_x": 0.224,
+            "basinkv_vs_dense_vram_x": 0.219,
+            "w_slab_sdpa_only_ms": 0.189,
+            "routing_and_hbm_gather_ms": 2.1118
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 6.4886,
+            "tok_per_s": 154.12,
+            "samples_ms": [
+              6.4911,
+              6.4886,
+              6.4863,
+              6.4886,
+              6.4896
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 19.6394,
+            "tok_per_s": 50.92,
+            "samples_ms": [
+              19.6394,
+              19.6394,
+              19.6132,
+              19.6286,
+              19.6584
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 320.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 6.233,
+            "tok_per_s": 160.44,
+            "samples_ms": [
+              6.2351,
+              6.2373,
+              6.2321,
+              6.2321,
+              6.233
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 6.2545,
+            "tok_per_s": 159.89,
+            "samples_ms": [
+              6.2512,
+              6.2545,
+              6.252,
+              6.2831,
+              6.2729
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0215,
+            "pcie_offload_latency_overhead_pct": 0.34,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.66,
+            "basinkv_vs_dense_ram_sync_x": 3.14,
+            "sparse_vram_vs_dense_vram_x": 1.041,
+            "basinkv_vs_dense_vram_x": 1.037
+          }
+        }
+      },
+      "index_mib": 2.67,
+      "basinkv_hbm_mib": 42.67,
+      "vram_reduction_x": 7.5,
+      "w_slab_sdpa_only_ms": 0.189
+    },
+    {
+      "preset": "qwen35_35b_a3b",
+      "seq_len": 32768,
+      "num_layers": 10,
+      "num_q_heads": 16,
+      "num_kv_heads": 2,
+      "head_dim": 256,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 0.625,
+      "hot_kv_mib": 40.0,
+      "compute_only_ms": 5.985,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 0.9432,
+            "tok_per_s": 1060.23,
+            "samples_ms": [
+              0.9427,
+              0.9433,
+              0.9441,
+              0.9432,
+              0.9432
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 27.1093,
+            "tok_per_s": 36.89,
+            "samples_ms": [
+              27.1093,
+              27.0933,
+              27.0946,
+              27.1105,
+              27.1306
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 640.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 2.4519,
+            "tok_per_s": 407.85,
+            "samples_ms": [
+              2.4673,
+              2.4526,
+              2.4503,
+              2.4519,
+              2.4505
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 2.5148,
+            "tok_per_s": 397.64,
+            "samples_ms": [
+              2.5327,
+              2.515,
+              2.5138,
+              2.5148,
+              2.5145
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0629,
+            "pcie_offload_latency_overhead_pct": 2.57,
+            "basinkv_vs_sparse_vram_tok_s_pct": 97.5,
+            "basinkv_vs_dense_ram_sync_x": 10.78,
+            "sparse_vram_vs_dense_vram_x": 0.385,
+            "basinkv_vs_dense_vram_x": 0.375,
+            "w_slab_sdpa_only_ms": 0.1887,
+            "routing_and_hbm_gather_ms": 2.2632
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 6.9185,
+            "tok_per_s": 144.54,
+            "samples_ms": [
+              6.9234,
+              6.924,
+              6.9158,
+              6.9158,
+              6.9185
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 33.1166,
+            "tok_per_s": 30.2,
+            "samples_ms": [
+              33.1166,
+              33.132,
+              33.0968,
+              33.1154,
+              33.1178
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 640.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 6.2413,
+            "tok_per_s": 160.22,
+            "samples_ms": [
+              6.2379,
+              6.2413,
+              6.2559,
+              6.2409,
+              6.2419
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 6.2627,
+            "tok_per_s": 159.68,
+            "samples_ms": [
+              6.2621,
+              6.2616,
+              6.2627,
+              6.2664,
+              6.2639
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0214,
+            "pcie_offload_latency_overhead_pct": 0.34,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.66,
+            "basinkv_vs_dense_ram_sync_x": 5.29,
+            "sparse_vram_vs_dense_vram_x": 1.109,
+            "basinkv_vs_dense_vram_x": 1.105
+          }
+        }
+      },
+      "index_mib": 5.32,
+      "basinkv_hbm_mib": 45.32,
+      "vram_reduction_x": 14.12,
+      "w_slab_sdpa_only_ms": 0.1887
+    },
+    {
+      "preset": "qwen35_35b_a3b",
+      "seq_len": 65536,
+      "num_layers": 10,
+      "num_q_heads": 16,
+      "num_kv_heads": 2,
+      "head_dim": 256,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 1.25,
+      "hot_kv_mib": 40.0,
+      "compute_only_ms": 5.985,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 1.347,
+            "tok_per_s": 742.4,
+            "samples_ms": [
+              1.3467,
+              1.3466,
+              1.3476,
+              1.347,
+              1.3474
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 53.0202,
+            "tok_per_s": 18.86,
+            "samples_ms": [
+              53.0125,
+              52.9504,
+              53.0793,
+              53.0202,
+              53.1373
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 1280.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 2.6891,
+            "tok_per_s": 371.88,
+            "samples_ms": [
+              2.6954,
+              2.6874,
+              2.6891,
+              2.6899,
+              2.6854
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 2.7464,
+            "tok_per_s": 364.11,
+            "samples_ms": [
+              2.7589,
+              2.7464,
+              2.7454,
+              2.7473,
+              2.7442
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0573,
+            "pcie_offload_latency_overhead_pct": 2.13,
+            "basinkv_vs_sparse_vram_tok_s_pct": 97.91,
+            "basinkv_vs_dense_ram_sync_x": 19.31,
+            "sparse_vram_vs_dense_vram_x": 0.501,
+            "basinkv_vs_dense_vram_x": 0.49,
+            "w_slab_sdpa_only_ms": 0.189,
+            "routing_and_hbm_gather_ms": 2.5001
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 7.3266,
+            "tok_per_s": 136.49,
+            "samples_ms": [
+              7.3265,
+              7.3311,
+              7.3307,
+              7.3258,
+              7.3266
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 58.9549,
+            "tok_per_s": 16.96,
+            "samples_ms": [
+              58.9726,
+              58.9552,
+              58.9549,
+              58.9282,
+              58.9489
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 1280.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 6.2753,
+            "tok_per_s": 159.36,
+            "samples_ms": [
+              6.2753,
+              6.275,
+              6.2749,
+              6.2784,
+              6.2778
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 6.2977,
+            "tok_per_s": 158.79,
+            "samples_ms": [
+              6.3013,
+              6.2952,
+              6.296,
+              6.2977,
+              6.3009
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0224,
+            "pcie_offload_latency_overhead_pct": 0.36,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.64,
+            "basinkv_vs_dense_ram_sync_x": 9.36,
+            "sparse_vram_vs_dense_vram_x": 1.168,
+            "basinkv_vs_dense_vram_x": 1.163
+          }
+        }
+      },
+      "index_mib": 10.64,
+      "basinkv_hbm_mib": 50.64,
+      "vram_reduction_x": 25.28,
+      "w_slab_sdpa_only_ms": 0.189
+    },
+    {
+      "preset": "qwen35_35b_a3b",
+      "seq_len": 131072,
+      "num_layers": 10,
+      "num_q_heads": 16,
+      "num_kv_heads": 2,
+      "head_dim": 256,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 2.5,
+      "hot_kv_mib": 40.0,
+      "compute_only_ms": 5.985,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 2.1608,
+            "tok_per_s": 462.79,
+            "samples_ms": [
+              2.163,
+              2.1608,
+              2.1588,
+              2.1602,
+              2.1611
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 105.3918,
+            "tok_per_s": 9.49,
+            "samples_ms": [
+              105.3918,
+              105.3552,
+              105.538,
+              105.4508,
+              105.3485
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 2560.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 3.0777,
+            "tok_per_s": 324.92,
+            "samples_ms": [
+              3.0829,
+              3.079,
+              3.0739,
+              3.0777,
+              3.0761
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 3.1107,
+            "tok_per_s": 321.47,
+            "samples_ms": [
+              3.1186,
+              3.1121,
+              3.1067,
+              3.1107,
+              3.1092
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.033,
+            "pcie_offload_latency_overhead_pct": 1.07,
+            "basinkv_vs_sparse_vram_tok_s_pct": 98.94,
+            "basinkv_vs_dense_ram_sync_x": 33.88,
+            "sparse_vram_vs_dense_vram_x": 0.702,
+            "basinkv_vs_dense_vram_x": 0.695,
+            "w_slab_sdpa_only_ms": 0.1882,
+            "routing_and_hbm_gather_ms": 2.8895
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 8.1385,
+            "tok_per_s": 122.87,
+            "samples_ms": [
+              8.1427,
+              8.1352,
+              8.1385,
+              8.1391,
+              8.1376
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 111.3911,
+            "tok_per_s": 8.98,
+            "samples_ms": [
+              111.455,
+              111.4413,
+              111.3911,
+              111.3749,
+              111.3795
+            ],
+            "host_banks": 10,
+            "pcie_mb_per_step": 2560.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 6.2887,
+            "tok_per_s": 159.02,
+            "samples_ms": [
+              6.2887,
+              6.293,
+              6.2885,
+              6.2898,
+              6.2849
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 6.3114,
+            "tok_per_s": 158.44,
+            "samples_ms": [
+              6.3114,
+              6.3097,
+              6.3067,
+              6.3158,
+              6.3115
+            ],
+            "admitted_blocks_per_step": 80.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 0.635,
+            "pcie_mb_per_step": 0.635
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0227,
+            "pcie_offload_latency_overhead_pct": 0.36,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.64,
+            "basinkv_vs_dense_ram_sync_x": 17.65,
+            "sparse_vram_vs_dense_vram_x": 1.294,
+            "basinkv_vs_dense_vram_x": 1.289
+          }
+        }
+      },
+      "index_mib": 21.26,
+      "basinkv_hbm_mib": 61.26,
+      "vram_reduction_x": 41.79,
+      "w_slab_sdpa_only_ms": 0.1882
+    },
+    {
+      "preset": "llama3_8b",
+      "seq_len": 16384,
+      "num_layers": 32,
+      "num_q_heads": 32,
+      "num_kv_heads": 8,
+      "head_dim": 128,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 2.0,
+      "hot_kv_mib": 256.0,
+      "compute_only_ms": 8.816,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 1.7833,
+            "tok_per_s": 560.75,
+            "samples_ms": [
+              1.7832,
+              1.7817,
+              1.7833,
+              1.7843,
+              1.7838
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 85.3985,
+            "tok_per_s": 11.71,
+            "samples_ms": [
+              85.4547,
+              85.6163,
+              85.3869,
+              85.3985,
+              85.3592
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 2048.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 7.2194,
+            "tok_per_s": 138.51,
+            "samples_ms": [
+              7.2691,
+              7.2231,
+              7.2194,
+              7.2105,
+              7.2142
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 7.6268,
+            "tok_per_s": 131.12,
+            "samples_ms": [
+              7.6729,
+              7.6099,
+              7.6268,
+              7.6484,
+              7.5775
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.4074,
+            "pcie_offload_latency_overhead_pct": 5.64,
+            "basinkv_vs_sparse_vram_tok_s_pct": 94.66,
+            "basinkv_vs_dense_ram_sync_x": 11.2,
+            "sparse_vram_vs_dense_vram_x": 0.247,
+            "basinkv_vs_dense_vram_x": 0.234,
+            "w_slab_sdpa_only_ms": 0.5588,
+            "routing_and_hbm_gather_ms": 6.6606
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 10.5889,
+            "tok_per_s": 94.44,
+            "samples_ms": [
+              10.5941,
+              10.5896,
+              10.5881,
+              10.5846,
+              10.5889
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 93.8336,
+            "tok_per_s": 10.66,
+            "samples_ms": [
+              93.8147,
+              93.8336,
+              94.0273,
+              93.8133,
+              93.8609
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 2048.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 11.1246,
+            "tok_per_s": 89.89,
+            "samples_ms": [
+              11.2016,
+              11.1321,
+              11.1186,
+              11.0978,
+              11.1246
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 11.4688,
+            "tok_per_s": 87.19,
+            "samples_ms": [
+              11.4688,
+              11.5511,
+              11.4362,
+              11.5047,
+              11.4574
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.3442,
+            "pcie_offload_latency_overhead_pct": 3.09,
+            "basinkv_vs_sparse_vram_tok_s_pct": 97.0,
+            "basinkv_vs_dense_ram_sync_x": 8.18,
+            "sparse_vram_vs_dense_vram_x": 0.952,
+            "basinkv_vs_dense_vram_x": 0.923
+          }
+        }
+      },
+      "index_mib": 18.07,
+      "basinkv_hbm_mib": 274.07,
+      "vram_reduction_x": 7.47,
+      "w_slab_sdpa_only_ms": 0.5588
+    },
+    {
+      "preset": "llama3_8b",
+      "seq_len": 32768,
+      "num_layers": 32,
+      "num_q_heads": 32,
+      "num_kv_heads": 8,
+      "head_dim": 128,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 4.0,
+      "hot_kv_mib": 256.0,
+      "compute_only_ms": 8.816,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 3.0945,
+            "tok_per_s": 323.15,
+            "samples_ms": [
+              3.0971,
+              3.0938,
+              3.0945,
+              3.0992,
+              3.0891
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 168.3884,
+            "tok_per_s": 5.94,
+            "samples_ms": [
+              168.3955,
+              168.3847,
+              168.4928,
+              168.3884,
+              168.3538
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 4096.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 7.7745,
+            "tok_per_s": 128.63,
+            "samples_ms": [
+              7.8119,
+              7.7773,
+              7.7745,
+              7.7681,
+              7.7692
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 7.9018,
+            "tok_per_s": 126.55,
+            "samples_ms": [
+              8.2488,
+              7.9091,
+              7.9002,
+              7.8956,
+              7.9018
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.1273,
+            "pcie_offload_latency_overhead_pct": 1.64,
+            "basinkv_vs_sparse_vram_tok_s_pct": 98.39,
+            "basinkv_vs_dense_ram_sync_x": 21.31,
+            "sparse_vram_vs_dense_vram_x": 0.398,
+            "basinkv_vs_dense_vram_x": 0.392,
+            "w_slab_sdpa_only_ms": 0.5644,
+            "routing_and_hbm_gather_ms": 7.2101
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 11.8807,
+            "tok_per_s": 84.17,
+            "samples_ms": [
+              11.8834,
+              11.8807,
+              11.8861,
+              11.8775,
+              11.8778
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 177.2777,
+            "tok_per_s": 5.64,
+            "samples_ms": [
+              177.2777,
+              177.2137,
+              177.3262,
+              177.3649,
+              177.2484
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 4096.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 11.7324,
+            "tok_per_s": 85.23,
+            "samples_ms": [
+              11.767,
+              11.6915,
+              11.7324,
+              11.7567,
+              11.7175
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 11.7972,
+            "tok_per_s": 84.77,
+            "samples_ms": [
+              11.7972,
+              11.7569,
+              11.7772,
+              11.8271,
+              11.8104
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0648,
+            "pcie_offload_latency_overhead_pct": 0.55,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.45,
+            "basinkv_vs_dense_ram_sync_x": 15.03,
+            "sparse_vram_vs_dense_vram_x": 1.013,
+            "basinkv_vs_dense_vram_x": 1.007
+          }
+        }
+      },
+      "index_mib": 36.07,
+      "basinkv_hbm_mib": 292.07,
+      "vram_reduction_x": 14.02,
+      "w_slab_sdpa_only_ms": 0.5644
+    },
+    {
+      "preset": "llama3_8b",
+      "seq_len": 65536,
+      "num_layers": 32,
+      "num_q_heads": 32,
+      "num_kv_heads": 8,
+      "head_dim": 128,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 8.0,
+      "hot_kv_mib": 256.0,
+      "compute_only_ms": 8.816,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 5.634,
+            "tok_per_s": 177.49,
+            "samples_ms": [
+              5.6384,
+              5.6306,
+              5.6352,
+              5.634,
+              5.6315
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 334.9181,
+            "tok_per_s": 2.99,
+            "samples_ms": [
+              334.9481,
+              334.888
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 8192.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 8.5984,
+            "tok_per_s": 116.3,
+            "samples_ms": [
+              8.6178,
+              8.5986,
+              8.5954,
+              8.5984,
+              8.5953
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 8.8233,
+            "tok_per_s": 113.34,
+            "samples_ms": [
+              9.053,
+              8.826,
+              8.823,
+              8.8233,
+              8.8193
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.2249,
+            "pcie_offload_latency_overhead_pct": 2.62,
+            "basinkv_vs_sparse_vram_tok_s_pct": 97.45,
+            "basinkv_vs_dense_ram_sync_x": 37.96,
+            "sparse_vram_vs_dense_vram_x": 0.655,
+            "basinkv_vs_dense_vram_x": 0.639,
+            "w_slab_sdpa_only_ms": 0.5661,
+            "routing_and_hbm_gather_ms": 8.0323
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 14.3976,
+            "tok_per_s": 69.46,
+            "samples_ms": [
+              14.3968,
+              14.4058,
+              14.3929,
+              14.3995,
+              14.3976
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 344.7404,
+            "tok_per_s": 2.9,
+            "samples_ms": [
+              344.8225,
+              344.6582
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 8192.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 12.5263,
+            "tok_per_s": 79.83,
+            "samples_ms": [
+              12.5255,
+              12.6042,
+              12.5258,
+              12.5309,
+              12.5263
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 12.6469,
+            "tok_per_s": 79.07,
+            "samples_ms": [
+              12.6256,
+              12.6469,
+              12.6424,
+              12.6544,
+              12.6667
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.1206,
+            "pcie_offload_latency_overhead_pct": 0.96,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.05,
+            "basinkv_vs_dense_ram_sync_x": 27.26,
+            "sparse_vram_vs_dense_vram_x": 1.149,
+            "basinkv_vs_dense_vram_x": 1.138
+          }
+        }
+      },
+      "index_mib": 72.07,
+      "basinkv_hbm_mib": 328.07,
+      "vram_reduction_x": 24.97,
+      "w_slab_sdpa_only_ms": 0.5661
+    },
+    {
+      "preset": "llama3_8b",
+      "seq_len": 131072,
+      "num_layers": 32,
+      "num_q_heads": 32,
+      "num_kv_heads": 8,
+      "head_dim": 128,
+      "resident_tokens": 2048,
+      "block_size": 16,
+      "transfer_cap_c": 4,
+      "index_mode": "sphere_int4",
+      "host_quant": "int8",
+      "kv_dtype": "float16",
+      "cuda_graph": true,
+      "full_kv_gib": 16.0,
+      "hot_kv_mib": 256.0,
+      "compute_only_ms": 8.816,
+      "regimes": {
+        "attn_only": {
+          "dense_vram": {
+            "ms_per_step": 10.5842,
+            "tok_per_s": 94.48,
+            "samples_ms": [
+              10.5808,
+              10.5829,
+              10.5842,
+              10.5955,
+              10.5876
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 654.4602,
+            "tok_per_s": 1.53,
+            "samples_ms": [
+              654.5282,
+              654.3923
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 16384.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 9.9996,
+            "tok_per_s": 100.0,
+            "samples_ms": [
+              10.0124,
+              10.005,
+              9.996,
+              9.999,
+              9.9996
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 10.1917,
+            "tok_per_s": 98.12,
+            "samples_ms": [
+              10.3418,
+              10.1917,
+              10.1928,
+              10.184,
+              10.1888
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.1921,
+            "pcie_offload_latency_overhead_pct": 1.92,
+            "basinkv_vs_sparse_vram_tok_s_pct": 98.12,
+            "basinkv_vs_dense_ram_sync_x": 64.22,
+            "sparse_vram_vs_dense_vram_x": 1.058,
+            "basinkv_vs_dense_vram_x": 1.039,
+            "w_slab_sdpa_only_ms": 0.5589,
+            "routing_and_hbm_gather_ms": 9.4407
+          }
+        },
+        "overlapped": {
+          "dense_vram": {
+            "ms_per_step": 19.382,
+            "tok_per_s": 51.59,
+            "samples_ms": [
+              19.3817,
+              19.382,
+              19.3845,
+              19.3793,
+              19.3863
+            ],
+            "oom": false
+          },
+          "dense_ram_sync": {
+            "ms_per_step": 663.0567,
+            "tok_per_s": 1.51,
+            "samples_ms": [
+              663.0354,
+              663.0781
+            ],
+            "host_banks": 32,
+            "pcie_mb_per_step": 16384.0
+          },
+          "sparse_vram": {
+            "ms_per_step": 13.9275,
+            "tok_per_s": 71.8,
+            "samples_ms": [
+              13.9275,
+              13.9366,
+              13.9064,
+              13.9155,
+              13.9356
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 0.0
+          },
+          "basinkv_pcie_uva": {
+            "ms_per_step": 14.018,
+            "tok_per_s": 71.34,
+            "samples_ms": [
+              14.0348,
+              14.025,
+              13.995,
+              14.014,
+              14.018
+            ],
+            "admitted_blocks_per_step": 1024.0,
+            "admitted_per_head_layer": 4.0,
+            "cold_mb_moved_per_step": 4.125,
+            "pcie_mb_per_step": 4.125
+          },
+          "breakdown": {
+            "pcie_offload_delta_ms": 0.0905,
+            "pcie_offload_latency_overhead_pct": 0.65,
+            "basinkv_vs_sparse_vram_tok_s_pct": 99.35,
+            "basinkv_vs_dense_ram_sync_x": 47.3,
+            "sparse_vram_vs_dense_vram_x": 1.392,
+            "basinkv_vs_dense_vram_x": 1.383
+          }
+        }
+      },
+      "index_mib": 144.07,
+      "basinkv_hbm_mib": 400.07,
+      "vram_reduction_x": 40.95,
+      "w_slab_sdpa_only_ms": 0.5589
+    }
+  ],
+  "markdown": "## Hardware Profile\n- **GPU:** NVIDIA A100-SXM4-80GB (79.28 GiB VRAM, HBM copy 1542.2 GB/s)\n- **Host RAM / PCIe:** 1024.0 GiB RAM, 23.84 GB/s measured pinned H2D (PCIe Gen4 x16)\n- **Stack:** PyTorch 2.6.0+cu124 / CUDA 12.4\n\n## Preset: `qwen35_35b_a3b` (L=10, H_q=16, H_kv=2, D=256, W=2048, C=4, index=sphere_int4, cold=int8, dtype=float16, CUDA Graph)\n\n### Overlapped Full-Step Decode (calibrated FFN/MoE compute = `5.99 ms/step`)\n| Context | Full KV | BasinKV HBM | Dense VRAM (stock) | Dense RAM (sync) | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Sparse vs Dense | BasinKV vs Dense | Offload Delta (UVA - SparseVRAM) | Admitted / step |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n| 16K | 0.31 GiB | 43 MiB (7.5x) | 154.1 t/s (6.49 ms) | 50.9 t/s (19.6 ms) | 160.4 t/s (6.23 ms) | 159.9 t/s (6.25 ms) | 1.04x | 1.04x | +0.02 ms (+0.3%) | 4.00/4 (0.64 MB) |\n| 32K | 0.62 GiB | 45 MiB (14.1x) | 144.5 t/s (6.92 ms) | 30.2 t/s (33.1 ms) | 160.2 t/s (6.24 ms) | 159.7 t/s (6.26 ms) | 1.11x | 1.10x | +0.02 ms (+0.3%) | 4.00/4 (0.64 MB) |\n| 64K | 1.25 GiB | 51 MiB (25.3x) | 136.5 t/s (7.33 ms) | 17.0 t/s (59.0 ms) | 159.4 t/s (6.28 ms) | 158.8 t/s (6.30 ms) | 1.17x | 1.16x | +0.02 ms (+0.4%) | 4.00/4 (0.64 MB) |\n| 128K | 2.50 GiB | 61 MiB (41.8x) | 122.9 t/s (8.14 ms) | 9.0 t/s (111.4 ms) | 159.0 t/s (6.29 ms) | 158.4 t/s (6.31 ms) | 1.29x | 1.29x | +0.02 ms (+0.4%) | 4.00/4 (0.64 MB) |\n\n### Attention + KV Management Only (0 ms FFN compute, raw unmasked overhead)\n| Context | Dense VRAM | Dense RAM (sync) | W-slab SDPA Floor | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Routing + HBM Gather | Raw PCIe UVA Delta | BasinKV vs Dense RAM |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n| 16K | 0.52 ms | 13.55 ms | 0.19 ms | 2.30 ms | 2.35 ms | +2.11 ms | +0.05 ms (+2.2%) | 5.8x |\n| 32K | 0.94 ms | 27.11 ms | 0.19 ms | 2.45 ms | 2.51 ms | +2.26 ms | +0.06 ms (+2.6%) | 10.8x |\n| 64K | 1.35 ms | 53.02 ms | 0.19 ms | 2.69 ms | 2.75 ms | +2.50 ms | +0.06 ms (+2.1%) | 19.3x |\n| 128K | 2.16 ms | 105.39 ms | 0.19 ms | 3.08 ms | 3.11 ms | +2.89 ms | +0.03 ms (+1.1%) | 33.9x |\n\n## Preset: `llama3_8b` (L=32, H_q=32, H_kv=8, D=128, W=2048, C=4, index=sphere_int4, cold=int8, dtype=float16, CUDA Graph)\n\n### Overlapped Full-Step Decode (calibrated FFN/MoE compute = `8.82 ms/step`)\n| Context | Full KV | BasinKV HBM | Dense VRAM (stock) | Dense RAM (sync) | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Sparse vs Dense | BasinKV vs Dense | Offload Delta (UVA - SparseVRAM) | Admitted / step |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n| 16K | 2.00 GiB | 274 MiB (7.5x) | 94.4 t/s (10.59 ms) | 10.7 t/s (93.8 ms) | 89.9 t/s (11.12 ms) | 87.2 t/s (11.47 ms) | 0.95x | 0.92x | +0.34 ms (+3.1%) | 4.00/4 (4.12 MB) |\n| 32K | 4.00 GiB | 292 MiB (14.0x) | 84.2 t/s (11.88 ms) | 5.6 t/s (177.3 ms) | 85.2 t/s (11.73 ms) | 84.8 t/s (11.80 ms) | 1.01x | 1.01x | +0.06 ms (+0.6%) | 4.00/4 (4.12 MB) |\n| 64K | 8.00 GiB | 328 MiB (25.0x) | 69.5 t/s (14.40 ms) | 2.9 t/s (344.7 ms) | 79.8 t/s (12.53 ms) | 79.1 t/s (12.65 ms) | 1.15x | 1.14x | +0.12 ms (+1.0%) | 4.00/4 (4.12 MB) |\n| 128K | 16.00 GiB | 400 MiB (41.0x) | 51.6 t/s (19.38 ms) | 1.5 t/s (663.1 ms) | 71.8 t/s (13.93 ms) | 71.3 t/s (14.02 ms) | 1.39x | 1.38x | +0.09 ms (+0.7%) | 4.00/4 (4.12 MB) |\n\n### Attention + KV Management Only (0 ms FFN compute, raw unmasked overhead)\n| Context | Dense VRAM | Dense RAM (sync) | W-slab SDPA Floor | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Routing + HBM Gather | Raw PCIe UVA Delta | BasinKV vs Dense RAM |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n| 16K | 1.78 ms | 85.40 ms | 0.56 ms | 7.22 ms | 7.63 ms | +6.66 ms | +0.41 ms (+5.6%) | 11.2x |\n| 32K | 3.09 ms | 168.39 ms | 0.56 ms | 7.77 ms | 7.90 ms | +7.21 ms | +0.13 ms (+1.6%) | 21.3x |\n| 64K | 5.63 ms | 334.92 ms | 0.57 ms | 8.60 ms | 8.82 ms | +8.03 ms | +0.22 ms (+2.6%) | 38.0x |\n| 128K | 10.58 ms | 654.46 ms | 0.56 ms | 10.00 ms | 10.19 ms | +9.44 ms | +0.19 ms (+1.9%) | 64.2x |"
+}

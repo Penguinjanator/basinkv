@@ -1041,3 +1041,67 @@ Shared `16,000`-token prefix carrying a deep global needle (`84921` at ~30% dept
 | **`Gemma 4 E4B` (Shared-KV)** (`google/gemma-4-E4B-it`) | `nvme` | `204.22 MB` (`[15008, 16032)`, `1,024` tok) | `3.220s` (`84921.`) | **`0.319s`** (`10.1x`, exact) | **`0.523s`** (`6.2x`, `39517.`) | **`0.466s` / `0.323s`** (`6.9x` / `10.0x`, exact) | `0` |
 | **`Gemma 4 E4B` (Shared-KV)** (`google/gemma-4-E4B-it`) | `mixed` | RAM-resident hot set | `2.041s` (`84921.`) | **`0.226s`** (`9.0x`, exact) | **`0.342s`** (`6.0x`, `39517.`) | n/a (RAM hot) | `0` |
 | **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | `nvme` | `567.75 MB` (`[13984, 16032)`, `2,048` tok) | `4.908s` (`84921.`) | **`1.796s`** (`2.7x`, exact) | **`1.167s`** (`4.2x`, `39517.`) | **`0.877s` / `0.627s`** (`5.6x` / `7.8x`, both PASS) | `0` |
+
+### 8.25 `llama.cpp` Full MTP & Speculative Decoding (API v8) and 4-Way Sparse-vs-Offload Factor Ablation (`2026-12-03`, Modal A100-SXM4-80GB)
+
+#### A. Live `llama.cpp` MTP & Speculative Decoding (`ca123ba`, CUDA/HIP + Metal API v8, Modal A100-SXM4-80GB)
+
+Implemented O(1)-VRAM sparse target verification (`GGML_OASISKV_API_VERSION = 8u`, `OP_VERIFY_PREPARE`, `OP_VERIFY_COMMIT`, Shared-KV per-owner NHD staging, and clean rollback via `seq_rm` + `mem_recr`) across CUDA/ROCm-HIP and Apple Silicon Metal:
+- **Standalone suites:** CUDA **17/17 PASS** on A100-80GB (`test_oasiskv_ggml`, including Test 17 `test_sparse_verify_mtp` with asymmetric `B_seq=1,K=4` and `B_seq=4,K=2` regressions); Metal CPU MSL emulator **5,747/5,747 checks PASS** across Tests 1-18 with both new verify kernels at `0 B` threadgroup memory (`22,112 B` max overall).
+- **Live `llama-server` verification (5/5 arms PASS, `-c 65536`, 16K passkey prompt `COBALT-7941-MTP`):**
+
+| Model (GGUF) | Speculative Config | Decode Throughput | Prefill | Acceptance | Passkey / Parity |
+|---|---|---:|---:|---:|---|
+| **`Qwen3.6-35B-A3B`** (`UD-Q4_K_M`, `SphereIndex`) | Baseline (`--oasiskv`, no MTP) | `124.9 t/s` | `3,812 t/s` | n/a | **PASS** (baseline) |
+| **`Qwen3.6-35B-A3B`** (`UD-Q4_K_M`, `SphereIndex`) | `--oasiskv --spec-type draft-mtp --spec-draft-n-max 3` | **`147.6 t/s`** (**+18.2%**) | `3,812 t/s` | **92.1%** (`187/203`) | **PASS** (character-identical to baseline) |
+| **`Qwen3.6-35B-A3B`** (`UD-Q4_K_M`, `SphereIndex`) | `-np 2 --oasiskv --spec-type draft-mtp --spec-draft-n-max 3` | **`166.9 t/s`** agg (`115.0 + 51.9`) | n/a | **89.9% / 84.4%** | **2/2 PASS** concurrent passkeys |
+| **`Gemma 4 E4B`** (`Q4_K_M`, Shared-KV + ISWA) | `--oasiskv --spec-type ngram-simple` | **`285.5 t/s`** | n/a | **63.0%** (`126/200`) | **PASS** |
+| **`Inkling 2 Mini`** (`UD-Q4_K_M`, `n_relative_extent > 0`) | `--oasiskv --spec-type ngram-simple` | **`122.2 t/s`** | n/a | **65.4%** (`125/191`) | **PASS** |
+
+#### B. 4-Way Factor Ablation: Sparse Attention Speedup vs. PCIe UVA Host RAM Offload Cost (GitHub Issue #2)
+
+Standalone ablation harness: `benchmarks/oasiskv/bench_sparse_vs_offload_ablation.py`. Raw JSON artifact: [`benchmarks/oasiskv/results/sparse_vs_offload_a100_80gb.json`](../../benchmarks/oasiskv/results/sparse_vs_offload_a100_80gb.json).
+
+- **Command:** `python benchmarks/oasiskv/bench_sparse_vs_offload_ablation.py --preset qwen35_35b_a3b,llama3_8b --seq-lens 16384,32768,65536,131072 --W 2048 --cap 4 --index-mode sphere_int4 --host-quant int8 --kv-dtype fp16 --steps 30 --repeats 5`
+- **Hardware:** NVIDIA A100-SXM4-80GB (`79.28 GiB` VRAM, `1542.2 GB/s` HBM copy), `1024.0 GiB` Host RAM, `23.84 GB/s` measured pinned H2D (`PCIe Gen4 x16`), PyTorch `2.6.0+cu124` / CUDA `12.4`, CUDA Graph execution.
+- **Parity & pressure:** Arm 3 (`Sparse VRAM`, 0 PCIe) == Arm 4 (`BasinKV PCIe UVA`) == Production `AsyncPrefetchCoordinator` (`max_abs_diff = 0.0`, `needle_cos >= 0.99999`, `4.00/4` blocks admitted per head per layer per step = 100% cap saturation).
+
+**Preset 1: `qwen35_35b_a3b`** (`L = 10` full-attn layers, `H_q = 16, H_kv = 2, D = 256`, calibrated FFN/MoE+GDN compute = `5.99 ms/step`, `0.64 MB/step` cold KV moved)
+
+*Overlapped Full-Step Decode:*
+
+| Context | Full KV | BasinKV HBM | Dense VRAM (stock) | Dense RAM (sync) | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Sparse vs Dense | BasinKV vs Dense | Offload Delta (UVA - SparseVRAM) | Admitted / step |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16K | 0.31 GiB | 43 MiB (7.5x) | 154.1 t/s (6.49 ms) | 50.9 t/s (19.6 ms) | 160.4 t/s (6.23 ms) | 159.9 t/s (6.25 ms) | 1.04x | 1.04x | **+0.02 ms (+0.3%)** | 4.00/4 (0.64 MB) |
+| 32K | 0.62 GiB | 45 MiB (14.1x) | 144.5 t/s (6.92 ms) | 30.2 t/s (33.1 ms) | 160.2 t/s (6.24 ms) | 159.7 t/s (6.26 ms) | 1.11x | 1.10x | **+0.02 ms (+0.3%)** | 4.00/4 (0.64 MB) |
+| 64K | 1.25 GiB | 51 MiB (25.3x) | 136.5 t/s (7.33 ms) | 17.0 t/s (59.0 ms) | 159.4 t/s (6.28 ms) | 158.8 t/s (6.30 ms) | 1.17x | 1.16x | **+0.02 ms (+0.4%)** | 4.00/4 (0.64 MB) |
+| 128K | 2.50 GiB | 61 MiB (41.8x) | 122.9 t/s (8.14 ms) | 9.0 t/s (111.4 ms) | 159.0 t/s (6.29 ms) | 158.4 t/s (6.31 ms) | 1.29x | 1.29x | **+0.02 ms (+0.4%)** | 4.00/4 (0.64 MB) |
+
+*Attention + KV Management Only (`0 ms` FFN compute, raw unmasked overhead):*
+
+| Context | Dense VRAM | Dense RAM (sync) | W-slab SDPA Floor | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Routing + HBM Gather | Raw PCIe UVA Delta | BasinKV vs Dense RAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16K | 0.52 ms | 13.55 ms | 0.19 ms | 2.30 ms | 2.35 ms | +2.11 ms | +0.05 ms (+2.2%) | 5.8x |
+| 32K | 0.94 ms | 27.11 ms | 0.19 ms | 2.45 ms | 2.51 ms | +2.26 ms | +0.06 ms (+2.6%) | 10.8x |
+| 64K | 1.35 ms | 53.02 ms | 0.19 ms | 2.69 ms | 2.75 ms | +2.50 ms | +0.06 ms (+2.1%) | 19.3x |
+| 128K | 2.16 ms | 105.39 ms | 0.19 ms | 3.08 ms | 3.11 ms | +2.89 ms | +0.03 ms (+1.1%) | 33.9x |
+
+**Preset 2: `llama3_8b`** (`L = 32` full-attn layers, `H_q = 32, H_kv = 8, D = 128`, calibrated FFN compute = `8.82 ms/step`, `4.12 MB/step` cold KV moved)
+
+*Overlapped Full-Step Decode:*
+
+| Context | Full KV | BasinKV HBM | Dense VRAM (stock) | Dense RAM (sync) | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Sparse vs Dense | BasinKV vs Dense | Offload Delta (UVA - SparseVRAM) | Admitted / step |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16K | 2.00 GiB | 274 MiB (7.5x) | 94.4 t/s (10.59 ms) | 10.7 t/s (93.8 ms) | 89.9 t/s (11.12 ms) | 87.2 t/s (11.47 ms) | 0.95x | 0.92x | **+0.34 ms (+3.1%)** | 4.00/4 (4.12 MB) |
+| 32K | 4.00 GiB | 292 MiB (14.0x) | 84.2 t/s (11.88 ms) | 5.6 t/s (177.3 ms) | 85.2 t/s (11.73 ms) | 84.8 t/s (11.80 ms) | 1.01x | 1.01x | **+0.06 ms (+0.6%)** | 4.00/4 (4.12 MB) |
+| 64K | 8.00 GiB | 328 MiB (25.0x) | 69.5 t/s (14.40 ms) | 2.9 t/s (344.7 ms) | 79.8 t/s (12.53 ms) | 79.1 t/s (12.65 ms) | 1.15x | 1.14x | **+0.12 ms (+1.0%)** | 4.00/4 (4.12 MB) |
+| 128K | 16.00 GiB | 400 MiB (41.0x) | 51.6 t/s (19.38 ms) | 1.5 t/s (663.1 ms) | 71.8 t/s (13.93 ms) | 71.3 t/s (14.02 ms) | 1.39x | 1.38x | **+0.09 ms (+0.7%)** | 4.00/4 (4.12 MB) |
+
+*Attention + KV Management Only (`0 ms` FFN compute, raw unmasked overhead):*
+
+| Context | Dense VRAM | Dense RAM (sync) | W-slab SDPA Floor | Sparse VRAM (0 PCIe) | BasinKV (PCIe UVA) | Routing + HBM Gather | Raw PCIe UVA Delta | BasinKV vs Dense RAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16K | 1.78 ms | 85.40 ms | 0.56 ms | 7.22 ms | 7.63 ms | +6.66 ms | +0.41 ms (+5.6%) | 11.2x |
+| 32K | 3.09 ms | 168.39 ms | 0.56 ms | 7.77 ms | 7.90 ms | +7.21 ms | +0.13 ms (+1.6%) | 21.3x |
+| 64K | 5.63 ms | 334.92 ms | 0.57 ms | 8.60 ms | 8.82 ms | +8.03 ms | +0.22 ms (+2.6%) | 38.0x |
+| 128K | 10.58 ms | 654.46 ms | 0.56 ms | 10.00 ms | 10.19 ms | +9.44 ms | +0.19 ms (+1.9%) | 64.2x |
