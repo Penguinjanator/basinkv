@@ -3429,10 +3429,18 @@ index 0aca733..0e36266 100644
  };
  
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 8ce8e01..cae75a3 100644
+index 8ce8e01..8b06bf8 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
-@@ -26,9 +26,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <stdexcept>
+ 
+ //
+ // llama_kv_cache_iswa
+@@ -26,9 +27,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             llama_memory_t   mem_other,
      const layer_filter_cb & filter,
      const  layer_reuse_cb & reuse,
@@ -3445,7 +3453,7 @@ index 8ce8e01..cae75a3 100644
  }
  
  llama_kv_cache_iswa::llama_kv_cache_iswa(
-@@ -47,7 +48,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+@@ -47,7 +49,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             llama_memory_t   mem_other,
      const layer_filter_cb & filter,
      const  layer_reuse_cb & reuse,
@@ -3455,7 +3463,7 @@ index 8ce8e01..cae75a3 100644
  
      // chain filters
      const layer_filter_cb filter_base = [&](int32_t il) {
-@@ -95,7 +97,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+@@ -95,7 +98,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
      kv_base = std::make_unique<llama_kv_cache>(
              model, no_alloc, hparams, type_k, type_v,
              v_trans, offload, unified, size_base, n_seq_max,
@@ -3465,7 +3473,7 @@ index 8ce8e01..cae75a3 100644
  
      LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
  
-@@ -111,6 +114,25 @@ void llama_kv_cache_iswa::clear(bool data) {
+@@ -111,6 +115,25 @@ void llama_kv_cache_iswa::clear(bool data) {
  }
  
  bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -3491,7 +3499,7 @@ index 8ce8e01..cae75a3 100644
      bool res = true;
  
      res = res & kv_base->seq_rm(seq_id, p0, p1);
-@@ -120,6 +142,14 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+@@ -120,6 +143,14 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
  }
  
  void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -3506,7 +3514,7 @@ index 8ce8e01..cae75a3 100644
      kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
      kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
  }
-@@ -157,6 +187,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
+@@ -157,6 +188,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
  }
  
  llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -3535,7 +3543,7 @@ index 8ce8e01..cae75a3 100644
      // first try simple split
      do {
          if (!unified) {
-@@ -254,14 +306,24 @@ bool llama_kv_cache_iswa::get_can_shift() const {
+@@ -254,14 +307,24 @@ bool llama_kv_cache_iswa::get_can_shift() const {
             kv_base->get_size() == kv_swa->get_size();
  }
  

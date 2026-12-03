@@ -8,6 +8,7 @@ Long-context serving hits a memory wall because the KV cache grows linearly with
 
 | I want to... | Go to |
 |---|---|
+| Check whether my OS / GPU is supported | [Platform and backend support](#platform-and-backend-support) |
 | Check whether my model is supported | [Supported models](#supported-models) and [`docs/SUPPORTED_MODELS.md`](docs/SUPPORTED_MODELS.md) |
 | Copy a working launch command | [Quickstart](#quickstart) |
 | Tune presets or understand a limitation | [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md) |
@@ -30,6 +31,18 @@ Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)*
 
 ---
 
+## Platform and backend support
+
+| Platform / GPU backend | `llama.cpp` | SGLang | vLLM V1 (Mode 1) | Extent & notes |
+|---|---|---|---|---|
+| **Linux + NVIDIA CUDA** (`sm_75` to `sm_120`) | **Live-verified** | **Live-verified** | **Live-verified** | Primary target. Full sparse offload, UVA + non-UVA staging fallback, CUDA graphs, `-np 1..256`, `OKVS1`/`OKVP1` RAM/NVMe caches, and `NEXTN` MTP in SGLang. Verified on T4, L4, A100, and H100. |
+| **macOS + Apple Silicon (Metal)** | **Live-verified** | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8` and `Sphere+WHT4`, `-np 1..256`, `OKVS1` prompt cache. Verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 standalone Metal tests; bare-metal Apple7+ M1/M2/M3/M4/M5 needed for on-GPU Metal FlashAttention). |
+| **Windows + NVIDIA CUDA (MSVC)** | **Experimental (community-built)** | Not supported | Not supported | Uses the same CUDA core (`oasiskv_ggml_cuda.cu`, no POSIX-only APIs; MSVC `<stdexcept>` header fix included). Not yet CI-tested or benchmarked by us on Windows hardware; issue reports welcome. |
+| **Linux + AMD ROCm / HIP** (`gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`) | **Compile-verified** | Not supported | Not supported | HIP backend (`oasiskv_gpu_compat.cuh`, `hipcc`) compiles cleanly across all 5 wave64/wave32 targets with zero OasisKV warnings and zero register spills; live AMD GPU hardware testing is pending. |
+| **Vulkan / SYCL / CPU-only** | Not supported | Not supported | Not supported | Rejected at init (`--oasiskv` requires a CUDA, HIP, or Metal GPU backend). |
+
+---
+
 ## Quickstart
 
 ### `llama.cpp` (single user or parallel slots)
@@ -43,6 +56,11 @@ python3 integrations/llamacpp/apply_llamacpp_wiring.py /tmp/llama.cpp
 cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-cuda \
   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86;89" -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-bench llama-cli -j
+
+# Or Apple Silicon Metal (macOS):
+# cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build-metal \
+#   -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_BUILD_TYPE=Release
+# cmake --build /tmp/llama.cpp/build-metal --target llama-server llama-bench llama-cli -j
 
 # Qwen3.6-35B-A3B (GDN hybrid) at 256K, quality preset
 /tmp/llama.cpp/build-cuda/bin/llama-server \
