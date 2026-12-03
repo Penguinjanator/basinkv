@@ -1,6 +1,6 @@
 [project]
 name = "basinkv"
-version = "0.1.0"
+version = "0.1.1"
 description = "Bounded-VRAM sparse KV serving (SphereIndex, WHT-INT4, tiered RAM/NVMe prefix caches, and 1-hop successor co-fetch) for llama.cpp, SGLang, and vLLM V1"
 readme = "README.md"
 license = "Apache-2.0"

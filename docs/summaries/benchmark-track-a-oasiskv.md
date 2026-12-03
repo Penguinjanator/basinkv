@@ -1031,3 +1031,13 @@ Paired live SGLang runs (`context_length = 262,144`, `chunked_prefill_size = 8,1
 | **`Gemma 3 4B`** (`unsloth/gemma-3-4b-it`) | `wht_int4` | 7 (`g0..g6`) | **`455.98 MB`** (`1.97x` smaller) | `9.664s` | **`0.503s`** | **`0.556s`** (exact) | **4/4 PASS** (`68241.`) |
 | **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | `int8` | 6 (`g0..g5`) | `1,451.46 MB` | `3.258s` | `0.849s` (`3.84x`) | `0.941s` (`3.46x`) | **4/4 PASS** (`68241.`) |
 | **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | `wht_int4` | 6 (`g0..g5`) | **`736.46 MB`** (`1.97x` smaller) | `1.354s` | **`0.646s`** (`2.10x`, exact) | **`0.694s`** (exact) | **4/4 PASS** (`68241.`) |
+
+#### C. Live SGLang Hybrid SWA `OKVP1` Prefix Caching (Modal A100-80GB, `a3f0bff5`, `Quest + INT8`, `16,037`-token Dual-Needle Prompt)
+
+Shared `16,000`-token prefix carrying a deep global needle (`84921` at ~30% depth, full-attention layers) plus an in-window local needle (`39517` ~100 tokens before prefix end, SWA layers). All runs executed end-to-end through `sglang.launch_server` wired with `apply_wiring.py` (`W = 2,048`, `C = 8`, `streaming_prefill = true`, `0` OasisKV warnings):
+
+| Model (HF Checkpoint) | `cache_mode` | `OKVP1` Size & Bounded SWA Span | Cold Q1 (`0` cached) | Warm Exact Q1 (`16,032` cached) | Warm Sub-Prefix Q2 (`16,000` cached, SWA needle) | Cold Restart NVMe Q1 / Q2 | Warnings |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`Gemma 4 E4B` (Shared-KV)** (`google/gemma-4-E4B-it`) | `nvme` | `204.22 MB` (`[15008, 16032)`, `1,024` tok) | `3.220s` (`84921.`) | **`0.319s`** (`10.1x`, exact) | **`0.523s`** (`6.2x`, `39517.`) | **`0.466s` / `0.323s`** (`6.9x` / `10.0x`, exact) | `0` |
+| **`Gemma 4 E4B` (Shared-KV)** (`google/gemma-4-E4B-it`) | `mixed` | RAM-resident hot set | `2.041s` (`84921.`) | **`0.226s`** (`9.0x`, exact) | **`0.342s`** (`6.0x`, `39517.`) | n/a (RAM hot) | `0` |
+| **`Gemma 4 26B-A4B`** (`google/gemma-4-26B-A4B-it`) | `nvme` | `567.75 MB` (`[13984, 16032)`, `2,048` tok) | `4.908s` (`84921.`) | **`1.796s`** (`2.7x`, exact) | **`1.167s`** (`4.2x`, `39517.`) | **`0.877s` / `0.627s`** (`5.6x` / `7.8x`, both PASS) | `0` |

@@ -91,7 +91,7 @@ Validated on CPU unit/parity suites and end-to-end on bare-metal A100-80GB and H
   - **H100-80GB (`Qwen3.8-27B-FP8`, `B = 16 x 64K`):** `470.4 tok/s` (`1.31x` stock FP8 KV), `130.3 s` batch wall time (`2.03x` faster than stock FP8 KV's `264.8 s`), `16/16` passkeys, `5/5` 64K RULER.
   - **H100-80GB cold block-sparse prefill (`240K`):** `33.38 s` vs `43.88 s` dense streaming TTFT (`-10.50 s`) via fused Triton + 1-launch UVA gather, `40/40` RULER fields (64K to 240K).
   - **H100-80GB 6-arm logit ablation (199K + 4-token `NEXTN` MTP):** established `int8` host KV + Quest `int8` (`alpha = 0.25`) as the recommended quality default matching BF16 runner-up margins.
-  - **A100-80GB SWA and Shared-KV hybrids (`Gemma 4 26B-A4B`, `Gemma 4 E4B`, `Gemma 3 27B`, `gpt-oss 20B`):** 100% exact short greedy parity and 28K passkeys on all four models (`W = 2,048`, `C = 8`, `streaming_prefill = true`, `cache_mode = "off"`).
+  - **A100-80GB SWA and Shared-KV hybrids (`Gemma 4 26B-A4B`, `Gemma 4 E4B`, `Gemma 3 27B`, `gpt-oss 20B`):** 100% exact short greedy parity and 28K passkeys on all four models (`W = 2,048`, `C = 8`, `streaming_prefill = true`), plus live `OKVP1` SWA prefix caching on `Gemma 4 E4B` (`nvme`: `204.22 MB`, `10.1x` warm hit, `6.9x-10.0x` cold restart reload; `mixed`: `9.0x` RAM hit) and `Gemma 4 26B-A4B` (`nvme`: `567.75 MB`, `5.6x-7.8x` cold restart reload, global + in-window SWA needles PASS, `0` warnings).
 
 ## Known Scope & Deliberate Tradeoffs
 
