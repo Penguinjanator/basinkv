@@ -4837,12 +4837,61 @@ class OasisSWATokenToKVPoolAllocator(_SWAAllocatorBase):
     def alloc_device_buffer(self, logical_locs: torch.Tensor) -> tuple[list[int], list[int]]:
         return self.full_attn_allocator.alloc_device_buffer(logical_locs)
 
-    def alloc_restored_prefix(self, prefix_len: int) -> tuple[torch.Tensor, list[int]] | None:
-        # Prefix/session restore only carries full-attention KV snapshots; restoring full IDs
-        # without restoring peer SWA KV and `full_to_swa_index_mapping` would leave SWA window
-        # reads pointing at padding slot 0. Disable until SWA window snapshots are co-restored.
-        del prefix_len
-        return None
+    def alloc_restored_prefix(
+        self, prefix_len: int, *, swa_live_start: int = 0
+    ) -> tuple[torch.Tensor, list[int]] | None:
+        """Allocate full logical locs + W physical pages + peer SWA slots for a restored prefix/session.
+
+        Whole SWA pages are allocated covering `[swa_alloc_start, prefix_len)` where `swa_alloc_start`
+        is `swa_live_start` rounded down to a page, but ONLY `[swa_live_start, prefix_len)` is mapped in
+        `full_to_swa_index_mapping` (with matching in-page offset `p % page_size`); `[0, swa_live_start)`
+        maps to SWA slot 0 so unwritten rounded-slack slots before `swa_live_start` can never be read or
+        mistaken for live data on a later re-cache. For an unaligned `prefix_len`, the tail of the last
+        SWA page stays owned by this request and `alloc_decode` / `alloc_extend` (which continue at
+        `translate(last_loc) + 1`) write into it seamlessly. Because `swa_alloc_start <= swa_live_start
+        < prefix_len`, every allocated SWA page has at least one mapped token in `[swa_live_start,
+        prefix_len)`, so `free()` / `free_swa()` return all of them. Returns None (with nothing leaked)
+        when capacity is short or the request is unsupported.
+        """
+        if self._swa_req_ring or prefix_len <= 0 or not (0 <= swa_live_start < prefix_len):
+            return None
+        B = self.page_size
+        swa_live_i = int(swa_live_start)
+        swa_alloc_start = (swa_live_i // B) * B
+        swa_need = int(prefix_len) - swa_alloc_start
+        n_swa_pages = (swa_need + B - 1) // B
+        if n_swa_pages * B > self.swa_attn_allocator.available_size():
+            return None
+        res = self.full_attn_allocator.alloc_restored_prefix(int(prefix_len))
+        if res is None:
+            return None
+        locs, kept_phys = res
+        swa_locs: torch.Tensor | None = None
+        try:
+            swa_locs = self.swa_attn_allocator.alloc(n_swa_pages * B)
+            if swa_locs is None:
+                raise MemoryError("SWA allocator could not provide restored-prefix pages")
+            swa_locs = swa_locs.to(device=self.device, dtype=torch.int64)
+            if B > 1:
+                # Paged SWA allocators hand out whole pages in order; the in-page offset must match.
+                offs = torch.arange(n_swa_pages * B, dtype=torch.int64, device=self.device) % B
+                if not bool(((swa_locs % B) == offs).all()):
+                    raise RuntimeError("SWA allocator returned non page-ordered slots for a restored prefix")
+            locs_i = locs.to(torch.int64)
+            if swa_live_i > 0:
+                self.clear_full_to_swa_mapping(locs_i[:swa_live_i])
+            slack = swa_live_i - swa_alloc_start
+            self.set_full_to_swa_mapping(locs_i[swa_live_i:], swa_locs[slack:swa_need])
+        except BaseException as exc:
+            if swa_locs is not None:
+                self.clear_full_to_swa_mapping(locs.to(torch.int64))
+                self.swa_attn_allocator.free(swa_locs)
+            self.full_attn_allocator.free_phys_pages_list(kept_phys)
+            self.full_attn_allocator.free(locs)
+            if isinstance(exc, MemoryError):
+                return None
+            raise
+        return locs, kept_phys
 
     def release_staging_pages_for_locs(self, logical_locs: torch.Tensor) -> list[int]:
         return self.full_attn_allocator.release_staging_pages_for_locs(logical_locs)

@@ -921,6 +921,14 @@ edit("model_executor/model_runner.py",
             or getattr(getattr(self.model_config, "hf_config", None), "rel_extent", 0)
             or 0
         )
+        # Hybrid SWA prefix/session cache co-saves the SWA window ending at each cached length; prefer the
+        # layer-level window (`window_left`, exact) and fall back to HF `sliding_window` (one token wider).
+        _swa_size = getattr(self, "sliding_window_size", None)
+        if not _swa_size or int(_swa_size) <= 0:
+            _swa_size = (
+                getattr(getattr(self.model_config, "hf_text_config", None), "sliding_window", None)
+                or getattr(getattr(self.model_config, "hf_config", None), "sliding_window", None)
+            )
         self.oasiskv_coordinator = OasisKVCoordinator(
             pool=oasis_pool,
             allocator=self.token_to_kv_pool_allocator,
@@ -934,6 +942,7 @@ edit("model_executor/model_runner.py",
             pp_rank=int(getattr(_par, "pp_rank", 0) or 0),
             pp_size=int(getattr(_par, "pp_size", 1) or 1),
             rel_extent=_rel_extent,
+            sliding_window_size=int(_swa_size) if _swa_size and int(_swa_size) > 0 else None,
         )
 
     def maybe_init_hisparse_coordinator(self):
@@ -1690,7 +1699,7 @@ edit("managers/schedule_batch.py",
             self.oasiskv_coordinator is not None
             and getattr(self.oasiskv_coordinator, "cache_mode", "off") != "off"
             and getattr(self.token_to_kv_pool_allocator, "state", None) is None
-            and not getattr(self.token_to_kv_pool_allocator, "has_window_pool", False)
+            and not getattr(self.token_to_kv_pool_allocator, "swa_req_ring", False)
         ):
             from sglang.srt.mem_cache.allocation import alloc_req_slots, kv_storage_of
 
@@ -1726,13 +1735,18 @@ edit("managers/schedule_batch.py",
                     if _hit is not None and 0 < _hit[0] < len(_full_fill):
                         _row = alloc_req_slots(
                             _oasis_storage,
-                            self.token_to_kv_pool_allocator.state,
+                            getattr(self.token_to_kv_pool_allocator, "state", None),
                             [_r],
                             self.tree_cache,
                         )[0]
-                        _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
-                            _full_fill, _row, leave_last_token=True
-                        )
+                        _matched = 0
+                        try:
+                            _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
+                                _full_fill, _row, leave_last_token=True
+                            )
+                        finally:
+                            if _matched <= 0 and _r.kv.holds_kv:
+                                _oasis_storage.release_row(_r)
                         if _matched > 0:
                             _r.prefix_len = _matched
                             _r.kv.kv_allocated_len = _matched

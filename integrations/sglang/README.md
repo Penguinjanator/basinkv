@@ -1,6 +1,6 @@
 # BasinKV for SGLang
 
-Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching (note: hybrid SWA models currently require `cache_mode = "off"`).
+Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching and session spill/restore (including paged `SWAKVPool` SWA hybrids; `swa_req_ring=True` and Inkling 2 `rel_extent > 0` require `cache_mode = "off"`).
 
 For v0.1 compatibility, server flags and Python modules retain the `oasiskv` namespace.
 
@@ -69,17 +69,17 @@ python3 -m sglang.launch_server \
 - **Lossless host KV (abundant host RAM):** Set `"pcie_quant": "none"` to keep uncompressed BF16 in pinned host slabs.
 - **Pure full-attention models (`Qwen3-8B`, Llama-3):** Set `"resident_tokens": 4096`.
 - **Cold block-sparse prefill (`123K-240K+` cold prompts):** Add `"sparse_prefill": true` and the timing or quality `sparse_prefill_*` keys documented in [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md).
-- **Tiered RAM/NVMe prefix caching (`OKVP1`):** Add `"cache_mode": "mixed"`, `"prefix_cache_dir": "/nvme/basinkv_sglang"`, `"prefix_cache_ram_gb": 8.0`, `"prefix_cache_nvme_gb": 64.0`. Not available on SWA hybrids yet (see below).
+- **Tiered RAM/NVMe prefix caching (`OKVP1`):** Add `"cache_mode": "mixed"`, `"prefix_cache_dir": "/nvme/basinkv_sglang"`, `"prefix_cache_ram_gb": 8.0`, `"prefix_cache_nvme_gb": 64.0`. Works on dense GQA/MHA models and paged `SWAKVPool` SWA hybrids (which co-save a bounded lossless SWA window tail alongside compressed full-attention KV; `swa_req_ring=True` and Inkling 2 `rel_extent > 0` remain `cache_mode = "off"`).
 
 ### SWA, Shared-KV, and Looped Hybrids (Gemma 2/3/4, gpt-oss, Inkling 2)
 
-Live checks on A100-80GB used `W = 2,048`, `C = 8`, and streaming prefill. The prefix cache must stay off on these models (`cache_mode = "off"`, the default); enabling it raises at init.
+Live checks on A100-80GB used `W = 2,048`, `C = 8`, and streaming prefill. Paged `SWAKVPool` hybrids support `cache_mode` in `{"off", "ram", "nvme", "mixed"}` (the example below shows `"mixed"` with NVMe prefix caching; omit or set `"cache_mode": "off"` to disable). Per-request SWA rings (`swa_req_ring=True`) and Inkling 2 (`rel_extent > 0`) still require `cache_mode = "off"` and raise loudly at init if enabled.
 
 ```bash
 python3 -m sglang.launch_server \
   --model-path google/gemma-4-26B-A4B-it --context-length 131072 \
   --enable-oasiskv --attention-backend oasiskv --disable-radix-cache --page-size 16 \
-  --oasiskv-config '{"resident_tokens":2048,"transfer_cap_c":8,"pcie_quant":"int8","index_quant":"int8","quest_alpha":0.25,"lazy_host_slabs":true,"streaming_prefill":true,"cache_mode":"off"}'
+  --oasiskv-config '{"resident_tokens":2048,"transfer_cap_c":8,"pcie_quant":"int8","index_quant":"int8","quest_alpha":0.25,"lazy_host_slabs":true,"streaming_prefill":true,"cache_mode":"mixed","prefix_cache_dir":"/nvme/basinkv_gemma4","prefix_cache_ram_gb":4.0,"prefix_cache_nvme_gb":32.0}'
 ```
 
 The same config works for `google/gemma-4-E4B-it` (Shared-KV tail layers are deduplicated automatically), Gemma 3, and `openai/gpt-oss-20b`. For Inkling 2 Mini, `local_blocks` is raised automatically to cover the relative-bias extent; the pinned SGLang commit registers only `InklingForConditionalGeneration`, so `inkling2_loop` checkpoints wait on upstream.

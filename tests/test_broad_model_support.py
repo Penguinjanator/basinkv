@@ -1409,9 +1409,12 @@ def test_sglang_gpt_oss_kwargs_sinks_and_per_query_sinks() -> None:
                 torch.testing.assert_close(out_v[t : t + 1], ref_t, atol=1e-4, rtol=1e-4)
 
 
-def test_sglang_hybrid_swa_prefix_restore_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1 #5: Hybrid SWA models must reject prefix/session cache BEFORE creating OasisPrefixCache
-    (never scanning or evicting persisted `.okvp1` NVMe snapshots on a failed launch)."""
+def test_sglang_hybrid_swa_prefix_cache_rejects_unknown_window_before_nvme_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #5 (updated for Track G): hybrid SWA prefix/session caching is supported, but a launch that
+    cannot resolve `sliding_window_size` must still fail BEFORE creating OasisPrefixCache (never
+    scanning or evicting persisted `.okvp1` NVMe snapshots on a failed launch)."""
     import integrations.sglang.oasiskv_coordinator as _oc
 
     full_pool, swa_pool, _wrapper, alloc, req_to_token, _coord, _backend = _build_swa_oasis_stack(
@@ -1427,7 +1430,15 @@ def test_sglang_hybrid_swa_prefix_restore_disabled(tmp_path: Path, monkeypatch: 
         sink_blocks=1,
         local_blocks=1,
     )
-    assert alloc.alloc_restored_prefix(16) is None
+    # Restored-prefix allocation now maps peer SWA slots (Track G); a full release leaks nothing.
+    res = alloc.alloc_restored_prefix(16)
+    assert res is not None
+    locs, kept = res
+    assert (alloc.translate_loc_from_full_to_swa(locs) > 0).all()
+    alloc.free_phys_pages_list(kept)
+    alloc.free(locs)
+    assert alloc.swa_available_size() == swa_pool.size
+    assert alloc.conserve_available_size() == alloc.size_full
 
     # Spy on OasisPrefixCache constructor to prove it is NEVER invoked for any rejected mode.
     def _forbid_prefix_cache(*_a: Any, **_kw: Any) -> Any:
@@ -1444,7 +1455,7 @@ def test_sglang_hybrid_swa_prefix_restore_disabled(tmp_path: Path, monkeypatch: 
         '{"cache_mode": "nvme", "prefix_cache_dir": "' + str(nvme_dir) + '", "prefix_cache_nvme_gb": 0.000001}',
         '{"cache_mode": "mixed", "prefix_cache_dir": "' + str(nvme_dir) + '", "prefix_cache_nvme_gb": 0.000001}',
     ):
-        with pytest.raises(ValueError, match="hybrid SWA"):
+        with pytest.raises(ValueError, match="hybrid SWA.*sliding_window_size"):
             OasisKVCoordinator(
                 pool=full_pool,
                 allocator=alloc,

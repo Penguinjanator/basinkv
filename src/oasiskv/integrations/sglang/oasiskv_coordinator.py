@@ -21,6 +21,7 @@ Responsibilities
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import logging
 import math
@@ -30,11 +31,13 @@ from typing import Any, Sequence
 import torch
 
 from oasiskv.prefix_cache import (
+    _DTYPE_TO_NAME,
     CacheMode,
     CacheTier,
     OasisPrefixCache,
     PrefixCacheConfig,
     build_config_sig,
+    swa_window_covers,
 )
 from oasiskv.selector import (
     delta_select_and_evict_device,
@@ -214,6 +217,8 @@ class OasisKVCoordinator:
         pp_rank: int = 0,
         pp_size: int = 1,
         rel_extent: int = 0,
+        sliding_window_size: int | None = None,
+        swa_max_snapshot_tokens: int | None = None,
     ) -> None:
         self.pool = pool
         self.allocator = allocator
@@ -231,6 +236,23 @@ class OasisKVCoordinator:
         self.use_cuda = self.device.type == "cuda"
         self.max_bs = max_bs
         self._has_swa_window_pool = bool(getattr(allocator, "has_window_pool", False))
+        # Hybrid SWA: the sliding-window KV lives in a separate native SGLang pool that prefix/session
+        # snapshots must co-save (lossless) next to the compressed full-attention KV.
+        self._swa_kv_pool: Any = None
+        self._swa_window_size: int | None = None
+        self._swa_max_snapshot_tokens: int | None = (
+            int(swa_max_snapshot_tokens) if swa_max_snapshot_tokens is not None else None
+        )
+        self._swa_geo_cache: dict[str, Any] | None = None
+        if self._has_swa_window_pool:
+            kvcache = allocator.get_kvcache() if hasattr(allocator, "get_kvcache") else None
+            self._swa_kv_pool = getattr(kvcache, "swa_kv_pool", None)
+            raw_win = sliding_window_size
+            if raw_win is None:
+                raw_win = getattr(kvcache, "sliding_window_size", None)
+            if raw_win is None:
+                raw_win = getattr(self._swa_kv_pool, "sliding_window_size", None)
+            self._swa_window_size = int(raw_win) if raw_win is not None else None
         if prefix_cache is None and config_json is not None:
             pc_cfg, pc_min_blks, pc_model_id = parse_prefix_cache_config(
                 config_json,
@@ -240,12 +262,9 @@ class OasisKVCoordinator:
                 pp_rank=pp_rank,
                 pp_size=pp_size,
             )
-            if self._has_swa_window_pool and pc_cfg is not None and (pc_cfg.cache_mode or "off") != "off":
-                raise ValueError(
-                    "OasisKV prefix/session cache restore is not yet supported on hybrid SWA models "
-                    "(restoring full-attention KV alone would leave SWA window KV unpopulated); "
-                    "set cache_mode='off'."
-                )
+            if pc_cfg is not None and (pc_cfg.cache_mode or "off") != "off":
+                # Validate BEFORE constructing OasisPrefixCache so a rejected launch never scans/evicts NVMe.
+                self._check_swa_prefix_cache_supported(allocator)
             self.prefix_cache: OasisPrefixCache | None = (
                 OasisPrefixCache(pc_cfg) if pc_cfg is not None else None
             )
@@ -253,15 +272,10 @@ class OasisKVCoordinator:
             self.prefix_cache_model_id = pc_model_id
         else:
             if (
-                self._has_swa_window_pool
-                and prefix_cache is not None
+                prefix_cache is not None
                 and (getattr(getattr(prefix_cache, "cfg", None), "cache_mode", None) or "off") != "off"
             ):
-                raise ValueError(
-                    "OasisKV prefix/session cache restore is not yet supported on hybrid SWA models "
-                    "(restoring full-attention KV alone would leave SWA window KV unpopulated); "
-                    "set cache_mode='off'."
-                )
+                self._check_swa_prefix_cache_supported(allocator)
             self.prefix_cache = prefix_cache
             self.prefix_cache_min_blocks = max(1, int(prefix_cache_min_blocks))
             self.prefix_cache_model_id = str(prefix_cache_model_id)
@@ -529,11 +543,285 @@ class OasisKVCoordinator:
             return "off"
         return self.prefix_cache.cfg.cache_mode
 
+    def _check_swa_prefix_cache_supported(self, allocator: Any) -> None:
+        """Fail loudly at launch when prefix/session caching cannot be lossless on this hybrid SWA layout."""
+        if not self._has_swa_window_pool:
+            return
+        what = "OasisKV prefix/session cache on hybrid SWA models"
+        if getattr(allocator, "swa_req_ring", False):
+            raise ValueError(
+                f"{what} does not support per-request SWA rings (swa_req_ring=True); set cache_mode='off'."
+            )
+        if self.rel_extent > 0:
+            raise ValueError(
+                f"{what} does not support rel_extent={self.rel_extent} (Inkling 2 looped ShortConv state is not "
+                "snapshotted); set cache_mode='off'."
+            )
+        if self._swa_kv_pool is None:
+            raise ValueError(
+                f"{what} requires allocator.get_kvcache().swa_kv_pool to co-save sliding-window KV; "
+                "set cache_mode='off'."
+            )
+        if self._swa_window_size is None or self._swa_window_size <= 0:
+            raise ValueError(
+                f"{what} requires a positive sliding_window_size (got {self._swa_window_size!r}); pass "
+                "OasisKVCoordinator(sliding_window_size=...) or set cache_mode='off'."
+            )
+        self._swa_geometry()
+
+    def _swa_geometry(self) -> dict[str, Any]:
+        """Exact SWA pool geometry recorded in the config signature (cached; raises on unsupported layouts)."""
+        if self._swa_geo_cache is not None:
+            return self._swa_geo_cache
+        pool = self._swa_kv_pool
+        n_layers = int(getattr(pool, "layer_num", 0) or 0)
+        if n_layers <= 0:
+            raise ValueError(f"Hybrid SWA prefix cache: swa_kv_pool.layer_num must be positive, got {n_layers}")
+        start_layer = int(getattr(pool, "start_layer", 0) or 0)
+        k0, v0 = pool.get_kv_buffer(start_layer)
+        if k0.ndim not in (3, 4) or v0.ndim != k0.ndim:
+            raise ValueError(f"Hybrid SWA prefix cache: unsupported SWA KV buffer ndim k={k0.ndim} v={v0.ndim}")
+        if int(k0.shape[1]) != int(v0.shape[1]) or k0.dtype != v0.dtype:
+            raise ValueError("Hybrid SWA prefix cache: SWA K/V buffers disagree on head count or dtype")
+        dtype_name = _DTYPE_TO_NAME.get(k0.dtype)
+        if dtype_name is None:
+            raise ValueError(f"Hybrid SWA prefix cache: SWA KV dtype {k0.dtype} cannot be snapshotted losslessly")
+        kvcache = self.allocator.get_kvcache() if hasattr(self.allocator, "get_kvcache") else None
+        mapping = getattr(kvcache, "layers_mapping", None)
+        swa_ids = (
+            sorted(int(gid) for gid, (_idx, is_swa) in mapping.items() if is_swa)
+            if isinstance(mapping, dict)
+            else []
+        )
+        geo = {
+            "swa_num_layers": n_layers,
+            "swa_num_kv_heads": int(k0.shape[1]),
+            "swa_head_dim_k": int(k0.shape[-1]),
+            "swa_head_dim_v": int(v0.shape[-1]),
+            "swa_dtype": dtype_name,
+            "swa_window_size": int(self._swa_window_size or 0),
+            "swa_start_layer": start_layer,
+            "swa_layer_ids": swa_ids,
+        }
+        self._swa_geo_cache = geo
+        return geo
+
     def _prefix_config_sig(self) -> dict[str, Any]:
         sig = build_config_sig(self.cfg, model_id=self.prefix_cache_model_id)
         if self.pool.has_shared_kv:
             sig["layer_kv_source"] = list(self.pool.layer_kv_source)
+        if self._has_swa_window_pool:
+            sig.update(self._swa_geometry())
         return sig
+
+    def _swa_hit_validator(self):
+        """Match-time check that a candidate snapshot's saved SWA span covers the window ending at the match."""
+        if not self._has_swa_window_pool or self.prefix_cache is None:
+            return None
+        pc = self.prefix_cache
+        window = int(self._swa_window_size or 0)
+
+        def _covers(key: str, cand_len: int, _tier: CacheTier) -> bool:
+            return swa_window_covers(pc.get_snapshot_resident_meta(key), cand_len, window)
+
+        return _covers
+
+    def _cache_match(self, token_ids: Sequence[int]) -> tuple[int, str, CacheTier] | None:
+        assert self.prefix_cache is not None
+        return self.prefix_cache.match_prefix(
+            token_ids,
+            self._prefix_config_sig(),
+            min_blocks=self.prefix_cache_min_blocks,
+            validator=self._swa_hit_validator(),
+        )
+
+    # ---- SWA window KV IO (mirrors OasisKVAttnBackend._swa_read_kv addressing for 3D / 4D buffers)
+    def _swa_gather(self, layer: int, swa_locs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        k_buf, v_buf = self._swa_kv_pool.get_kv_buffer(layer)
+        idx = swa_locs.to(device=k_buf.device, dtype=torch.int64)
+        if k_buf.ndim == 3:
+            return k_buf[idx], v_buf[idx]
+        page_sz = k_buf.shape[2]
+        pg, off = idx // page_sz, idx % page_sz
+        return k_buf[pg, :, off, :], v_buf[pg, :, off, :]
+
+    def _swa_scatter(self, layer: int, swa_locs: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+        k_buf, v_buf = self._swa_kv_pool.get_kv_buffer(layer)
+        idx = swa_locs.to(device=k_buf.device, dtype=torch.int64)
+        k = k.to(device=k_buf.device)
+        v = v.to(device=v_buf.device)
+        if k_buf.ndim == 3:
+            k_buf[idx] = k
+            v_buf[idx] = v
+            return
+        page_sz = k_buf.shape[2]
+        pg, off = idx // page_sz, idx % page_sz
+        k_buf[pg, :, off, :] = k
+        v_buf[pg, :, off, :] = v
+
+    def _swa_required_tokens(self, seq_len: int) -> int:
+        """Tokens a query at position `seq_len` reads from the SWA pool: keys `[seq_len - window, seq_len)`.
+
+        The backend attends `k_pos >= q_pos - window_left`, so passing the layer's `sliding_window_size`
+        (`window_left`) is exact; passing HF `sliding_window` (`window_left + 1`) keeps one extra token.
+        """
+        return min(int(seq_len), int(self._swa_window_size or 0))
+
+    def _swa_bytes_per_token(self, geo: dict[str, Any]) -> int:
+        start_layer = int(geo.get("swa_start_layer", 0))
+        k0, _ = self._swa_kv_pool.get_kv_buffer(start_layer)
+        elem_bytes = int(k0.element_size())
+        return (
+            int(geo["swa_num_layers"])
+            * int(geo["swa_num_kv_heads"])
+            * (int(geo["swa_head_dim_k"]) + int(geo["swa_head_dim_v"]))
+            * elem_bytes
+        )
+
+    def _prefix_cache_max_snapshot_bytes(self) -> int:
+        if self.prefix_cache is None:
+            return 0
+        cfg = self.prefix_cache.cfg
+        mode = cfg.cache_mode
+        if mode == "ram":
+            return int(cfg.ram_budget_bytes)
+        if mode == "nvme":
+            return int(cfg.nvme_budget_bytes)
+        if mode == "mixed":
+            return max(int(cfg.ram_budget_bytes), int(cfg.nvme_budget_bytes))
+        return 0
+
+    @torch.no_grad()
+    def _extract_swa_snapshot_window(
+        self, row: int, eff_len: int, *, exact_only: bool = False
+    ) -> tuple[dict[str, torch.Tensor], dict[str, Any]] | None:
+        """Copy a bounded trailing live SWA span `[save_start, eff_len)` of `row` to CPU, or None if unavailable.
+
+        - `exact_only=True` (`spill_session`): saves only the exact required window `[eff_len - req, eff_len)`,
+          because sessions are never sliced to shorter sub-prefixes.
+        - `exact_only=False` (`cache_request_prefix`): caps saved SWA history to `swa_max_snapshot_tokens`
+          (default: `ceil_align(2 * window, block_size)`) and respects the active cache byte budget before
+          allocating host memory, preventing multi-GB spikes on long prompts whose SWA pages are not yet evicted.
+        """
+        geo = self._swa_geometry()
+        full_locs = self.req_to_token[int(row), :eff_len].to(torch.int64)
+        swa_locs = self.allocator.translate_loc_from_full_to_swa(
+            full_locs.to(self.allocator.full_to_swa_index_mapping.device)
+        ).to(torch.int64)
+        dead = torch.nonzero(swa_locs <= 0).flatten()
+        live_start = int(dead[-1].item()) + 1 if dead.numel() > 0 else 0
+        req_tokens = self._swa_required_tokens(eff_len)
+        if eff_len - live_start < req_tokens or live_start >= eff_len:
+            if not exact_only:
+                logger.warning(
+                    "OasisKV prefix cache skipped for row %d: SWA window ending at %d tokens was already evicted",
+                    int(row),
+                    int(eff_len),
+                )
+            return None
+        if exact_only:
+            save_start = max(live_start, int(eff_len) - req_tokens)
+        else:
+            window = int(self._swa_window_size or 0)
+            B = max(1, int(self.cfg.block_size))
+            if self._swa_max_snapshot_tokens is not None:
+                cap_toks = max(req_tokens, int(self._swa_max_snapshot_tokens))
+            else:
+                cap_toks = max(req_tokens, ((2 * window + B - 1) // B) * B)
+            bytes_per_tok = self._swa_bytes_per_token(geo)
+            max_budget = self._prefix_cache_max_snapshot_bytes()
+            if max_budget > 0 and bytes_per_tok > 0:
+                if req_tokens * bytes_per_tok > max_budget:
+                    logger.warning(
+                        "OasisKV prefix cache skipped for row %d: required SWA window (%d tokens, %d B) "
+                        "exceeds cache budget (%d B)",
+                        int(row),
+                        req_tokens,
+                        req_tokens * bytes_per_tok,
+                        max_budget,
+                    )
+                    return None
+                budget_cap_toks = max(req_tokens, (max_budget // 2) // bytes_per_tok)
+                cap_toks = min(cap_toks, budget_cap_toks)
+            save_start = max(live_start, int(eff_len) - cap_toks)
+        live = swa_locs[save_start:eff_len]
+        start_layer = int(geo.get("swa_start_layer", 0))
+        ks: list[torch.Tensor] = []
+        vs: list[torch.Tensor] = []
+        for l in range(geo["swa_num_layers"]):
+            k_l, v_l = self._swa_gather(start_layer + l, live)
+            ks.append(k_l)
+            vs.append(v_l)
+        # torch.stack allocates a fresh tensor; .cpu() produces a fresh host copy when on GPU (no redundant .clone()).
+        swa_tensors = {
+            "k": torch.stack(ks, dim=0).cpu().contiguous(),
+            "v": torch.stack(vs, dim=0).cpu().contiguous(),
+        }
+        swa_meta = {
+            "live_start": save_start,
+            "live_end": int(eff_len),
+            "window_tokens": int(self._swa_window_size or 0),
+            "num_swa_layers": geo["swa_num_layers"],
+            "num_swa_kv_heads": geo["swa_num_kv_heads"],
+            "swa_head_dim_k": geo["swa_head_dim_k"],
+            "swa_head_dim_v": geo["swa_head_dim_v"],
+            "swa_dtype": geo["swa_dtype"],
+        }
+        return swa_tensors, swa_meta
+
+    def _attach_swa_window(self, snap: Any, ext: tuple[dict[str, torch.Tensor], dict[str, Any]]) -> Any:
+        swa_tensors, swa_meta = ext
+        meta = dict(snap.resident_meta or {})
+        meta["swa"] = swa_meta
+        return replace(snap, config_sig=self._prefix_config_sig(), swa_tensors=swa_tensors, resident_meta=meta)
+
+    def _validate_swa_snapshot(self, snap: Any, target_len: int) -> int:
+        """Check a snapshot's SWA payload against this pool BEFORE any allocation; return its `live_start`."""
+        if snap.swa_tensors is None:
+            raise ValueError("snapshot has no SWA window KV (saved without hybrid SWA support)")
+        swa = snap.swa_meta()
+        if swa is None:
+            raise ValueError("snapshot has swa_tensors but no valid resident_meta['swa']")
+        geo = self._swa_geometry()
+        mismatches = [
+            f"{k}: snapshot={snap.config_sig.get(k)!r} != pool={v!r}"
+            for k, v in geo.items()
+            if snap.config_sig.get(k) != v
+        ]
+        if mismatches:
+            raise ValueError("SWA geometry mismatch: " + "; ".join(mismatches))
+        live_start, live_end = swa["live_start"], swa["live_end"]
+        if swa["window_tokens"] != geo["swa_window_size"]:
+            raise ValueError(f"SWA window mismatch: snapshot={swa['window_tokens']} != pool={geo['swa_window_size']}")
+        if live_end != int(target_len):
+            raise ValueError(f"SWA live_end ({live_end}) != restore length ({target_len})")
+        if live_start > int(target_len) - self._swa_required_tokens(target_len):
+            raise ValueError(
+                f"SWA live span [{live_start}, {live_end}) does not cover the window required at {target_len}"
+            )
+        T = live_end - live_start
+        k, v = snap.swa_tensors["k"], snap.swa_tensors["v"]
+        exp_k = (geo["swa_num_layers"], T, geo["swa_num_kv_heads"], geo["swa_head_dim_k"])
+        exp_v = (geo["swa_num_layers"], T, geo["swa_num_kv_heads"], geo["swa_head_dim_v"])
+        if tuple(k.shape) != exp_k or tuple(v.shape) != exp_v:
+            raise ValueError(f"SWA tensor shape mismatch: got {tuple(k.shape)}/{tuple(v.shape)}, expected {exp_k}/{exp_v}")
+        if _DTYPE_TO_NAME.get(k.dtype) != geo["swa_dtype"] or v.dtype != k.dtype:
+            raise ValueError(f"SWA tensor dtype mismatch: got {k.dtype}/{v.dtype}, expected {geo['swa_dtype']}")
+        return live_start
+
+    @torch.no_grad()
+    def _restore_swa_snapshot_window(self, locs: torch.Tensor, target_len: int, snap: Any, live_start: int) -> None:
+        """Write the validated SWA span `[live_start, target_len)` into the SWA slots mapped from `locs`."""
+        live_full = locs[live_start:target_len].to(
+            device=self.allocator.full_to_swa_index_mapping.device, dtype=torch.int64
+        )
+        swa_locs = self.allocator.translate_loc_from_full_to_swa(live_full).to(torch.int64)
+        if not bool((swa_locs > 0).all()):
+            raise RuntimeError("restored prefix has unmapped SWA slots inside the required window")
+        k, v = snap.swa_tensors["k"], snap.swa_tensors["v"]
+        start_layer = int(self._swa_geometry().get("swa_start_layer", 0))
+        for l in range(k.shape[0]):
+            self._swa_scatter(start_layer + l, swa_locs, k[l], v[l])
 
     def match_prefix(
         self,
@@ -541,17 +829,17 @@ class OasisKVCoordinator:
         *,
         leave_last_token: bool = True,
     ) -> tuple[int, str, CacheTier] | None:
-        """Find longest block-aligned cached prefix for `token_ids` (RAM or NVMe per `cache_mode`)."""
-        if self._has_swa_window_pool or self.prefix_cache is None or self.cache_mode == "off":
+        """Find longest block-aligned cached prefix for `token_ids` (RAM or NVMe per `cache_mode`).
+
+        On hybrid SWA models a candidate is served only if its saved SWA span covers the window ending at
+        the matched length; otherwise the search falls back to other parents and then shorter prefixes.
+        """
+        if self.prefix_cache is None or self.cache_mode == "off":
             return None
         search_ids = token_ids[:-1] if (leave_last_token and len(token_ids) > 1) else token_ids
         if len(search_ids) < self.prefix_cache_min_blocks * self.cfg.block_size:
             return None
-        return self.prefix_cache.match_prefix(
-            search_ids,
-            self._prefix_config_sig(),
-            min_blocks=self.prefix_cache_min_blocks,
-        )
+        return self._cache_match(search_ids)
 
     @torch.no_grad()
     def try_restore_prefix(
@@ -564,8 +852,9 @@ class OasisKVCoordinator:
         """Match and restore the longest cached prefix into `row` (RAM or NVMe).
 
         Returns `(matched_tokens, logical_locs)`. When `matched_tokens > 0`, `row` is already
-        bound to W GPU pages with `[0, matched_tokens)` loaded into host slabs + compressed index,
-        so the caller only runs `forward_extend` on the uncached suffix `[matched_tokens, S)`.
+        bound to W GPU pages with `[0, matched_tokens)` loaded into host slabs + compressed index
+        (and, on hybrid SWA models, the SWA window ending at `matched_tokens` written into the SWA
+        pool), so the caller only runs `forward_extend` on the uncached suffix `[matched_tokens, S)`.
         """
         hit = self.match_prefix(token_ids, leave_last_token=leave_last_token)
         if hit is None or self.prefix_cache is None:
@@ -577,9 +866,19 @@ class OasisKVCoordinator:
             return 0, None
         if snap is None or snap.seq_len < matched_len:
             return 0, None
-        if snap.seq_len > matched_len:
-            snap = snap.slice_blocks(matched_len // self.cfg.block_size)
-        alloc_res = self.allocator.alloc_restored_prefix(matched_len)
+        swa_live_start = 0
+        try:
+            if snap.seq_len > matched_len:
+                snap = snap.slice_blocks(matched_len // self.cfg.block_size)
+            if self._has_swa_window_pool:
+                swa_live_start = self._validate_swa_snapshot(snap, matched_len)
+        except ValueError as exc:
+            logger.warning("OasisKV prefix restore declined for key %s (falling back to prefill): %s", key, exc)
+            return 0, None
+        if self._has_swa_window_pool:
+            alloc_res = self.allocator.alloc_restored_prefix(matched_len, swa_live_start=swa_live_start)
+        else:
+            alloc_res = self.allocator.alloc_restored_prefix(matched_len)
         if alloc_res is None:
             return 0, None
         locs, kept_pages = alloc_res
@@ -594,11 +893,14 @@ class OasisKVCoordinator:
                 restore_resident_exact=False,
                 seed_resident=True,
             )
+            if self._has_swa_window_pool:
+                self._restore_swa_snapshot_window(locs, matched_len, snap, swa_live_start)
         except Exception as exc:
             bound = self.pool.unbind_request(row_i)
             self.allocator.free_phys_pages_list(bound if bound else kept_pages)
             self.pool.release_host_chunks(row_i)
             self.allocator.free(locs)
+            self.req_to_token[row_i, : min(matched_len, self.req_to_token.shape[1])].zero_()
             logger.warning(
                 "OasisKV prefix restore failed for row %d (falling back to prefill): %s",
                 row_i,
@@ -618,7 +920,11 @@ class OasisKVCoordinator:
         persist_nvme: bool = False,
         seq_len_override: int | None = None,
     ) -> str | None:
-        """Export a block-aligned prefix snapshot of `row` and insert into `prefix_cache`."""
+        """Export a block-aligned prefix snapshot of `row` and insert into `prefix_cache`.
+
+        On hybrid SWA models the live SWA window is co-saved losslessly; if it no longer covers the window
+        ending at the aligned length (evicted before caching), caching is skipped and None is returned.
+        """
         if self.prefix_cache is None or self.cache_mode == "off":
             return None
         row_i = int(row)
@@ -629,9 +935,15 @@ class OasisKVCoordinator:
         aligned = (eff_len // B) * B
         if aligned < self.prefix_cache_min_blocks * B:
             return None
+        self._after_producer()
         self.wait_all()
         self.wait_staging([row_i])
         self.wait_stream_events_for_row(row_i)
+        swa_ext = None
+        if self._has_swa_window_pool:
+            swa_ext = self._extract_swa_snapshot_window(row_i, aligned)
+            if swa_ext is None:
+                return None
         snap = self.pool.export_snapshot(
             row_i,
             model_id=self.prefix_cache_model_id,
@@ -639,6 +951,8 @@ class OasisKVCoordinator:
             align_to_block=True,
             seq_len_override=aligned,
         )
+        if swa_ext is not None:
+            snap = self._attach_swa_window(snap, swa_ext)
         return self.prefix_cache.put_prefix(token_ids[:aligned], snap, persist_nvme=persist_nvme)
 
     @torch.no_grad()
@@ -661,6 +975,14 @@ class OasisKVCoordinator:
         S = int(self.pool.seq_lens[row])
         if S <= 0:
             raise ValueError(f"Cannot spill empty row {row} (seq_len={S})")
+        swa_ext = None
+        if self._has_swa_window_pool:
+            swa_ext = self._extract_swa_snapshot_window(row, S, exact_only=True)
+            if swa_ext is None:
+                raise ValueError(
+                    f"Cannot spill session {session_id!r}: row {row}'s live SWA span no longer covers the "
+                    f"window ending at {S} tokens"
+                )
         snap = self.pool.export_snapshot(
             row,
             key=str(session_id),
@@ -669,6 +991,8 @@ class OasisKVCoordinator:
             recurrent_state=recurrent_state,
             align_to_block=False,
         )
+        if swa_ext is not None:
+            snap = self._attach_swa_window(snap, swa_ext)
         dst = self.prefix_cache.spill_session(str(session_id), snap)
         # Reclaim all active host slabs and GPU pages immediately.
         self.pool.release_host_chunks(row)
@@ -677,6 +1001,7 @@ class OasisKVCoordinator:
         if free_logical_locs:
             locs = self.req_to_token[row, :S].to(torch.int64)
             self.allocator.free(locs)
+            self.req_to_token[row, :S].zero_()
         self._restored_prefix_len.pop(row, None)
         self._restored_locs_by_row.pop(row, None)
         self._has_prefill_q[row] = False
@@ -691,7 +1016,7 @@ class OasisKVCoordinator:
         delete_after_restore: bool = True,
     ) -> tuple[int, torch.Tensor, bytes | None] | None:
         """Restore a spilled multi-turn session into `row`, returning `(seq_len, logical_locs, recurrent_state)`."""
-        if self._has_swa_window_pool or self.prefix_cache is None or self.cache_mode == "off":
+        if self.prefix_cache is None or self.cache_mode == "off":
             return None
         claim = self.prefix_cache.begin_session_restore(str(session_id), consume=delete_after_restore)
         if claim is None:
@@ -702,7 +1027,14 @@ class OasisKVCoordinator:
         kept_pages: list[int] | None = None
         committed = False
         try:
-            alloc_res = self.allocator.alloc_restored_prefix(snap.seq_len)
+            swa_live_start = 0
+            if self._has_swa_window_pool:
+                swa_live_start = self._validate_swa_snapshot(snap, snap.seq_len)
+                alloc_res = self.allocator.alloc_restored_prefix(snap.seq_len, swa_live_start=swa_live_start)
+            else:
+                if snap.swa_tensors is not None:
+                    raise ValueError("session snapshot carries SWA window KV but this model has no SWA pool")
+                alloc_res = self.allocator.alloc_restored_prefix(snap.seq_len)
             if alloc_res is None:
                 return None
             locs, kept_pages = alloc_res
@@ -715,12 +1047,15 @@ class OasisKVCoordinator:
                 restore_resident_exact=True,
                 seed_resident=True,
             )
+            if self._has_swa_window_pool:
+                self._restore_swa_snapshot_window(locs, snap.seq_len, snap, swa_live_start)
             if delete_after_restore:
                 if not self.prefix_cache.commit_session_restore(claim):
                     bound = self.pool.unbind_request(row_i)
                     self.allocator.free_phys_pages_list(bound if bound else kept_pages)
                     self.pool.release_host_chunks(row_i)
                     self.allocator.free(locs)
+                    self.req_to_token[row_i, : min(snap.seq_len, self.req_to_token.shape[1])].zero_()
                     return None
             committed = True
         except Exception:
@@ -730,6 +1065,7 @@ class OasisKVCoordinator:
                 self.pool.release_host_chunks(row_i)
             if locs is not None:
                 self.allocator.free(locs)
+                self.req_to_token[row_i, : min(snap.seq_len, self.req_to_token.shape[1])].zero_()
             raise
         finally:
             if not committed:
@@ -836,11 +1172,7 @@ class OasisKVCoordinator:
         if aligned < self.prefix_cache_min_blocks * B:
             return
         # Avoid re-exporting and rewriting an identical prefix already present in cache.
-        hit = self.prefix_cache.match_prefix(
-            toks[:aligned],
-            self._prefix_config_sig(),
-            min_blocks=self.prefix_cache_min_blocks,
-        )
+        hit = self._cache_match(toks[:aligned])
         if hit is not None and hit[0] >= aligned:
             return
         try:
@@ -960,11 +1292,7 @@ class OasisKVCoordinator:
                 B = self.cfg.block_size
                 aligned_chk = (min(int(S_prefill), len(toks_chk)) // B) * B if toks_chk is not None else 0
                 already = (
-                    self.prefix_cache.match_prefix(
-                        toks_chk[:aligned_chk],
-                        self._prefix_config_sig(),
-                        min_blocks=self.prefix_cache_min_blocks,
-                    )
+                    self._cache_match(toks_chk[:aligned_chk])
                     if aligned_chk >= self.prefix_cache_min_blocks * B
                     else None
                 )

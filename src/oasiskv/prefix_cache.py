@@ -19,13 +19,14 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import struct
 import sys
 import threading
 import time
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 import zlib
 
 import torch
@@ -165,6 +166,35 @@ def chain_block_hashes(
     return out
 
 
+def swa_meta_from_resident_meta(resident_meta: Any) -> dict[str, Any] | None:
+    """Parse `resident_meta["swa"]` into ints; None when absent or malformed (callers then fail closed)."""
+    if not isinstance(resident_meta, dict):
+        return None
+    raw = resident_meta.get("swa")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        vals = (raw["live_start"], raw["live_end"], raw["window_tokens"])
+        if any(isinstance(v, bool) or (isinstance(v, float) and not math.isfinite(v)) for v in vals):
+            return None
+        live_start, live_end, window = (int(v) for v in vals)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if live_start < 0 or live_end <= live_start or window <= 0:
+        return None
+    return {**raw, "live_start": live_start, "live_end": live_end, "window_tokens": window}
+
+
+def swa_window_covers(resident_meta: Any, seq_len: int, window_tokens: int) -> bool:
+    """True iff the saved live SWA span covers the window `[max(0, seq_len - window_tokens), seq_len)`."""
+    swa = swa_meta_from_resident_meta(resident_meta)
+    if swa is None or seq_len <= 0:
+        return False
+    if swa["window_tokens"] != int(window_tokens):
+        return False
+    return swa["live_start"] <= max(0, seq_len - int(window_tokens)) and seq_len <= swa["live_end"]
+
+
 @dataclass
 class OasisKVSnapshot:
     """Compressed, GPU-independent snapshot of an OasisKV prefix or paused multi-turn session.
@@ -189,6 +219,10 @@ class OasisKVSnapshot:
     prefix_hashes: list[str] | None = None
     # Lossless exact-dtype recurrent state tensors (serialized as `recurrent.<name>`); only for kind="recurrent".
     recurrent_tensors: dict[str, torch.Tensor] | None = None
+    # Lossless exact-dtype sliding-window (SWA) KV for hybrid SWA models (serialized as `swa.<name>`):
+    # `"k"`: (L_swa, T_live, H_swa, D_k) and `"v"`: (L_swa, T_live, H_swa, D_v) covering token positions
+    # `[resident_meta["swa"]["live_start"], resident_meta["swa"]["live_end"])`.
+    swa_tensors: dict[str, torch.Tensor] | None = None
 
     def __post_init__(self) -> None:
         if self.seq_len <= 0:
@@ -197,6 +231,17 @@ class OasisKVSnapshot:
             raise ValueError(f"OasisKVSnapshot n_blocks must be positive, got {self.n_blocks}")
         if self.recurrent_tensors and self.kind != "recurrent":
             raise ValueError("OasisKVSnapshot recurrent_tensors require kind='recurrent'")
+        if self.swa_tensors is not None:
+            if self.kind == "recurrent":
+                raise ValueError("OasisKVSnapshot swa_tensors are not supported on kind='recurrent' snapshots")
+            if set(self.swa_tensors) != {"k", "v"}:
+                raise ValueError(
+                    f"OasisKVSnapshot swa_tensors must have exactly keys {{'k', 'v'}}, got {sorted(self.swa_tensors)}"
+                )
+
+    def swa_meta(self) -> dict[str, Any] | None:
+        """Return validated `resident_meta["swa"]` (`live_start`, `live_end`, `window_tokens`, ...) or None."""
+        return swa_meta_from_resident_meta(self.resident_meta)
 
     def slice_blocks(self, n_blocks: int) -> "OasisKVSnapshot":
         """Return a block-aligned prefix view/copy of the first `n_blocks` blocks (`1 <= n_blocks <= self.n_blocks`)."""
@@ -213,6 +258,22 @@ class OasisKVSnapshot:
         new_seq_len = n_blocks * block_size
         if n_blocks == self.n_blocks and self.seq_len == new_seq_len:
             return self
+        new_swa: dict[str, torch.Tensor] | None = None
+        new_meta: dict[str, Any] | None = None
+        if self.swa_tensors is not None:
+            swa = self.swa_meta()
+            if swa is None:
+                raise ValueError("slice_blocks: snapshot has swa_tensors but no valid resident_meta['swa']")
+            live_start, live_end, window = swa["live_start"], swa["live_end"], swa["window_tokens"]
+            req_start = max(0, new_seq_len - window)
+            if live_start > req_start or new_seq_len > live_end:
+                raise ValueError(
+                    f"slice_blocks: required SWA window [{req_start}, {new_seq_len}) is not inside the saved "
+                    f"live SWA span [{live_start}, {live_end}) (evicted before save)"
+                )
+            lo, hi = req_start - live_start, new_seq_len - live_start
+            new_swa = {name: t[:, lo:hi].contiguous().clone() for name, t in self.swa_tensors.items()}
+            new_meta = {"swa": {**swa, "live_start": req_start, "live_end": new_seq_len}}
         new_idx: dict[str, torch.Tensor] = {}
         idx_quant = self.config_sig.get("index_quant", "none")
         for k, v in self.index_tensors.items():
@@ -243,10 +304,11 @@ class OasisKVSnapshot:
             host_v_scale=self.host_v_scale[:, :, :n_blocks].contiguous().clone() if self.host_v_scale is not None else None,
             index_tensors=new_idx,
             resident_exact=None,
-            resident_meta=None,
+            resident_meta=new_meta,
             recurrent_state=None,
             kind="prefix",
             prefix_hashes=new_hashes,
+            swa_tensors=new_swa,
         )
 
     def validate_compatible(self, expected_sig: dict[str, Any]) -> None:
@@ -276,6 +338,9 @@ class OasisKVSnapshot:
         if self.recurrent_tensors is not None:
             for name in sorted(self.recurrent_tensors):
                 items.append((f"recurrent.{name}", self.recurrent_tensors[name]))
+        if self.swa_tensors is not None:
+            for name in sorted(self.swa_tensors):
+                items.append((f"swa.{name}", self.swa_tensors[name]))
         return items
 
     def nbytes(self) -> int:
@@ -492,6 +557,7 @@ class OasisKVSnapshot:
         index_tensors: dict[str, torch.Tensor] = {}
         resident_exact: dict[str, torch.Tensor] = {}
         recurrent_tensors: dict[str, torch.Tensor] = {}
+        swa_tensors: dict[str, torch.Tensor] = {}
         rec_state: bytes | None = None
 
         crc = 0
@@ -549,6 +615,8 @@ class OasisKVSnapshot:
                 resident_exact[name[len("resident.") :]] = t
             elif name.startswith("recurrent."):
                 recurrent_tensors[name[len("recurrent.") :]] = t
+            elif name.startswith("swa."):
+                swa_tensors[name[len("swa.") :]] = t
             else:
                 raise ValueError(f"Unknown OKVP1 tensor name {name!r} in {p}")
 
@@ -603,6 +671,7 @@ class OasisKVSnapshot:
             kind=manifest.get("kind", "prefix"),
             prefix_hashes=manifest.get("prefix_hashes"),
             recurrent_tensors=recurrent_tensors if recurrent_tensors else None,
+            swa_tensors=swa_tensors if swa_tensors else None,
         )
 
     @classmethod
@@ -704,6 +773,8 @@ class _DiskEntry:
     kind: SnapshotKind
     config_sig: dict[str, Any]
     generation: int = 0
+    # Small manifest metadata kept in memory so match-time validators never re-read NVMe headers.
+    resident_meta: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -842,6 +913,7 @@ class OasisPrefixCache:
                         kind=manifest.get("kind", "prefix"),
                         config_sig=dict(manifest["config_sig"]),
                         generation=self._gen_counter,
+                        resident_meta=manifest.get("resident_meta"),
                     )
                     if key in self._nvme:
                         self._nvme_bytes -= self._nvme[key].file_bytes
@@ -906,6 +978,7 @@ class OasisPrefixCache:
                     kind=manifest.get("kind", "prefix"),
                     config_sig=dict(manifest["config_sig"]),
                     generation=self._gen_counter,
+                    resident_meta=manifest.get("resident_meta"),
                 )
                 if key in self._nvme:
                     self._nvme_bytes -= self._nvme[key].file_bytes
@@ -984,6 +1057,7 @@ class OasisPrefixCache:
             kind=snap.kind,
             config_sig=dict(snap.config_sig),
             generation=gen,
+            resident_meta=snap.resident_meta,
         )
         self._nvme.move_to_end(snap.key)
         self._nvme_bytes += fsize
@@ -1196,11 +1270,17 @@ class OasisPrefixCache:
         config_sig: dict[str, Any],
         *,
         min_blocks: int = 1,
+        validator: Callable[[str, int, CacheTier], bool] | None = None,
     ) -> tuple[int, str, CacheTier] | None:
         """Find the longest cached block-aligned prefix matching `token_ids` and `config_sig`.
 
         Supports both exact terminal hits and block-granular sub-prefix hits into longer cached
         snapshots. Returns `(matched_tokens, key, tier)` where `tier` is `"ram"` or `"nvme"`, or `None`.
+
+        `validator(key, matched_tokens, tier)` (optional) must return True for a candidate to be
+        served; rejected candidates fall through to other parents and then to shorter prefixes. It is
+        called under the cache lock, so it must be cheap and non-blocking (e.g.
+        `get_snapshot_resident_meta`, which never reads tensor payloads).
         """
         if min_blocks < 1:
             raise ValueError(f"min_blocks must be >= 1, got {min_blocks}")
@@ -1209,13 +1289,17 @@ class OasisPrefixCache:
         hashes = chain_block_hashes(token_ids, block_size, ns)
         if len(hashes) < min_blocks:
             return None
+
+        def _ok(k: str, n: int, tier: CacheTier) -> bool:
+            return validator is None or bool(validator(k, n, tier))
+
         with self._lock:
             for idx in range(len(hashes) - 1, min_blocks - 2, -1):
                 key = hashes[idx]
                 matched_toks = (idx + 1) * block_size
-                if key in self._ram:
+                if key in self._ram and _ok(key, matched_toks, "ram"):
                     return matched_toks, key, "ram"
-                if key in self._nvme and self._is_live_nvme_locked(key):
+                if key in self._nvme and self._is_live_nvme_locked(key) and _ok(key, matched_toks, "nvme"):
                     return matched_toks, key, "nvme"
                 parents = self._subprefix.get(key)
                 if parents:
@@ -1223,12 +1307,24 @@ class OasisPrefixCache:
                     nvme_parent: str | None = None
                     for pk in list(parents):
                         if pk in self._ram:
-                            return matched_toks, pk, "ram"
-                        if pk in self._nvme and nvme_parent is None:
-                            if self._is_live_nvme_locked(pk):
+                            if _ok(pk, matched_toks, "ram"):
+                                return matched_toks, pk, "ram"
+                        elif pk in self._nvme and nvme_parent is None:
+                            if self._is_live_nvme_locked(pk) and _ok(pk, matched_toks, "nvme"):
                                 nvme_parent = pk
                     if nvme_parent is not None:
                         return matched_toks, nvme_parent, "nvme"
+        return None
+
+    def get_snapshot_resident_meta(self, key: str) -> dict[str, Any] | None:
+        """Return a stored snapshot's `resident_meta` (RAM or NVMe manifest) without reading tensor payloads."""
+        with self._lock:
+            item = self._ram.get(key)
+            if item is not None:
+                return item[0].resident_meta
+            entry = self._nvme.get(key)
+            if entry is not None:
+                return entry.resident_meta
         return None
 
     def get(self, key: str, *, promote_to_ram: bool = True) -> OasisKVSnapshot | None:

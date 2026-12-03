@@ -135,7 +135,7 @@ Add these keys to `--oasiskv-config`:
 }
 ```
 
-**4. SWA hybrids (Gemma 2/3/4, gpt-oss, Gemma 4 E4B Shared-KV):** use the quality profile with `"transfer_cap_c": 8` and keep `"cache_mode": "off"` (the SGLang prefix cache does not yet snapshot SWA pools and raises at init if enabled). Live checks used `W = 2,048`, `C = 8`, and `streaming_prefill = true`.
+**4. SWA hybrids (Gemma 2/3/4, gpt-oss, Gemma 4 E4B Shared-KV):** use the quality profile with `"transfer_cap_c": 8`. Live checks used `W = 2,048`, `C = 8`, and `streaming_prefill = true`. Paged `SWAKVPool` hybrids support `"cache_mode": "ram" | "nvme" | "mixed"` (`OKVP1` co-saves the bounded lossless SWA window alongside compressed full-attention KV for prefix caching and session spill/restore); per-request SWA rings (`swa_req_ring=True`) and Inkling 2 (`rel_extent > 0`) still require `"cache_mode": "off"` and raise at init if enabled.
 
 ### C. vLLM V1 (Zero-Fork Prefix Cache Offload Plugin)
 
@@ -251,7 +251,7 @@ These are enforced at startup or at the API boundary; BasinKV raises an error in
 - **Required flags:** `--enable-oasiskv --attention-backend oasiskv --disable-radix-cache --page-size 16`. GPU radix prefix sharing is incompatible with in-place per-head page swaps; use the `OKVP1` prefix cache (`cache_mode`) instead.
 - **Mutually exclusive with** `--enable-hisparse`, `--enable-unified-memory`, and `--enable-mixed-chunk`.
 - **Speculative decoding:** linear only (`--speculative-eagle-topk 1`), requires `--max-running-requests`, and the draft worker must use a dense attention backend (not `oasiskv`). With `draft_ring_window > 0`: no `--enable-dp-attention`, no `--pp-size > 1`, and `draft_ring_window` / `draft_ring_sink` must be multiples of `--page-size`.
-- **SWA hybrids** (Gemma 2/3/4, gpt-oss, Inkling 2) require `cache_mode = "off"`.
+- **SWA hybrids:** paged `SWAKVPool` hybrids (Gemma 2/3/4, Gemma 4 E4B Shared-KV, gpt-oss) support `cache_mode` in `{"off", "ram", "nvme", "mixed"}` (`OKVP1` co-saves a bounded lossless SWA window tail with CRC32 integrity); per-request SWA rings (`swa_req_ring=True`) and Inkling 2 (`rel_extent > 0`) still require `cache_mode = "off"` and raise at init.
 - **Unknown `--oasiskv-config` keys** are rejected at startup.
 
 ### vLLM V1
