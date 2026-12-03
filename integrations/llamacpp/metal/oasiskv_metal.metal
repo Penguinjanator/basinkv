@@ -43,6 +43,8 @@
 //   oasis_copy_u16                 generic copy (multi-slot decode gather, shared-layer mirror)
 //   oasis_prefill_mask             causal FP16 prefill mask [total_kv_len, n_tokens]
 //   oasis_prefill_rel_pos          prefill relative-position matrix [total_kv_len, n_tokens]
+//   oasis_verify_assemble_kv       sparse MTP/speculative verify K/V assembly [H_kv, N_kv, D]
+//   oasis_verify_mask_relpos       sparse verify causal FP16 mask + I32 relative-position matrix
 // ============================================================================
 
 #if !defined(OASIS_METAL_ARGS_ONLY) && !defined(OASIS_MSL_EMULATE)
@@ -1939,6 +1941,124 @@ kernel void oasis_prefill_rel_pos(
     for (int j = int(tpitg.x); j < a.total_kv_len; j += OASIS_TPB) {
         const int dist = (j < end_pos) ? (q_pos - j) : -1;
         row[j] = (dist >= 0 && dist < ext) ? dist : ext;
+    }
+}
+
+// ============================================================================
+// 15. Sparse MTP / speculative verify kernels (1-slot slice per dispatch). TG: 0 B.
+//     oasis_verify_assemble_kv: assemble dst[H_kv, N_kv, D] FP16 from
+//       [0, W*B)         <- slot's hot_k/v (HND or NHD via head/slot/tok strides)
+//       [W*B, W*B + K)   <- k_cur/v_cur (F32 [K, H_kv, D]) or owner_k/v (FP16 [H_kv, K, D])
+//       [W*B + K, N_kv)  <- 0
+//     flag0 = is_shared; count = stash_owner; total_kv_len = N_kv; n_tokens = K; n_items = gx.
+// ============================================================================
+kernel void oasis_verify_assemble_kv(
+    constant OasisKArgs& a       [[buffer(0)]],
+    device const half*  hot_k    [[buffer(1)]],
+    device const half*  hot_v    [[buffer(2)]],
+    device const float* k_cur    [[buffer(3)]],
+    device const float* v_cur    [[buffer(4)]],
+    device half*        owner_k  [[buffer(5)]],
+    device half*        owner_v  [[buffer(6)]],
+    device half*        dst_k    [[buffer(7)]],
+    device half*        dst_v    [[buffer(8)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    const int H_kv = a.H_kv;
+    const int D = a.D;
+    const int B = a.B;
+    const int W_toks = a.W * B;
+    const int K = a.n_tokens;
+    const int N_kv = a.total_kv_len;
+    const bool is_shared = a.flag0 != 0;
+    const bool stash_owner = a.count != 0;
+    const long total = long(H_kv) * N_kv * D;
+    const long stride = long(a.n_items) * long(ntg.x);
+    for (long i = long(tgpig.x) * long(ntg.x) + long(tpitg.x); i < total; i += stride) {
+        const int d = int(i % D);
+        const long ht = i / D;
+        const int s = int(ht % N_kv);
+        const int h = int(ht / N_kv);
+        half kv = half(0.0f);
+        half vv = half(0.0f);
+        if (s < W_toks) {
+            const int blk_slot = s / B;
+            const int tok_off = s - blk_slot * B;
+            const long src = long(h) * a.head_stride + long(blk_slot) * a.slot_stride +
+                             long(tok_off) * a.tok_stride + d;
+            kv = hot_k[src];
+            vv = hot_v[src];
+        } else if (s < W_toks + K) {
+            const int t = s - W_toks;
+            const long cur_idx = (long(t) * H_kv + h) * D + d;
+            if (is_shared) {
+                kv = owner_k[cur_idx];
+                vv = owner_v[cur_idx];
+            } else {
+                kv = half(k_cur[cur_idx]);
+                vv = half(v_cur[cur_idx]);
+                if (stash_owner) {
+                    owner_k[cur_idx] = kv;
+                    owner_v[cur_idx] = vv;
+                }
+            }
+        }
+        dst_k[i] = kv;
+        dst_v[i] = vv;
+    }
+}
+
+// Sparse verify mask [mask_heads, K, N_kv] FP16 + optional rel_pos [K, N_kv] I32.
+// Grid: (K, mask_heads). flag0 = has_hot_mask; count = write_rel_pos.
+kernel void oasis_verify_mask_relpos(
+    constant OasisKArgs& a       [[buffer(0)]],
+    device const half* hot_mask  [[buffer(1)]],
+    device const int*  hot_rel   [[buffer(2)]],
+    device half*       dst_mask  [[buffer(3)]],
+    device int*        dst_rel   [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int t = int(tgpig.x);
+    const int mh = int(tgpig.y);
+    const int K = a.n_tokens;
+    if (t >= K || mh >= a.mask_heads) return;
+    const int W_toks = a.W * a.B;
+    const int N_kv = a.total_kv_len;
+    const bool has_hot_mask = a.flag0 != 0;
+    const bool causal = a.causal != 0;
+    device half* dst_m_row = dst_mask + (long(mh) * K + t) * N_kv;
+    device const half* src_m_row = has_hot_mask ? (hot_mask + long(mh) * a.mask_n_q_pad * W_toks) : nullptr;
+    for (int j = int(tpitg.x); j < N_kv; j += OASIS_TPB) {
+        half mv = half(-INFINITY);
+        if (j < W_toks) {
+            mv = has_hot_mask ? src_m_row[j] : half(0.0f);
+        } else if (j < W_toks + K) {
+            const int s = j - W_toks;
+            mv = (!causal || s <= t) ? half(0.0f) : half(-INFINITY);
+        }
+        dst_m_row[j] = mv;
+    }
+    if (mh == 0 && a.count != 0 && a.n_rel_extent > 0) {
+        const int ext = a.n_rel_extent;
+        device int* dst_r_row = dst_rel + long(t) * N_kv;
+        for (int j = int(tpitg.x); j < N_kv; j += OASIS_TPB) {
+            int val = ext;
+            if (j < W_toks) {
+                const int d_prev = hot_rel[j];
+                if (d_prev >= 0 && d_prev < ext) {
+                    const int d = d_prev + t + 1;
+                    val = (d < ext) ? d : ext;
+                }
+            } else if (j < W_toks + K) {
+                const int s = j - W_toks;
+                const int d = t - s;
+                val = (d >= 0 && d < ext) ? d : ext;
+            }
+            dst_r_row[j] = val;
+        }
     }
 }
 

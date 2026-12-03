@@ -424,6 +424,7 @@ private:
 class OasisMetalMultiSlotPool {
 public:
     static constexpr int32_t kMaxSlots = 256;
+    static constexpr int32_t kMaxVerifyTokens = 32;
 
     OasisMetalMultiSlotPool();
     ~OasisMetalMultiSlotPool();
@@ -471,6 +472,14 @@ public:
                                           size_t* out_kv_bytes, size_t* out_mask_bytes,
                                           size_t* out_rel_pos_bytes);
 
+    // Shared 1-layer sparse verify scratch (lazily allocated) for MTP / speculative target verify.
+    OasisMetalStatus ensure_verify_scratch(int32_t min_slots, int32_t min_tokens_per_seq,
+                                           void** out_k, void** out_v, void** out_mask, int32_t** out_rel_pos,
+                                           size_t* out_kv_bytes, size_t* out_mask_bytes,
+                                           size_t* out_rel_pos_bytes, int32_t* out_n_kv = nullptr);
+    void release_verify_scratch();
+    bool has_verify_scratch() const noexcept;
+
     // One token per distinct slot. k/v: [n_tokens, H_kv, D] F32. When gather_k != null, the
     // active slots' hot slabs / masks / rel_pos are copied to gather_* in batch order.
     OasisMetalStatus decode_append_batch_f32(int32_t layer, const int32_t* slot_ids, const int32_t* positions,
@@ -480,6 +489,21 @@ public:
     OasisMetalStatus decode_lookahead_batch_f32(int32_t layer, const int32_t* slot_ids, int32_t n_tokens,
                                                 const float* q_cur, void* cmd_buf = nullptr,
                                                 int32_t cap_override = -1);
+
+    // Sparse MTP / speculative target-verify:
+    //   1) verify_prepare_batch_f32 assembles [hot_kv (W*B), k_cur/v_cur (K), zero pad] into
+    //      dst_k/dst_v [n_batch_slots, H_kv, n_kv, D] FP16 plus causal verify mask/rel_pos.
+    //   2) verify_commit_batch_f32 appends K tokens per slot into the hot/cold pools and runs
+    //      one lookahead using q_cur[b, K-1].
+    OasisMetalStatus verify_prepare_batch_f32(int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+                                              int32_t n_batch_slots, int32_t k_tokens, int32_t n_kv, bool causal,
+                                              const float* k_cur, const float* v_cur,
+                                              void* dst_k, void* dst_v, void* dst_mask, int32_t* dst_rel_pos,
+                                              void* cmd_buf = nullptr);
+    OasisMetalStatus verify_commit_batch_f32(int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+                                             int32_t n_batch_slots, int32_t k_tokens,
+                                             const float* q_cur, const float* k_cur, const float* v_cur,
+                                             void* cmd_buf = nullptr, int32_t cap_override = -1);
 
     OasisMetalStatus synchronize();
     OasisMetalStatus get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* out_view) const;

@@ -2031,6 +2031,250 @@ void bench_128k() {
     verify_layer(p, 0, Seq(1, H, D, 0), false, "bench");
 }
 
+// ============================================================================
+// Test 18: sparse MTP / speculative verify (prepare, commit, rollback, multi-slot, shared-KV, rel_pos)
+// ============================================================================
+void test18_sparse_verify() {
+    std::printf("[18] sparse MTP/speculative verify: KV/mask/rel_pos golden, multi-slot, shared-KV, rollback\n");
+    OasisMetalConfig c = small_cfg();
+    c.n_full_layers = 2;
+    c.layer_kv_source = {0, 0};  // layer 1 shares layer 0's KV
+    c.n_relative_extent = 24;
+    c.block_size = 8;
+    c.sink_blocks = 2;
+    c.sparse_blocks = 4;
+    c.local_blocks = 4;  // W = 10 -> W_toks = 80, N_kv = 256
+    c.max_seq_len = 256;
+
+    OasisMetalMultiSlotPool ms;
+    OK(ms.init(c, 2), ms);
+
+    const int H_q = c.n_head_q, H_kv = c.n_head_kv, D = c.head_dim;
+    const int W_toks = c.hot_kv_len();
+    const int K = 4;
+    const int P0 = 30;  // crosses block boundary 32 during K=4 verify (30 -> 34)
+    const int P1 = 54;  // crosses block boundary 56 during K=4 verify (54 -> 58)
+    Seq s0(96, H_kv, D, 1801);
+    Seq s1(96, H_kv, D, 1802);
+
+    // Prefill slot 0 (P0 tokens) and slot 1 (P1 tokens) across owner layer 0 + shared layer 1.
+    auto prefill_slot = [&](int slot, const Seq& seq, int plen) {
+        Buf kb(static_cast<size_t>(plen) * H_kv * D * 4), vb(kb.n);
+        fill_chunk(seq, 0, plen, OasisMetalLayout::GGML_HND, false, kb, vb);
+        OK(ms.append_prefill_chunk_slot_f32(slot, 0, kb.as<float>(), vb.as<float>(), 0, plen, OasisMetalLayout::GGML_HND), ms);
+        OK(ms.append_prefill_chunk_slot_f32(slot, 1, nullptr, nullptr, 0, plen, OasisMetalLayout::GGML_HND), ms);
+    };
+    prefill_slot(0, s0, P0);
+    prefill_slot(1, s1, P1);
+    OK(ms.synchronize(), ms);
+
+    void *vk = nullptr, *vv = nullptr, *vm = nullptr;
+    int32_t* vr = nullptr;
+    size_t kv_bytes = 0, mask_bytes = 0, rel_bytes = 0;
+    int32_t n_kv = 0;
+    OK(ms.ensure_verify_scratch(2, K, &vk, &vv, &vm, &vr, &kv_bytes, &mask_bytes, &rel_bytes, &n_kv), ms);
+    CHECK(ms.has_verify_scratch() && vk && vv && vm && vr && n_kv == 256, "ensure_verify_scratch failed (n_kv=%d)", n_kv);
+
+    // Build NHD verify batch [B_seq=2, K=4, H_kv, D] and Q [B_seq=2, K=4, H_q, D].
+    Buf k_cur(static_cast<size_t>(2 * K) * H_kv * D * 4), v_cur(k_cur.n);
+    Buf q_cur(static_cast<size_t>(2 * K) * H_q * D * 4);
+    auto fill_verify_batch = [&](int p0, int p1, int k_len, uint64_t qseed) {
+        const Seq* seqs[2] = {&s0, &s1};
+        const int pos0[2] = {p0, p1};
+        for (int b = 0; b < 2; ++b) {
+            for (int t = 0; t < k_len; ++t) {
+                for (int h = 0; h < H_kv; ++h) {
+                    for (int d = 0; d < D; ++d) {
+                        const size_t dst = (static_cast<size_t>(b * k_len + t) * H_kv + h) * D + d;
+                        k_cur.as<float>()[dst] = seqs[b]->K(pos0[b] + t, h, d);
+                        v_cur.as<float>()[dst] = seqs[b]->V(pos0[b] + t, h, d);
+                    }
+                }
+            }
+        }
+        Rng qr(qseed);
+        for (size_t i = 0; i < static_cast<size_t>(2 * k_len) * H_q * D; ++i) q_cur.as<float>()[i] = qr.val();
+    };
+    fill_verify_batch(P0, P1, K, 1810);
+
+    const int32_t ids[2] = {0, 1};
+    const int32_t starts[2] = {P0, P1};
+
+    // Negative validation checks before running valid prepare/commit.
+    const int32_t bad_dup[2] = {0, 0};
+    const int32_t bad_pos[2] = {P0 + 1, P1};
+    CHECK(ms.verify_prepare_batch_f32(0, bad_dup, starts, 2, K, n_kv, true, k_cur.as<float>(), v_cur.as<float>(),
+                                      vk, vv, vm, vr) == OasisMetalStatus::INVALID_ARGUMENT,
+          "duplicate slot_id accepted in verify_prepare");
+    CHECK(ms.verify_prepare_batch_f32(0, ids, bad_pos, 2, K, n_kv, true, k_cur.as<float>(), v_cur.as<float>(),
+                                      vk, vv, vm, vr) == OasisMetalStatus::INVALID_ARGUMENT,
+          "mismatched start_pos accepted in verify_prepare");
+    CHECK(ms.verify_prepare_batch_f32(0, ids, starts, 2, OasisMetalMultiSlotPool::kMaxVerifyTokens + 1, n_kv, true,
+                                      k_cur.as<float>(), v_cur.as<float>(), vk, vv, vm, vr) == OasisMetalStatus::INVALID_ARGUMENT,
+          "k_tokens > kMaxVerifyTokens accepted");
+
+    // 1) Prepare on owner layer 0 -> verify assembled K/V, causal mask, and rel_pos golden.
+    OK(ms.verify_prepare_batch_f32(0, ids, starts, 2, K, n_kv, true, k_cur.as<float>(), v_cur.as<float>(),
+                                   vk, vv, vm, vr), ms);
+    OK(ms.synchronize(), ms);
+
+    auto check_verify_outputs = [&](int layer, const char* tag) {
+        const uint16_t* vk_u16 = static_cast<const uint16_t*>(vk);
+        const uint16_t* vv_u16 = static_cast<const uint16_t*>(vv);
+        const uint16_t* vm_u16 = static_cast<const uint16_t*>(vm);
+        const Seq* seqs[2] = {&s0, &s1};
+        const int pos0[2] = {P0, P1};
+        const size_t kv_slot_elems = static_cast<size_t>(H_kv) * n_kv * D;
+        const size_t m_slot_elems = static_cast<size_t>(c.mask_head_count()) * K * n_kv;
+        const size_t r_slot_elems = static_cast<size_t>(K) * n_kv;
+        for (int b = 0; b < 2; ++b) {
+            OasisMetalLayerView lv;
+            OK(ms.slot(b)->layer_view(layer, &lv), *ms.slot(b));
+            // Check [W_toks .. W_toks + K) matches F16-cast k_cur/v_cur, [W_toks + K .. n_kv) == 0.
+            int kv_bad = 0, pad_bad = 0;
+            for (int h = 0; h < H_kv; ++h) {
+                for (int t = 0; t < K; ++t) {
+                    for (int d = 0; d < D; ++d) {
+                        const size_t off = b * kv_slot_elems + (static_cast<size_t>(h) * n_kv + (W_toks + t)) * D + d;
+                        const uint16_t exp_k = f2h_exact(seqs[b]->K(pos0[b] + t, h, d));
+                        const uint16_t exp_v = f2h_exact(seqs[b]->V(pos0[b] + t, h, d));
+                        if (vk_u16[off] != exp_k || vv_u16[off] != exp_v) ++kv_bad;
+                    }
+                }
+                for (int s = W_toks + K; s < n_kv; ++s) {
+                    for (int d = 0; d < D; ++d) {
+                        const size_t off = b * kv_slot_elems + (static_cast<size_t>(h) * n_kv + s) * D + d;
+                        if (vk_u16[off] != 0 || vv_u16[off] != 0) ++pad_bad;
+                    }
+                }
+            }
+            CHECK(kv_bad == 0 && pad_bad == 0, "[%s] slot %d kv_bad=%d pad_bad=%d", tag, b, kv_bad, pad_bad);
+
+            // Check mask & rel_pos across all K query rows.
+            int mask_bad = 0, rel_bad = 0;
+            for (int t = 0; t < K; ++t) {
+                const uint16_t* mrow = vm_u16 + b * m_slot_elems + static_cast<size_t>(t) * n_kv;
+                const int32_t* rrow = vr + b * r_slot_elems + static_cast<size_t>(t) * n_kv;
+                for (int j = 0; j < n_kv; ++j) {
+                    float mv = h2f(mrow[j]);
+                    if (j < W_toks) {
+                        if (mrow[j] != lv.mask_f16[j]) ++mask_bad;
+                        const int32_t d_prev = lv.rel_pos[j];
+                        const int32_t exp_r = (d_prev >= 0 && d_prev < c.n_relative_extent && d_prev + t + 1 < c.n_relative_extent)
+                                                  ? (d_prev + t + 1)
+                                                  : c.n_relative_extent;
+                        if (rrow[j] != exp_r) ++rel_bad;
+                    } else if (j < W_toks + K) {
+                        const int s = j - W_toks;
+                        const bool valid = (s <= t);
+                        if (valid ? (mv != 0.0f) : !std::isinf(mv)) ++mask_bad;
+                        const int32_t exp_r = (t >= s && t - s < c.n_relative_extent) ? (t - s) : c.n_relative_extent;
+                        if (rrow[j] != exp_r) ++rel_bad;
+                    } else {
+                        if (!std::isinf(mv)) ++mask_bad;
+                        if (rrow[j] != c.n_relative_extent) ++rel_bad;
+                    }
+                }
+            }
+            CHECK(mask_bad == 0 && rel_bad == 0, "[%s] slot %d mask_bad=%d rel_bad=%d", tag, b, mask_bad, rel_bad);
+        }
+    };
+    check_verify_outputs(0, "verify owner l0");
+
+    // 2) Prepare on shared layer 1 (null k/v -> reads owner's staged verify_owner_k/v) and verify identical outputs.
+    OK(ms.verify_prepare_batch_f32(1, ids, starts, 2, K, n_kv, true, nullptr, nullptr, vk, vv, vm, vr), ms);
+    OK(ms.synchronize(), ms);
+    check_verify_outputs(1, "verify shared l1");
+
+    // 3) Commit K=4 verify tokens on layer 0 then shared layer 1 (crossing block boundaries 32 & 56!).
+    OK(ms.verify_commit_batch_f32(0, ids, starts, 2, K, q_cur.as<float>(), k_cur.as<float>(), v_cur.as<float>()), ms);
+    OK(ms.verify_commit_batch_f32(1, ids, starts, 2, K, q_cur.as<float>(), nullptr, nullptr), ms);
+    OK(ms.synchronize(), ms);
+    CHECK(ms.slot(0)->seq_len(0) == P0 + K && ms.slot(0)->seq_len(1) == P0 + K, "slot 0 seq_len after verify commit");
+    CHECK(ms.slot(1)->seq_len(0) == P1 + K && ms.slot(1)->seq_len(1) == P1 + K, "slot 1 seq_len after verify commit");
+    verify_layer(*ms.slot(0), 0, s0, true, "verify commit s0 l0");
+    verify_layer(*ms.slot(0), 1, s0, true, "verify commit s0 l1");
+    verify_layer(*ms.slot(1), 0, s1, true, "verify commit s1 l0");
+    verify_layer(*ms.slot(1), 1, s1, true, "verify commit s1 l1");
+
+    // 4) Simulate partial draft rejection across the block boundary:
+    //    slot 0 accepts 2/4 (34 -> rollback to 32, exact block boundary),
+    //    slot 1 accepts 1/4 (58 -> rollback to 55, crossing back below block 7!).
+    OK(ms.truncate_slot(0, P0 + 2), ms);
+    OK(ms.truncate_slot(1, P1 + 1), ms);
+    OK(ms.synchronize(), ms);
+    verify_layer(*ms.slot(0), 0, s0, true, "rollback s0 l0");
+    verify_layer(*ms.slot(0), 1, s0, true, "rollback s0 l1");
+    verify_layer(*ms.slot(1), 0, s1, true, "rollback s1 l0");
+    verify_layer(*ms.slot(1), 1, s1, true, "rollback s1 l1");
+
+    // 5) Follow-up K=3 verify step after rollback on both slots + release_verify_scratch check.
+    const int K2 = 3;
+    const int32_t starts2[2] = {P0 + 2, P1 + 1};
+    fill_verify_batch(starts2[0], starts2[1], K2, 1820);
+    OK(ms.verify_prepare_batch_f32(0, ids, starts2, 2, K2, n_kv, true, k_cur.as<float>(), v_cur.as<float>(),
+                                   vk, vv, vm, vr), ms);
+    OK(ms.verify_prepare_batch_f32(1, ids, starts2, 2, K2, n_kv, true, nullptr, nullptr, vk, vv, vm, vr), ms);
+    OK(ms.verify_commit_batch_f32(0, ids, starts2, 2, K2, q_cur.as<float>(), k_cur.as<float>(), v_cur.as<float>()), ms);
+    OK(ms.verify_commit_batch_f32(1, ids, starts2, 2, K2, q_cur.as<float>(), nullptr, nullptr), ms);
+    OK(ms.synchronize(), ms);
+    CHECK(ms.slot(0)->seq_len(0) == P0 + 2 + K2 && ms.slot(1)->seq_len(1) == P1 + 1 + K2, "post-rollback verify seq_len mismatch");
+    verify_layer(*ms.slot(0), 0, s0, true, "post-rollback s0 l0");
+    verify_layer(*ms.slot(1), 1, s1, true, "post-rollback s1 l1");
+
+    ms.release_verify_scratch();
+    CHECK(!ms.has_verify_scratch(), "has_verify_scratch true after release");
+
+    // 6) Asymmetric regression checks:
+    //    (a) B_seq=1, K=4 single-slot Shared-KV + enable_mask=false (null hot_mask guard);
+    //    (b) B_seq=4, K=2 (B_seq > K) + undersized internal scratch rejection.
+    {
+        OasisMetalConfig c_nomask = c;
+        c_nomask.enable_mask = false;
+        c_nomask.n_relative_extent = 0;
+        OasisMetalMultiSlotPool sp1;
+        OK(sp1.init(c_nomask, 1), sp1);
+        Buf kb0(static_cast<size_t>(P0) * H_kv * D * 4), vb0(kb0.n);
+        fill_chunk(s0, 0, P0, OasisMetalLayout::GGML_HND, false, kb0, vb0);
+        OK(sp1.append_prefill_chunk_slot_f32(0, 0, kb0.as<float>(), vb0.as<float>(), 0, P0, OasisMetalLayout::GGML_HND), sp1);
+        OK(sp1.append_prefill_chunk_slot_f32(0, 1, nullptr, nullptr, 0, P0, OasisMetalLayout::GGML_HND), sp1);
+        void *k1 = nullptr, *v1 = nullptr, *m1 = nullptr;
+        int32_t nkv1 = 0;
+        OK(sp1.ensure_verify_scratch(1, K, &k1, &v1, &m1, nullptr, nullptr, nullptr, nullptr, &nkv1), sp1);
+        const int32_t id0[1] = {0}, p0a[1] = {P0};
+        fill_verify_batch(P0, P1, K, 1830);
+        OK(sp1.verify_prepare_batch_f32(0, id0, p0a, 1, K, nkv1, true, k_cur.as<float>(), v_cur.as<float>(), k1, v1, m1, nullptr), sp1);
+        OK(sp1.verify_prepare_batch_f32(1, id0, p0a, 1, K, nkv1, true, nullptr, nullptr, k1, v1, m1, nullptr), sp1);
+        OK(sp1.verify_commit_batch_f32(0, id0, p0a, 1, K, q_cur.as<float>(), k_cur.as<float>(), v_cur.as<float>()), sp1);
+        OK(sp1.verify_commit_batch_f32(1, id0, p0a, 1, K, q_cur.as<float>(), nullptr, nullptr), sp1);
+        OK(sp1.synchronize(), sp1);
+        CHECK(sp1.slot(0)->seq_len(1) == P0 + K, "single-slot Shared-KV enable_mask=false verify seq_len mismatch");
+
+        OasisMetalMultiSlotPool sp4;
+        OK(sp4.init(c, 4), sp4);
+        for (int s = 0; s < 4; ++s) {
+            OK(sp4.append_prefill_chunk_slot_f32(s, 0, kb0.as<float>(), vb0.as<float>(), 0, P0, OasisMetalLayout::GGML_HND), sp4);
+            OK(sp4.append_prefill_chunk_slot_f32(s, 1, nullptr, nullptr, 0, P0, OasisMetalLayout::GGML_HND), sp4);
+        }
+        void *k4 = nullptr, *v4 = nullptr, *m4 = nullptr;
+        int32_t* r4 = nullptr;
+        int32_t nkv4 = 0;
+        OK(sp4.ensure_verify_scratch(2, 4, &k4, &v4, &m4, &r4, nullptr, nullptr, nullptr, &nkv4), sp4);
+        const int32_t ids4[4] = {0, 1, 2, 3};
+        const int32_t pos4[4] = {P0, P0, P0, P0};
+        CHECK(sp4.verify_prepare_batch_f32(0, ids4, pos4, 4, 2, nkv4, true, k_cur.as<float>(), v_cur.as<float>(), k4, v4, m4, r4) ==
+                  OasisMetalStatus::OUT_OF_RANGE,
+              "undersized internal verify scratch accepted");
+        OK(sp4.ensure_verify_scratch(4, 2, &k4, &v4, &m4, &r4, nullptr, nullptr, nullptr, &nkv4), sp4);
+        OK(sp4.verify_prepare_batch_f32(0, ids4, pos4, 4, 2, nkv4, true, k_cur.as<float>(), v_cur.as<float>(), k4, v4, m4, r4), sp4);
+        OK(sp4.verify_prepare_batch_f32(1, ids4, pos4, 4, 2, nkv4, true, nullptr, nullptr, k4, v4, m4, r4), sp4);
+        OK(sp4.verify_commit_batch_f32(0, ids4, pos4, 4, 2, q_cur.as<float>(), k_cur.as<float>(), v_cur.as<float>()), sp4);
+        OK(sp4.verify_commit_batch_f32(1, ids4, pos4, 4, 2, q_cur.as<float>(), nullptr, nullptr), sp4);
+        OK(sp4.synchronize(), sp4);
+        CHECK(sp4.slot(3)->seq_len(1) == P0 + 2, "B_seq=4 K=2 verify seq_len mismatch");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2057,7 +2301,7 @@ int main(int argc, char** argv) {
                          test5_sphere,    test6_wht4,           test7_okvs1,          test8_shared,
                          test9_multislot, test10_buffers,       test11_cmdbuf,        test12_boundary,
                          test13_big_d,    test14_head_masks,    test15_alias_reset_truncate,
-                         test16_multislot_v7, test17_import_rollback, bench_128k};
+                         test16_multislot_v7, test17_import_rollback, test18_sparse_verify, bench_128k};
     const int n_tests = static_cast<int>(sizeof(tests) / sizeof(tests[0]));
     int only = 0;
     bool no_bench = false;

@@ -24,5 +24,6 @@ Runnable CPU and GPU verification commands: [`docs/TINKERING_AND_TUNING.md`](../
 | [`bench_index_compression.py`](bench_index_compression.py) | Quest INT8 vs FP16 vs `SphereIndex` INT4 memory and recall comparison. |
 | [`bench_sphere_gate.py`](bench_sphere_gate.py) / [`bench_sphere_gate2.py`](bench_sphere_gate2.py) | `SphereIndex` accuracy and scoring gates. |
 | [`bench_ssd_tier.py`](bench_ssd_tier.py) | Direct `O_DIRECT` 3-tier NVMe block store latency/IOPS microbench. |
+| [`bench_sparse_vs_offload_ablation.py`](bench_sparse_vs_offload_ablation.py) | 4-way factor ablation isolating sparse attention speedup (`Sparse VRAM`, 0 PCIe) from host RAM offload cost (`Dense VRAM` vs `Dense RAM sync` vs `Sparse VRAM` vs `BasinKV PCIe UVA`, inside identical CUDA graphs). |
 | [`bench_gpu_overlap.py`](bench_gpu_overlap.py) | Stage 1 PCIe UVA overlap microbench. |
 | [`bench_real_llm.py`](bench_real_llm.py), [`bench_batched_llm.py`](bench_batched_llm.py), [`bench_7b_128k.py`](bench_7b_128k.py), [`bench_27b_kv_scaling.py`](bench_27b_kv_scaling.py), [`bench_qwen38_27b.py`](bench_qwen38_27b.py) | Standalone PyTorch/HF long-context validation and scaling scripts. |

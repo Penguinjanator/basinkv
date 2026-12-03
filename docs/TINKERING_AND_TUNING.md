@@ -243,7 +243,8 @@ These are enforced at startup or at the API boundary; BasinKV raises an error in
 - **Parallel slots (`-np 1..256`).** Both unified (`-kvu`, the `llama-server` default) and non-unified (`--no-kv-unified`) layouts are supported with lazy per-slot host allocation; GPU hot slabs and block indexes scale linearly with `-np`. Full decode CUDA graphs run at `-np 1`. Coupled multi-sequence tokens (`n_seq_id > 1` on a single token) are rejected; use `seq_cp` (prefix copy from `p0 = 0`) or `--oasiskv-cache-mode` to share prefixes across slots.
 - **KV cache rollback.** Per-slot suffix truncation (`seq_rm(seq, p0, -1)`, which `llama-server` uses to reuse a cached prompt prefix across turns) and full clears are supported. Removing a prefix or punching a hole mid-sequence (for example context shift) is rejected and the call returns `false` without mutating any cache.
 - **KV cache type** must be F16 or BF16 (quantized `-ctk` / `-ctv` types are not supported with `--oasiskv`).
-- **Not supported with `--oasiskv`:** on-device KV snapshots, speculative / MTP draft contexts, MLA, DSA, and recurrent-only models.
+- **MTP and speculative decoding.** Target contexts with `--oasiskv` support `--spec-type draft-mtp` (Qwen3.5/3.6/3.8, Nemotron-H), `draft-simple`, `draft-eagle3`, `draft-dflash`, and `ngram-*` across `-np 1..256` on both CUDA/ROCm-HIP and Apple Silicon Metal via a shared 1-layer sparse verify scratch (`K <= 32` tokens/slot) and clean suffix rollback (`seq_rm` + `mem_recr`). Draft / MTP contexts automatically use compact dense KV (`oasiskv = false`). Only `Gemma4Assistant` (which aliases raw target KV buffers directly via `ctx_other`) is rejected when `--oasiskv` is enabled on the target.
+- **Not supported with `--oasiskv`:** on-device KV snapshots, `Gemma4Assistant` shared-KV draft contexts, MLA, DSA, and recurrent-only models.
 - **Prompt cache flags** (`--oasiskv-cache-*`) apply to `llama-server` only.
 
 ### SGLang

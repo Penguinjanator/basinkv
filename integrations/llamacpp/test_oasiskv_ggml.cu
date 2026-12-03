@@ -4358,6 +4358,289 @@ void test_multi_slot_parallel() {
     std::printf("PASS\n");
 }
 
+void test_sparse_verify_mtp() {
+    std::printf("[Test 17] Sparse MTP / speculative target-verify (F16/BF16, multi-slot, Shared-KV, rel_pos, block-boundary rollback)... ");
+    std::fflush(stdout);
+
+    auto fill_random = [](std::vector<float>& vec, uint32_t seed, float scale) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-scale, scale);
+        for (float& x : vec) x = dist(rng);
+    };
+
+    for (OasisGgmlDType dt : {OasisGgmlDType::F16, OasisGgmlDType::BF16}) {
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers = 2;
+        cfg.layer_kv_source = {0, 0};  // layer 1 shares layer 0's KV
+        cfg.n_head_q = 4;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 6;  // W = 16 -> W_toks = 256, N_kv = 512
+        cfg.max_seq_len = 512;
+        cfg.transfer_cap_c = 4;
+        cfg.quest_alpha = 1.0f;
+        cfg.kv_dtype = dt;
+        cfg.layout = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask = true;
+        cfg.n_relative_extent = 32;
+
+        const int32_t H_q = cfg.n_head_q;
+        const int32_t H_kv = cfg.n_head_kv;
+        const int32_t D = cfg.head_dim;
+        const int32_t W_toks = cfg.hot_kv_len();
+        const int32_t K = 4;
+        const int32_t P0 = 62;   // crosses block boundary 64 during K=4 verify (62 -> 66)
+        const int32_t P1 = 110;  // crosses block boundary 112 during K=4 verify (110 -> 114)
+        const int32_t T_max = 160;
+
+        std::vector<float> hk0(static_cast<size_t>(T_max) * H_kv * D);
+        std::vector<float> hv0(hk0.size());
+        std::vector<float> hk1(hk0.size());
+        std::vector<float> hv1(hk0.size());
+        fill_random(hk0, 17001u, 0.7f);
+        fill_random(hv0, 17002u, 0.7f);
+        fill_random(hk1, 17003u, 0.7f);
+        fill_random(hv1, 17004u, 0.7f);
+
+        OasisGgmlMultiSlotPool mpool;
+        CHECK_OK(mpool.init(cfg, 2));
+
+        float *d_k0 = nullptr, *d_v0 = nullptr, *d_k1 = nullptr, *d_v1 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k0, hk0.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v0, hv0.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_k1, hk1.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v1, hv1.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k0, hk0.data(), hk0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v0, hv0.data(), hv0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_k1, hk1.data(), hk1.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v1, hv1.data(), hv1.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(0, 0, d_k0, d_v0, 0, P0, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(0, 1, nullptr, nullptr, 0, P0, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(1, 0, d_k1, d_v1, 0, P1, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(mpool.append_prefill_chunk_slot_f32(1, 1, nullptr, nullptr, 0, P1, OasisGgmlLayout::GGML_NHD));
+        CHECK_OK(mpool.sync_background());
+
+        void *vk = nullptr, *vv = nullptr, *vm = nullptr;
+        int32_t* vr = nullptr;
+        size_t kv_bytes = 0, mask_bytes = 0, rel_bytes = 0;
+        int32_t n_kv = 0;
+        CHECK_OK(mpool.ensure_verify_scratch(2, K, &vk, &vv, &vm, &vr, &kv_bytes, &mask_bytes, &rel_bytes, &n_kv));
+        REQUIRE(mpool.has_verify_scratch() && vk && vv && vm && vr && n_kv == 512, "ensure_verify_scratch failed");
+
+        std::vector<float> h_kc(static_cast<size_t>(2 * K) * H_kv * D);
+        std::vector<float> h_vc(h_kc.size());
+        std::vector<float> h_qc(static_cast<size_t>(2 * K) * H_q * D);
+        auto pack_batch = [&](int32_t p0, int32_t p1, int32_t k_len, uint32_t qseed) {
+            const size_t tok_elems = static_cast<size_t>(H_kv) * D;
+            for (int32_t t = 0; t < k_len; ++t) {
+                std::memcpy(&h_kc[static_cast<size_t>(t) * tok_elems], &hk0[static_cast<size_t>(p0 + t) * tok_elems], tok_elems * sizeof(float));
+                std::memcpy(&h_vc[static_cast<size_t>(t) * tok_elems], &hv0[static_cast<size_t>(p0 + t) * tok_elems], tok_elems * sizeof(float));
+                std::memcpy(&h_kc[static_cast<size_t>(k_len + t) * tok_elems], &hk1[static_cast<size_t>(p1 + t) * tok_elems], tok_elems * sizeof(float));
+                std::memcpy(&h_vc[static_cast<size_t>(k_len + t) * tok_elems], &hv1[static_cast<size_t>(p1 + t) * tok_elems], tok_elems * sizeof(float));
+            }
+            fill_random(h_qc, qseed, 0.7f);
+        };
+        pack_batch(P0, P1, K, 17010u);
+
+        float *d_kc = nullptr, *d_vc = nullptr, *d_qc = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_kc, h_kc.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_vc, h_vc.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_qc, h_qc.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_kc, h_kc.data(), h_kc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_vc, h_vc.data(), h_vc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_qc, h_qc.data(), h_qc.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        const int32_t ids[2] = {0, 1};
+        const int32_t starts[2] = {P0, P1};
+        const int32_t bad_pos[2] = {P0 + 1, P1};
+        const int32_t dup_ids[2] = {1, 1};
+        REQUIRE(mpool.verify_prepare_batch_f32(0, dup_ids, starts, 2, K, n_kv, true, d_kc, d_vc, vk, vv, vm, vr) ==
+                OasisGgmlStatus::INVALID_ARGUMENT, "duplicate slot_id must fail");
+        REQUIRE(mpool.verify_prepare_batch_f32(0, ids, bad_pos, 2, K, n_kv, true, d_kc, d_vc, vk, vv, vm, vr) ==
+                OasisGgmlStatus::INVALID_ARGUMENT, "start_pos != seq_len must fail");
+        REQUIRE(mpool.verify_commit_batch_f32(0, ids, bad_pos, 2, K, d_qc, d_kc, d_vc) ==
+                OasisGgmlStatus::INVALID_ARGUMENT, "commit with mismatched start_pos must fail upfront");
+
+        // Prepare owner layer 0 and verify assembled K/V + causal mask + rel_pos
+        CHECK_OK(mpool.verify_prepare_batch_f32(0, ids, starts, 2, K, n_kv, true, d_kc, d_vc, vk, vv, vm, vr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        auto verify_outputs = [&](int32_t layer) {
+            std::vector<uint16_t> out_k(kv_bytes / 2u), out_v(kv_bytes / 2u), out_m(mask_bytes / 2u);
+            std::vector<int32_t> out_r(rel_bytes / 4u);
+            CHECK_CUDA(cudaMemcpy(out_k.data(), vk, kv_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(out_v.data(), vv, kv_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(out_m.data(), vm, mask_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(out_r.data(), vr, rel_bytes, cudaMemcpyDeviceToHost));
+            const size_t kv_slot_elems = static_cast<size_t>(H_kv) * n_kv * D;
+            const size_t m_slot_elems  = static_cast<size_t>(K) * n_kv;
+            const size_t r_slot_elems  = static_cast<size_t>(K) * n_kv;
+            const std::vector<float>* ref_ks[2] = {&hk0, &hk1};
+            const std::vector<float>* ref_vs[2] = {&hv0, &hv1};
+            for (int32_t b = 0; b < 2; ++b) {
+                const auto& st = mpool.slot_pool(b)->layer_state(layer);
+                std::vector<uint16_t> hm(static_cast<size_t>(W_toks));
+                std::vector<int32_t> hr(static_cast<size_t>(W_toks));
+                CHECK_CUDA(cudaMemcpy(hm.data(), st.attn_mask_f16, hm.size() * 2u, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hr.data(), st.hot_rel_pos, hr.size() * 4u, cudaMemcpyDeviceToHost));
+                for (int32_t h = 0; h < H_kv; ++h) {
+                    for (int32_t t = 0; t < K; ++t) {
+                        for (int32_t d = 0; d < D; ++d) {
+                            const size_t off = b * kv_slot_elems + (static_cast<size_t>(h) * n_kv + (W_toks + t)) * D + d;
+                            const size_t roff = (static_cast<size_t>(starts[b] + t) * H_kv + h) * D + d;
+                            float gk = 0.0f, gv = 0.0f;
+                            if (dt == OasisGgmlDType::F16) {
+                                __half hh;
+                                std::memcpy(&hh, &out_k[off], 2); gk = __half2float(hh);
+                                std::memcpy(&hh, &out_v[off], 2); gv = __half2float(hh);
+                            } else {
+                                oasis_bf16 bb;
+                                std::memcpy(&bb, &out_k[off], 2); gk = __bfloat162float(bb);
+                                std::memcpy(&bb, &out_v[off], 2); gv = __bfloat162float(bb);
+                            }
+                            REQUIRE(std::fabs(gk - (*ref_ks[b])[roff]) < 0.02f && std::fabs(gv - (*ref_vs[b])[roff]) < 0.02f,
+                                    "verify assembled K/V value mismatch");
+                        }
+                    }
+                    for (int32_t s = W_toks + K; s < n_kv; ++s) {
+                        const size_t off = b * kv_slot_elems + (static_cast<size_t>(h) * n_kv + s) * D;
+                        REQUIRE(out_k[off] == 0 && out_v[off] == 0, "verify padding must be zero");
+                    }
+                }
+                for (int32_t t = 0; t < K; ++t) {
+                    for (int32_t j = 0; j < n_kv; ++j) {
+                        const uint16_t raw_m = out_m[b * m_slot_elems + static_cast<size_t>(t) * n_kv + j];
+                        const int32_t got_r  = out_r[b * r_slot_elems + static_cast<size_t>(t) * n_kv + j];
+                        __half mh;
+                        std::memcpy(&mh, &raw_m, 2);
+                        const float mv = __half2float(mh);
+                        if (j < W_toks) {
+                            REQUIRE(raw_m == hm[static_cast<size_t>(j)], "verify hot mask mismatch");
+                            const int32_t d_prev = hr[static_cast<size_t>(j)];
+                            const int32_t exp_r = (d_prev >= 0 && d_prev < cfg.n_relative_extent && d_prev + t + 1 < cfg.n_relative_extent)
+                                                      ? (d_prev + t + 1)
+                                                      : cfg.n_relative_extent;
+                            REQUIRE(got_r == exp_r, "verify hot rel_pos mismatch");
+                        } else if (j < W_toks + K) {
+                            const int32_t s = j - W_toks;
+                            REQUIRE((s <= t) ? (mv == 0.0f) : std::isinf(mv), "verify causal mask mismatch");
+                            const int32_t exp_r = (t >= s && t - s < cfg.n_relative_extent) ? (t - s) : cfg.n_relative_extent;
+                            REQUIRE(got_r == exp_r, "verify local rel_pos mismatch");
+                        } else {
+                            REQUIRE(std::isinf(mv) && got_r == cfg.n_relative_extent, "verify pad mask/rel_pos mismatch");
+                        }
+                    }
+                }
+            }
+        };
+        verify_outputs(0);
+
+        // Shared layer 1 prepare (reads owner's verify_owner_k/v)
+        CHECK_OK(mpool.verify_prepare_batch_f32(1, ids, starts, 2, K, n_kv, true, nullptr, nullptr, vk, vv, vm, vr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        verify_outputs(1);
+
+        // Commit K=4 verify tokens on layer 0 & shared layer 1
+        CHECK_OK(mpool.verify_commit_batch_f32(0, ids, starts, 2, K, d_qc, d_kc, d_vc));
+        CHECK_OK(mpool.verify_commit_batch_f32(1, ids, starts, 2, K, d_qc, nullptr, nullptr));
+        CHECK_OK(mpool.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        REQUIRE(mpool.slot_pool(0)->layer_state(0).seq_len == P0 + K &&
+                mpool.slot_pool(0)->layer_state(1).seq_len == P0 + K &&
+                mpool.slot_pool(1)->layer_state(0).seq_len == P1 + K &&
+                mpool.slot_pool(1)->layer_state(1).seq_len == P1 + K,
+                "seq_len mismatch after verify_commit_batch_f32");
+        verify_table_invariants(*mpool.slot_pool(0), 0, "verify-commit-s0-l0");
+        verify_table_invariants(*mpool.slot_pool(1), 1, "verify-commit-s1-l1");
+
+        // Partial rollback across 16-token block boundaries (66 -> 64, 114 -> 111), then next K=3 verify!
+        CHECK_OK(mpool.truncate_slot(0, P0 + 2));
+        CHECK_OK(mpool.truncate_slot(1, P1 + 1));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        verify_table_invariants(*mpool.slot_pool(0), 0, "verify-rollback-s0-l0");
+        verify_table_invariants(*mpool.slot_pool(1), 1, "verify-rollback-s1-l1");
+
+        const int32_t K2 = 3;
+        const int32_t starts2[2] = {P0 + 2, P1 + 1};
+        pack_batch(starts2[0], starts2[1], K2, 17020u);
+        CHECK_CUDA(cudaMemcpy(d_kc, h_kc.data(), static_cast<size_t>(2 * K2) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_vc, h_vc.data(), static_cast<size_t>(2 * K2) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_qc, h_qc.data(), static_cast<size_t>(2 * K2) * H_q * D * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_OK(mpool.verify_prepare_batch_f32(0, ids, starts2, 2, K2, n_kv, true, d_kc, d_vc, vk, vv, vm, vr));
+        CHECK_OK(mpool.verify_prepare_batch_f32(1, ids, starts2, 2, K2, n_kv, true, nullptr, nullptr, vk, vv, vm, vr));
+        CHECK_OK(mpool.verify_commit_batch_f32(0, ids, starts2, 2, K2, d_qc, d_kc, d_vc));
+        CHECK_OK(mpool.verify_commit_batch_f32(1, ids, starts2, 2, K2, d_qc, nullptr, nullptr));
+        CHECK_OK(mpool.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        REQUIRE(mpool.slot_pool(0)->layer_state(1).seq_len == P0 + 2 + K2 &&
+                mpool.slot_pool(1)->layer_state(0).seq_len == P1 + 1 + K2,
+                "post-rollback verify seq_len mismatch");
+
+        mpool.release_verify_scratch();
+        REQUIRE(!mpool.has_verify_scratch(), "has_verify_scratch should be false after release");
+
+        // Asymmetric regression checks: (1) B_seq=1, K=4 single-slot Shared-KV; (2) B_seq=4, K=2 (B_seq > K) + undersized rejection
+        {
+            OasisGgmlMultiSlotPool sp1;
+            CHECK_OK(sp1.init(cfg, 1));
+            CHECK_OK(sp1.append_prefill_chunk_slot_f32(0, 0, d_k0, d_v0, 0, P0, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(sp1.append_prefill_chunk_slot_f32(0, 1, nullptr, nullptr, 0, P0, OasisGgmlLayout::GGML_NHD));
+            void *k1 = nullptr, *v1 = nullptr, *m1 = nullptr;
+            int32_t* r1 = nullptr;
+            int32_t nkv1 = 0;
+            CHECK_OK(sp1.ensure_verify_scratch(1, K, &k1, &v1, &m1, &r1, nullptr, nullptr, nullptr, &nkv1));
+            const int32_t id0[1] = {0}, p0a[1] = {P0};
+            CHECK_OK(sp1.verify_prepare_batch_f32(0, id0, p0a, 1, K, nkv1, true, d_kc, d_vc, k1, v1, m1, r1));
+            CHECK_OK(sp1.verify_prepare_batch_f32(1, id0, p0a, 1, K, nkv1, true, nullptr, nullptr, k1, v1, m1, r1));
+            CHECK_OK(sp1.verify_commit_batch_f32(0, id0, p0a, 1, K, d_qc, d_kc, d_vc));
+            CHECK_OK(sp1.verify_commit_batch_f32(1, id0, p0a, 1, K, d_qc, nullptr, nullptr));
+            CHECK_OK(sp1.sync_background());
+            REQUIRE(sp1.slot_pool(0)->layer_state(1).seq_len == P0 + K, "single-slot Shared-KV verify seq_len mismatch");
+            sp1.destroy();
+
+            OasisGgmlMultiSlotPool sp4;
+            CHECK_OK(sp4.init(cfg, 4));
+            for (int32_t s = 0; s < 4; ++s) {
+                CHECK_OK(sp4.append_prefill_chunk_slot_f32(s, 0, d_k0, d_v0, 0, P0, OasisGgmlLayout::GGML_NHD));
+                CHECK_OK(sp4.append_prefill_chunk_slot_f32(s, 1, nullptr, nullptr, 0, P0, OasisGgmlLayout::GGML_NHD));
+            }
+            void *k4 = nullptr, *v4 = nullptr, *m4 = nullptr;
+            int32_t* r4 = nullptr;
+            int32_t nkv4 = 0;
+            // Undersized internal scratch: allocated for (2 slots, K=4), rejected for (4 slots, K=2)
+            CHECK_OK(sp4.ensure_verify_scratch(2, 4, &k4, &v4, &m4, &r4, nullptr, nullptr, nullptr, &nkv4));
+            const int32_t ids4[4] = {0, 1, 2, 3};
+            const int32_t pos4[4] = {P0, P0, P0, P0};
+            REQUIRE(sp4.verify_prepare_batch_f32(0, ids4, pos4, 4, 2, nkv4, true, d_kc, d_vc, k4, v4, m4, r4) ==
+                    OasisGgmlStatus::OUT_OF_RANGE, "undersized internal verify scratch must fail with OUT_OF_RANGE");
+            // Grow to (4 slots, K=2) and run B_seq > K verify cleanly on owner + shared layer
+            CHECK_OK(sp4.ensure_verify_scratch(4, 2, &k4, &v4, &m4, &r4, nullptr, nullptr, nullptr, &nkv4));
+            CHECK_OK(sp4.verify_prepare_batch_f32(0, ids4, pos4, 4, 2, nkv4, true, d_kc, d_vc, k4, v4, m4, r4));
+            CHECK_OK(sp4.verify_prepare_batch_f32(1, ids4, pos4, 4, 2, nkv4, true, nullptr, nullptr, k4, v4, m4, r4));
+            CHECK_OK(sp4.verify_commit_batch_f32(0, ids4, pos4, 4, 2, d_qc, d_kc, d_vc));
+            CHECK_OK(sp4.verify_commit_batch_f32(1, ids4, pos4, 4, 2, d_qc, nullptr, nullptr));
+            CHECK_OK(sp4.sync_background());
+            REQUIRE(sp4.slot_pool(3)->layer_state(1).seq_len == P0 + 2, "B_seq=4 K=2 verify seq_len mismatch");
+            sp4.destroy();
+        }
+
+        CHECK_CUDA(cudaFree(d_kc));
+        CHECK_CUDA(cudaFree(d_vc));
+        CHECK_CUDA(cudaFree(d_qc));
+        CHECK_CUDA(cudaFree(d_k0));
+        CHECK_CUDA(cudaFree(d_v0));
+        CHECK_CUDA(cudaFree(d_k1));
+        CHECK_CUDA(cudaFree(d_v1));
+        mpool.destroy();
+    }
+
+    std::printf("PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4389,6 +4672,7 @@ int main() {
     test_broad_model_support_d512_and_rel_pos();
     test_shared_kv_layers();
     test_multi_slot_parallel();
+    test_sparse_verify_mtp();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

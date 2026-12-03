@@ -8,11 +8,11 @@ Target: Apple5 / Mac2 GPU families with MSL 2.4 and 32 KiB of threadgroup memory
 
 | File | Purpose |
 |---|---|
-| `oasiskv_metal.metal` | 19 compute kernels (256 threads per threadgroup, eight 32-lane SIMD-groups) plus the shared `OasisKArgs` struct |
+| `oasiskv_metal.metal` | 21 compute kernels (256 threads per threadgroup, eight 32-lane SIMD-groups) including sparse MTP/speculative verify plus the shared `OasisKArgs` struct |
 | `oasiskv_ggml_metal.h` | C++17 API: `OasisMetalPool`, `OasisMetalMultiSlotPool`, shared-buffer helpers. Compiles on any host |
 | `oasiskv_ggml_metal.mm` | Host implementation in ObjC++17, clean under ARC and MRC. Also builds as plain C++ against the emulator |
 | `oasiskv_metal_emu.h` | CPU MSL emulator for Linux logic checks: 256 real threads per threadgroup, real barriers, shuffles and ballots |
-| `test_oasiskv_metal.mm` | Tests 1-17 plus a 128K-context microbenchmark |
+| `test_oasiskv_metal.mm` | Tests 1-18 (including sparse MTP/speculative verify) plus a 128K-context microbenchmark |
 | `tools_tg_budget.py` | Static audit of per-kernel threadgroup memory |
 | `Makefile` | `host-check`, `metallib`, `test`, `test-mrc`, `emu-test`, `tg-budget`, `clean` |
 
@@ -49,7 +49,7 @@ If `xcrun metal` is missing (Command Line Tools without the Metal toolchain), `m
 | `oasis_topk_select` | 22112 |
 | `oasis_sphere_score` | 16896 |
 | `oasis_flush_block`, `oasis_quest_score`, `oasis_prefill_full_blocks` | 16384 each |
-| all 14 others | 0 |
+| all 16 others | 0 |
 
 `make tg-budget` checks these numbers from the source. Pipeline creation checks them again against `maxThreadgroupMemoryLength`.
 
@@ -75,4 +75,4 @@ If `xcrun metal` is missing (Command Line Tools without the Metal toolchain), `m
 - `make host-check`: clean (`g++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsyntax-only`).
 - `make tg-budget`: max `22,112 B` (limit `32,768 B`).
 - **Live Apple Silicon Metal GPU (`macOS 26.3.1`, Apple Metal):** `make test` (ARC, `-fobjc-arc`) and `make test-mrc` (MRC, `-fno-objc-arc`) both compile with 0 warnings (offline `.metallib` with `-fno-fast-math`) and pass **Tests 1-17 + 128K bench: `6,204 checks, 0 failures`** (`38.0 ms` / `3.45M tok/s` 128K prefill; `0.219 ms` append + `0.585 ms` lookahead = `0.805 ms/layer/tok`). End-to-end `llama.cpp` `-DGGML_METAL=ON` builds (`llama-cli`, `llama-server`, `llama-bench`) compile with 0 OasisKV/ggml-metal warnings and pass live `Qwen2.5-0.5B-Instruct` passkey eviction/gather and `llama-server -np 4 --oasiskv-cache-mode ram` concurrent passkeys + rollback.
-- `make emu-test`: tests 1-17 pass on Linux (`5,627 checks, 0 failures` with `--no-bench`). The emulator models barrier-synchronized sequential consistency, so macOS `make test` / `make test-mrc` is the authoritative check for MSL compilation, ARC/MRC memory management, real command buffers, and GPU memory ordering.
+- `make emu-test`: tests 1-18 pass on Linux (`5,747 checks, 0 failures` with `--no-bench`). The emulator models barrier-synchronized sequential consistency, so macOS `make test` / `make test-mrc` is the authoritative check for MSL compilation, ARC/MRC memory management, real command buffers, and GPU memory ordering.

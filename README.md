@@ -35,8 +35,8 @@ Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)*
 
 | Platform / GPU backend | `llama.cpp` | SGLang | vLLM V1 (Mode 1) | Extent & notes |
 |---|---|---|---|---|
-| **Linux + NVIDIA CUDA** (`sm_75` to `sm_120`) | **Live-verified** | **Live-verified** | **Live-verified** | Primary target. Full sparse offload, UVA + non-UVA staging fallback, CUDA graphs, `-np 1..256`, `OKVS1`/`OKVP1` RAM/NVMe caches, and `NEXTN` MTP in SGLang. Verified on T4, L4, A100, and H100. |
-| **macOS + Apple Silicon (Metal)** | **Live-verified** | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8` and `Sphere+WHT4`, `-np 1..256`, `OKVS1` prompt cache. Verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 standalone Metal tests; bare-metal Apple7+ M1/M2/M3/M4/M5 needed for on-GPU Metal FlashAttention). |
+| **Linux + NVIDIA CUDA** (`sm_75` to `sm_120`) | **Live-verified** | **Live-verified** | **Live-verified** | Primary target. Full sparse offload, UVA + non-UVA staging fallback, CUDA graphs, `-np 1..256`, `OKVS1`/`OKVP1` RAM/NVMe caches, and native MTP / speculative decoding in both `llama.cpp` (`draft-mtp`, `ngram-*`, etc.) and SGLang (`NEXTN`). Verified on T4, L4, A100, and H100. |
+| **macOS + Apple Silicon (Metal)** | **Live-verified** | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8` and `Sphere+WHT4`, `-np 1..256`, `OKVS1` prompt cache, and sparse MTP/speculative verify (API v8). Verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 standalone Metal tests; sparse verify verified in CPU MSL emulator; bare-metal Apple7+ M1/M2/M3/M4/M5 needed for on-GPU Metal FlashAttention). |
 | **Windows + NVIDIA CUDA (MSVC)** | **Experimental** | Not supported | Not supported | Uses the same CUDA core (`oasiskv_ggml_cuda.cu`, no POSIX-only APIs; MSVC `<stdexcept>` header fix included). Not yet CI-tested or benchmarked by us on Windows; bug reports welcome. |
 | **Linux + AMD ROCm / HIP** (`gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`) | **Compile-verified** | Not supported | Not supported | HIP backend (`oasiskv_gpu_compat.cuh`, `hipcc`) compiles cleanly across all 5 wave64/wave32 targets with zero OasisKV warnings and zero register spills; live AMD GPU hardware testing is pending. |
 | **Vulkan / SYCL / CPU-only** | Not supported | Not supported | Not supported | Rejected at init (`--oasiskv` requires a CUDA, HIP, or Metal GPU backend). |
@@ -62,7 +62,7 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-bench llama-
 #   -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_BUILD_TYPE=Release
 # cmake --build /tmp/llama.cpp/build-metal --target llama-server llama-bench llama-cli -j
 
-# Qwen3.6-35B-A3B (GDN hybrid) at 256K, quality preset
+# Qwen3.6-35B-A3B (GDN hybrid) at 256K, quality preset (append `--spec-type draft-mtp --spec-draft-n-max 3` for MTP GGUFs)
 /tmp/llama.cpp/build-cuda/bin/llama-server \
   -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf -ngl 99 -c 262144 -b 1024 -ub 1024 -fa on -np 1 \
   --oasiskv --oasiskv-resident 2048 --oasiskv-cap 8 \

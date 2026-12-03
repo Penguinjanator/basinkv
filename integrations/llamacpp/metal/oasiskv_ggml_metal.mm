@@ -93,7 +93,8 @@ constexpr uint32_t kTpb = 256;
     X(oasis_sphere_score) X(oasis_topk_select) X(oasis_gather) X(oasis_build_mask)                 \
     X(oasis_build_rel_pos) X(oasis_append_partial) X(oasis_prefill_full_blocks)                    \
     X(oasis_prefill_populate) X(oasis_materialize) X(oasis_dequant_prefix_wht4) X(oasis_reseed)    \
-    X(oasis_truncate_open) X(oasis_copy_u16) X(oasis_prefill_mask) X(oasis_prefill_rel_pos)
+    X(oasis_truncate_open) X(oasis_copy_u16) X(oasis_prefill_mask) X(oasis_prefill_rel_pos)        \
+    X(oasis_verify_assemble_kv) X(oasis_verify_mask_relpos)
 
 #if defined(OASIS_METAL_EMULATE)
 using EmuFn = void (*)(uint32_t, uint32_t, const OasisKArgs&, void* const*);
@@ -2660,6 +2661,19 @@ struct OasisMetalMultiSlotImpl {
     void* g_v = nullptr;
     void* g_mask = nullptr;
     void* g_rel = nullptr;
+    void* v_k = nullptr;
+    void* v_v = nullptr;
+    void* v_mask = nullptr;
+    void* v_rel = nullptr;
+    std::vector<void*> v_owner_k;
+    std::vector<void*> v_owner_v;
+    int32_t v_cap_slots = 0;
+    int32_t v_cap_k = 0;
+    int32_t v_cap_n_kv = 0;
+    size_t v_kv_bytes = 0;
+    size_t v_mask_bytes = 0;
+    size_t v_rel_bytes = 0;
+    std::vector<uint8_t> layer_has_aliases;
 
     size_t kv_slice() const { return static_cast<size_t>(cfg.hot_slab_bytes()); }
     size_t mask_slice() const {
@@ -2690,10 +2704,21 @@ struct OasisMetalMultiSlotImpl {
             for (void* p : *vec) oasis_metal_free_shared(p);
             vec->clear();
         }
-        for (void** p : {&g_k, &g_v, &g_mask, &g_rel}) {
+        for (void** p : {&g_k, &g_v, &g_mask, &g_rel, &v_k, &v_v, &v_mask, &v_rel}) {
             oasis_metal_free_shared(*p);
             *p = nullptr;
         }
+        for (void* p : v_owner_k) oasis_metal_free_shared(p);
+        for (void* p : v_owner_v) oasis_metal_free_shared(p);
+        v_owner_k.clear();
+        v_owner_v.clear();
+        v_cap_slots = 0;
+        v_cap_k = 0;
+        v_cap_n_kv = 0;
+        v_kv_bytes = 0;
+        v_mask_bytes = 0;
+        v_rel_bytes = 0;
+        layer_has_aliases.clear();
         n_slots = 0;
         initialized = false;
     }
@@ -2747,6 +2772,13 @@ OasisMetalStatus OasisMetalMultiSlotPool::init(const OasisMetalConfig& cfg, int3
     if (m.cfg.rope_dim < 0) m.cfg.rope_dim = m.cfg.head_dim;
     m.n_slots = n_slots;
     m.slots.resize(static_cast<size_t>(n_slots));
+    m.layer_has_aliases.assign(static_cast<size_t>(cfg.n_full_layers), 0u);
+    for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+        if (cfg.is_shared_layer(l)) {
+            const int32_t src = cfg.kv_source_layer(l);
+            if (src >= 0 && src < cfg.n_full_layers) m.layer_has_aliases[static_cast<size_t>(src)] = 1u;
+        }
+    }
     if (n_slots > 1) {
         const size_t ns = static_cast<size_t>(n_slots);
         for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
@@ -2901,6 +2933,131 @@ OasisMetalStatus OasisMetalMultiSlotPool::ensure_decode_gather(void** out_k, voi
     return OasisMetalStatus::OK;
 }
 
+OasisMetalStatus OasisMetalMultiSlotPool::ensure_verify_scratch(int32_t min_slots, int32_t min_tokens_per_seq,
+                                                                void** out_k, void** out_v, void** out_mask,
+                                                                int32_t** out_rel_pos, size_t* out_kv_bytes,
+                                                                size_t* out_mask_bytes, size_t* out_rel_pos_bytes,
+                                                                int32_t* out_n_kv) {
+    auto& m = *impl_;
+    if (!m.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (min_slots < 1 || min_slots > m.n_slots || min_tokens_per_seq < 1 || min_tokens_per_seq > kMaxVerifyTokens ||
+        !out_k || !out_v || !out_mask) {
+        return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_verify_scratch: invalid arguments");
+    }
+    const int32_t need_slots = std::max(min_slots, m.v_cap_slots);
+    const int32_t need_k = std::max(min_tokens_per_seq, m.v_cap_k);
+    const int32_t need_n_kv = static_cast<int32_t>(round_up(static_cast<size_t>(m.cfg.hot_kv_len() + need_k), 256));
+    const bool need_rel = (m.cfg.n_relative_extent > 0);
+    bool any_shared = false;
+    for (uint8_t fl : m.layer_has_aliases) {
+        if (fl != 0u) {
+            any_shared = true;
+            break;
+        }
+    }
+    const bool need_realloc = (m.v_k == nullptr) || (need_slots > m.v_cap_slots) || (need_k > m.v_cap_k) ||
+                              (need_n_kv > m.v_cap_n_kv);
+    if (need_realloc) {
+        OASIS_TRY(oasis_metal_synchronize());
+        for (void** p : {&m.v_k, &m.v_v, &m.v_mask, &m.v_rel}) {
+            oasis_metal_free_shared(*p);
+            *p = nullptr;
+        }
+        for (void* p : m.v_owner_k) oasis_metal_free_shared(p);
+        for (void* p : m.v_owner_v) oasis_metal_free_shared(p);
+        m.v_owner_k.clear();
+        m.v_owner_v.clear();
+        m.v_cap_slots = 0;
+        m.v_cap_k = 0;
+        m.v_cap_n_kv = 0;
+        m.v_kv_bytes = 0;
+        m.v_mask_bytes = 0;
+        m.v_rel_bytes = 0;
+
+        const size_t kv_bytes = static_cast<size_t>(need_slots) * static_cast<size_t>(m.cfg.n_head_kv) *
+                                static_cast<size_t>(need_n_kv) * static_cast<size_t>(m.cfg.head_dim) * 2u;
+        const size_t mask_bytes = static_cast<size_t>(need_slots) * static_cast<size_t>(m.cfg.mask_head_count()) *
+                                  static_cast<size_t>(need_k) * static_cast<size_t>(need_n_kv) * 2u;
+        const size_t rel_bytes = need_rel
+                                     ? static_cast<size_t>(need_slots) * static_cast<size_t>(need_k) *
+                                           static_cast<size_t>(need_n_kv) * 4u
+                                     : 0u;
+        const size_t owner_bytes = any_shared
+                                       ? static_cast<size_t>(need_slots) * static_cast<size_t>(m.cfg.n_head_kv) *
+                                             static_cast<size_t>(need_k) * static_cast<size_t>(m.cfg.head_dim) * 2u
+                                       : 0u;
+        m.v_k = oasis_metal_alloc_shared(kv_bytes);
+        m.v_v = oasis_metal_alloc_shared(kv_bytes);
+        m.v_mask = oasis_metal_alloc_shared(mask_bytes);
+        if (need_rel) m.v_rel = oasis_metal_alloc_shared(rel_bytes);
+        bool owner_ok = true;
+        if (any_shared) {
+            m.v_owner_k.assign(static_cast<size_t>(m.cfg.n_full_layers), nullptr);
+            m.v_owner_v.assign(static_cast<size_t>(m.cfg.n_full_layers), nullptr);
+            for (int32_t l = 0; l < m.cfg.n_full_layers; ++l) {
+                if (m.layer_has_aliases[static_cast<size_t>(l)] != 0u) {
+                    m.v_owner_k[static_cast<size_t>(l)] = oasis_metal_alloc_shared(owner_bytes);
+                    m.v_owner_v[static_cast<size_t>(l)] = oasis_metal_alloc_shared(owner_bytes);
+                    if (!m.v_owner_k[static_cast<size_t>(l)] || !m.v_owner_v[static_cast<size_t>(l)]) {
+                        owner_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!m.v_k || !m.v_v || !m.v_mask || (need_rel && !m.v_rel) || !owner_ok) {
+            for (void** p : {&m.v_k, &m.v_v, &m.v_mask, &m.v_rel}) {
+                oasis_metal_free_shared(*p);
+                *p = nullptr;
+            }
+            for (void* p : m.v_owner_k) oasis_metal_free_shared(p);
+            for (void* p : m.v_owner_v) oasis_metal_free_shared(p);
+            m.v_owner_k.clear();
+            m.v_owner_v.clear();
+            return m.fail(OasisMetalStatus::METAL_ERROR, "ensure_verify_scratch: allocation failed");
+        }
+        m.v_cap_slots = need_slots;
+        m.v_cap_k = need_k;
+        m.v_cap_n_kv = need_n_kv;
+        m.v_kv_bytes = kv_bytes;
+        m.v_mask_bytes = mask_bytes;
+        m.v_rel_bytes = rel_bytes;
+    }
+    *out_k = m.v_k;
+    *out_v = m.v_v;
+    *out_mask = m.v_mask;
+    if (out_rel_pos) *out_rel_pos = static_cast<int32_t*>(m.v_rel);
+    if (out_kv_bytes) *out_kv_bytes = m.v_kv_bytes;
+    if (out_mask_bytes) *out_mask_bytes = m.v_mask_bytes;
+    if (out_rel_pos_bytes) *out_rel_pos_bytes = m.v_rel_bytes;
+    if (out_n_kv) *out_n_kv = m.v_cap_n_kv;
+    return OasisMetalStatus::OK;
+}
+
+void OasisMetalMultiSlotPool::release_verify_scratch() {
+    auto& m = *impl_;
+    if (!m.initialized) return;
+    (void)oasis_metal_synchronize();
+    for (void** p : {&m.v_k, &m.v_v, &m.v_mask, &m.v_rel}) {
+        oasis_metal_free_shared(*p);
+        *p = nullptr;
+    }
+    for (void* p : m.v_owner_k) oasis_metal_free_shared(p);
+    for (void* p : m.v_owner_v) oasis_metal_free_shared(p);
+    m.v_owner_k.clear();
+    m.v_owner_v.clear();
+    m.v_cap_slots = 0;
+    m.v_cap_k = 0;
+    m.v_cap_n_kv = 0;
+    m.v_kv_bytes = 0;
+    m.v_mask_bytes = 0;
+    m.v_rel_bytes = 0;
+}
+
+bool OasisMetalMultiSlotPool::has_verify_scratch() const noexcept {
+    return impl_ && impl_->initialized && impl_->v_k != nullptr;
+}
+
 OasisMetalStatus OasisMetalMultiSlotPool::decode_append_batch_f32(int32_t layer, const int32_t* slot_ids, const int32_t* positions,
                                                                   int32_t n_tokens, const float* k_cur, const float* v_cur,
                                                                   void* gather_k, void* gather_v, void* gather_mask,
@@ -2975,6 +3132,225 @@ OasisMetalStatus OasisMetalMultiSlotPool::decode_lookahead_batch_f32(int32_t lay
     for (int32_t b = 0; b < n_tokens; ++b) {
         auto* sp = m.slots[static_cast<size_t>(slot_ids[b])].get();
         OASIS_TRY(m.from_slot(sp, sp->submit_lookahead_f32(layer, q_cur + b * q_stride, cmd_buf, cap_override)));
+    }
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalMultiSlotPool::verify_prepare_batch_f32(
+        int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+        int32_t n_batch_slots, int32_t k_tokens, int32_t n_kv, bool causal,
+        const float* k_cur, const float* v_cur,
+        void* dst_k, void* dst_v, void* dst_mask, int32_t* dst_rel_pos, void* cmd_buf) {
+    auto& m = *impl_;
+    if (!m.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= m.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    const int32_t W_toks = m.cfg.hot_kv_len();
+    if (!slot_ids || !start_positions || !dst_k || !dst_v || !dst_mask ||
+        n_batch_slots < 1 || n_batch_slots > m.n_slots ||
+        k_tokens < 1 || k_tokens > kMaxVerifyTokens ||
+        n_kv < W_toks + k_tokens) {
+        return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_prepare_batch_f32: invalid arguments");
+    }
+    const bool uses_internal_scratch =
+        (m.v_k != nullptr && dst_k == m.v_k) ||
+        (m.v_v != nullptr && dst_v == m.v_v) ||
+        (m.v_mask != nullptr && dst_mask == m.v_mask) ||
+        (m.v_rel != nullptr && dst_rel_pos == static_cast<int32_t*>(m.v_rel));
+    if (uses_internal_scratch &&
+        (n_batch_slots > m.v_cap_slots || k_tokens > m.v_cap_k || n_kv > m.v_cap_n_kv)) {
+        return m.fail(OasisMetalStatus::OUT_OF_RANGE,
+                      "verify_prepare_batch_f32: internal verify scratch undersized for (n_batch_slots, k_tokens, n_kv)");
+    }
+    const bool is_shared = m.cfg.is_shared_layer(layer);
+    const int32_t src_layer = m.cfg.kv_source_layer(layer);
+    const bool stash_owner = (!is_shared && m.layer_has_aliases[static_cast<size_t>(layer)] != 0u);
+    if (!is_shared && (!k_cur || !v_cur)) {
+        return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_prepare_batch_f32: owner layer requires non-null k_cur and v_cur");
+    }
+    if ((is_shared || stash_owner) &&
+        (static_cast<size_t>(src_layer) >= m.v_owner_k.size() ||
+         m.v_owner_k[static_cast<size_t>(src_layer)] == nullptr ||
+         m.v_owner_v[static_cast<size_t>(src_layer)] == nullptr ||
+         n_batch_slots > m.v_cap_slots || k_tokens > m.v_cap_k)) {
+        return m.fail(OasisMetalStatus::NOT_INITIALIZED,
+                      "verify_prepare_batch_f32: shared-KV verify requires ensure_verify_scratch(n_batch_slots, k_tokens)");
+    }
+    if (m.cfg.n_relative_extent > 0 && dst_rel_pos == nullptr) {
+        return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_prepare_batch_f32: dst_rel_pos required when n_relative_extent > 0");
+    }
+    std::vector<bool> seen(static_cast<size_t>(m.n_slots), false);
+    for (int32_t b = 0; b < n_batch_slots; ++b) {
+        const int32_t s = slot_ids[b];
+        if (s < 0 || s >= m.n_slots) return m.fail(OasisMetalStatus::OUT_OF_RANGE, "verify_prepare_batch_f32: slot_id out of range");
+        if (seen[static_cast<size_t>(s)]) return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_prepare_batch_f32: duplicate slot_id");
+        seen[static_cast<size_t>(s)] = true;
+        if (start_positions[b] < 0 || start_positions[b] + k_tokens > m.cfg.max_seq_len) {
+            return m.fail(OasisMetalStatus::OUT_OF_RANGE, "verify_prepare_batch_f32: start_position + k_tokens out of range");
+        }
+    }
+    // Allocate every slot BEFORE opening the caller scope (slot init synchronizes the deferred buffer).
+    for (int32_t b = 0; b < n_batch_slots; ++b) {
+        OASIS_TRY(m.ensure_slot(slot_ids[b]));
+        const int32_t cur_seq = m.slots[static_cast<size_t>(slot_ids[b])]->seq_len(layer);
+        if (start_positions[b] != cur_seq) {
+            return m.fail(OasisMetalStatus::INVALID_ARGUMENT,
+                          "verify_prepare_batch_f32: start_position (" + std::to_string(start_positions[b]) +
+                          ") != slot seq_len (" + std::to_string(cur_seq) + ")");
+        }
+    }
+
+    OASIS_SCOPE(m, cmd_buf);
+    const int64_t H_kv = m.cfg.n_head_kv;
+    const int64_t D = m.cfg.head_dim;
+    const size_t dst_kv_slice_bytes = static_cast<size_t>(H_kv) * static_cast<size_t>(n_kv) * static_cast<size_t>(D) * 2u;
+    const size_t dst_mask_slice_bytes = static_cast<size_t>(m.cfg.mask_head_count()) * static_cast<size_t>(k_tokens) *
+                                        static_cast<size_t>(n_kv) * 2u;
+    const size_t dst_rel_slice_elems = static_cast<size_t>(k_tokens) * static_cast<size_t>(n_kv);
+    const size_t owner_slice_bytes = static_cast<size_t>(H_kv) * static_cast<size_t>(k_tokens) * static_cast<size_t>(D) * 2u;
+    const int64_t cur_slot_elems = static_cast<int64_t>(k_tokens) * H_kv * D;
+    const int64_t total_kv_elems = H_kv * n_kv * D;
+    const uint32_t gx = static_cast<uint32_t>(std::min<int64_t>(65535, (total_kv_elems + kTpb - 1) / kTpb));
+
+    for (int32_t b = 0; b < n_batch_slots; ++b) {
+        auto* sp = m.slots[static_cast<size_t>(slot_ids[b])].get();
+        OasisMetalPoolImpl& spi = *sp->impl_;
+        OASIS_TRY(m.from_slot(sp, spi.refresh_mask(layer)));
+        const auto& st = spi.layers[static_cast<size_t>(layer)];
+        const size_t bi = static_cast<size_t>(b);
+
+        void* dk = static_cast<uint8_t*>(dst_k) + bi * dst_kv_slice_bytes;
+        void* dv = static_cast<uint8_t*>(dst_v) + bi * dst_kv_slice_bytes;
+        void* dm = static_cast<uint8_t*>(dst_mask) + bi * dst_mask_slice_bytes;
+        int32_t* dr = (dst_rel_pos != nullptr) ? (dst_rel_pos + bi * dst_rel_slice_elems) : nullptr;
+        void* ok = (is_shared || stash_owner)
+                       ? (static_cast<uint8_t*>(m.v_owner_k[static_cast<size_t>(src_layer)]) + bi * owner_slice_bytes)
+                       : nullptr;
+        void* ov = (is_shared || stash_owner)
+                       ? (static_cast<uint8_t*>(m.v_owner_v[static_cast<size_t>(src_layer)]) + bi * owner_slice_bytes)
+                       : nullptr;
+        const float* kb = is_shared ? nullptr : (k_cur + b * cur_slot_elems);
+        const float* vb = is_shared ? nullptr : (v_cur + b * cur_slot_elems);
+
+        OasisKArgs ka = spi.base_args(st);
+        ka.n_tokens = k_tokens;
+        ka.total_kv_len = n_kv;
+        ka.flag0 = is_shared ? 1 : 0;
+        ka.count = stash_owner ? 1 : 0;
+        ka.n_items = static_cast<int32_t>(gx);
+        OASIS_TRY(m.from_slot(sp, spi.disp("oasis_verify_assemble_kv", gx, 1, ka,
+                                           {st.hot_k.p, st.hot_v.p, kb, vb, ok, ov, dk, dv})));
+
+        OasisKArgs ma = spi.base_args(st);
+        ma.n_tokens = k_tokens;
+        ma.total_kv_len = n_kv;
+        ma.causal = causal ? 1 : 0;
+        ma.flag0 = (m.cfg.enable_mask && st.mask.p != nullptr) ? 1 : 0;
+        ma.count = (m.cfg.n_relative_extent > 0 && dr != nullptr) ? 1 : 0;
+        OASIS_TRY(m.from_slot(sp, spi.disp("oasis_verify_mask_relpos", static_cast<uint32_t>(k_tokens),
+                                           static_cast<uint32_t>(m.cfg.mask_head_count()), ma,
+                                           {st.mask.p, st.rel_pos.p, dm, dr})));
+    }
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalMultiSlotPool::verify_commit_batch_f32(
+        int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+        int32_t n_batch_slots, int32_t k_tokens,
+        const float* q_cur, const float* k_cur, const float* v_cur,
+        void* cmd_buf, int32_t cap_override) {
+    auto& m = *impl_;
+    if (!m.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= m.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    if (!slot_ids || !start_positions || !q_cur ||
+        n_batch_slots < 1 || n_batch_slots > m.n_slots ||
+        k_tokens < 1 || k_tokens > kMaxVerifyTokens) {
+        return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_commit_batch_f32: invalid arguments");
+    }
+    const bool is_shared = m.cfg.is_shared_layer(layer);
+    const int32_t src_layer = m.cfg.kv_source_layer(layer);
+    if (!is_shared && (!k_cur || !v_cur)) {
+        return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_commit_batch_f32: owner layer requires non-null k_cur and v_cur");
+    }
+    if (is_shared &&
+        (static_cast<size_t>(src_layer) >= m.v_owner_k.size() ||
+         m.v_owner_k[static_cast<size_t>(src_layer)] == nullptr ||
+         m.v_owner_v[static_cast<size_t>(src_layer)] == nullptr ||
+         n_batch_slots > m.v_cap_slots || k_tokens > m.v_cap_k)) {
+        return m.fail(OasisMetalStatus::NOT_INITIALIZED,
+                      "verify_commit_batch_f32: shared-KV verify requires ensure_verify_scratch + owner verify_prepare first");
+    }
+    std::vector<bool> seen(static_cast<size_t>(m.n_slots), false);
+    for (int32_t b = 0; b < n_batch_slots; ++b) {
+        const int32_t s = slot_ids[b];
+        if (s < 0 || s >= m.n_slots) return m.fail(OasisMetalStatus::OUT_OF_RANGE, "verify_commit_batch_f32: slot_id out of range");
+        if (seen[static_cast<size_t>(s)]) return m.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_commit_batch_f32: duplicate slot_id");
+        seen[static_cast<size_t>(s)] = true;
+        if (start_positions[b] < 0 || start_positions[b] + k_tokens > m.cfg.max_seq_len) {
+            return m.fail(OasisMetalStatus::OUT_OF_RANGE, "verify_commit_batch_f32: start_position + k_tokens out of range");
+        }
+    }
+    for (int32_t b = 0; b < n_batch_slots; ++b) {
+        OASIS_TRY(m.ensure_slot(slot_ids[b]));
+        const auto* sp = m.slots[static_cast<size_t>(slot_ids[b])].get();
+        const int32_t cur_seq = sp->seq_len(layer);
+        if (start_positions[b] != cur_seq) {
+            return m.fail(OasisMetalStatus::INVALID_ARGUMENT,
+                          "verify_commit_batch_f32: start_position (" + std::to_string(start_positions[b]) +
+                          ") != slot seq_len (" + std::to_string(cur_seq) + ")");
+        }
+        if (is_shared && sp->seq_len(src_layer) != start_positions[b] + k_tokens) {
+            return m.fail(OasisMetalStatus::OUT_OF_RANGE,
+                          "verify_commit_batch_f32: shared layer owner must commit verify batch first");
+        }
+    }
+
+    OASIS_SCOPE(m, cmd_buf);
+    const int64_t kv_tok_stride = static_cast<int64_t>(m.cfg.n_head_kv) * m.cfg.head_dim;
+    const int64_t q_tok_stride = static_cast<int64_t>(m.cfg.n_head_q) * m.cfg.head_dim;
+    const int32_t B = m.cfg.block_size;
+    const uint32_t append_grid = static_cast<uint32_t>((kv_tok_stride + kTpb - 1) / kTpb);
+    for (int32_t b = 0; b < n_batch_slots; ++b) {
+        auto* sp = m.slots[static_cast<size_t>(slot_ids[b])].get();
+        const int32_t base_pos = start_positions[b];
+        const int64_t tok_base = static_cast<int64_t>(b) * k_tokens;
+        if (is_shared) {
+            // Append owner's K staged FP16 tokens directly into this shared layer's own tail/ring,
+            // preserving its independent sparse blocks without re-flushing cold KV.
+            OasisMetalPoolImpl& spi = *sp->impl_;
+            auto& st = spi.layers[static_cast<size_t>(layer)];
+            const uint8_t* ok_base = static_cast<const uint8_t*>(m.v_owner_k[static_cast<size_t>(src_layer)]);
+            const uint8_t* ov_base = static_cast<const uint8_t*>(m.v_owner_v[static_cast<size_t>(src_layer)]);
+            for (int32_t t = 0; t < k_tokens; ++t) {
+                const int32_t pos = base_pos + t;
+                const int32_t blk = pos / B;
+                const int32_t off = pos - blk * B;
+                if (pos > 0 && off == 0) {
+                    OASIS_TRY(m.from_slot(sp, spi.begin_new_block(layer, blk)));
+                }
+                const int32_t dst_slot = (blk < m.cfg.sink_blocks) ? blk : m.cfg.tail_slot();
+                OasisKArgs a = spi.base_args(st);
+                a.blk = blk;
+                a.off = off;
+                a.dst_slot = dst_slot;
+                a.in_f32 = 0;
+                a.flag0 = 0;  // shared layer does not track Quest tail extrema
+                const size_t tok_byte_off = static_cast<size_t>(tok_base + t) * static_cast<size_t>(kv_tok_stride) * 2u;
+                OASIS_TRY(m.from_slot(sp, spi.disp("oasis_append_decode", append_grid, 1, a,
+                                                   {st.hot_k.p, st.hot_v.p, nullptr, nullptr,
+                                                    st.g2c.p, st.c2g.p, st.lrs.p,
+                                                    ok_base + tok_byte_off, ov_base + tok_byte_off})));
+                st.seq_len = pos + 1;
+            }
+            OASIS_TRY(m.from_slot(sp, spi.refresh_mask(layer)));
+        } else {
+            for (int32_t t = 0; t < k_tokens; ++t) {
+                const float* kb = k_cur + (tok_base + t) * kv_tok_stride;
+                const float* vb = v_cur + (tok_base + t) * kv_tok_stride;
+                OASIS_TRY(m.from_slot(sp, sp->append_decode_token_f32(layer, kb, vb, base_pos + t, cmd_buf)));
+            }
+        }
+        const float* q_last = q_cur + (tok_base + (k_tokens - 1)) * q_tok_stride;
+        OASIS_TRY(m.from_slot(sp, sp->submit_lookahead_f32(layer, q_last, cmd_buf, cap_override)));
     }
     return OasisMetalStatus::OK;
 }

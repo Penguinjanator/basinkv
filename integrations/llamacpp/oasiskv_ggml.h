@@ -733,6 +733,7 @@ public:
     static OasisGgmlMemoryFootprint estimate_memory_footprint(const OasisGgmlConfig& cfg) noexcept;
 
 private:
+    friend class OasisGgmlMultiSlotPool;
     OasisGgmlStatus set_cuda_error(int cuda_err, const char* context);
     OasisGgmlStatus validate_layer(int32_t layer) const;
     OasisGgmlStatus sync_layer_host_state_if_dirty(int32_t layer, cudaStream_t stream);
@@ -931,6 +932,55 @@ public:
         size_t* out_rel_pos_bytes
     );
 
+    // Shared 1-layer sparse verify scratch ([W + K_pad] per active slot, for MTP / speculative verify)
+    static constexpr int32_t kMaxVerifyTokens = 32;
+    OasisGgmlStatus ensure_verify_scratch(
+        int32_t n_batch_slots,
+        int32_t verify_tokens_per_seq,
+        void** out_k,
+        void** out_v,
+        void** out_mask,
+        int32_t** out_rel_pos,
+        size_t* out_kv_bytes,
+        size_t* out_mask_bytes,
+        size_t* out_rel_pos_bytes,
+        int32_t* out_kv_len
+    );
+    void release_verify_scratch(cudaStream_t stream = nullptr);
+    bool has_verify_scratch() const noexcept { return verify_k_ != nullptr; }
+
+    // Sparse target-verify prepare & commit for B_seq equal-length sequences of K tokens each.
+    // `k_cur_dev`/`v_cur_dev`: F32 GGML_NHD [D, H_kv, K * B_seq] (nullptr on shared-KV alias layers).
+    // `q_cur_dev`: F32 GGML_NHD [D, H_q, K * B_seq].
+    OasisGgmlStatus verify_prepare_batch_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        const int32_t* start_positions,
+        int32_t n_batch_slots,
+        int32_t verify_tokens_per_seq,
+        int32_t total_kv_len,
+        bool causal,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        void* dst_k_dev,
+        void* dst_v_dev,
+        void* dst_mask_dev,
+        int32_t* dst_rel_pos_dev,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus verify_commit_batch_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        const int32_t* start_positions,
+        int32_t n_batch_slots,
+        int32_t verify_tokens_per_seq,
+        const float* q_cur_dev,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        cudaStream_t main_stream = nullptr,
+        int32_t cap_override = -1
+    );
+
     // Single-slot chunked prefill materialize & commit
     OasisGgmlStatus prefill_materialize_slot_f32(
         int32_t slot_id,
@@ -1039,6 +1089,22 @@ private:
     void*    decode_gather_v_       = nullptr;
     void*    decode_gather_mask_    = nullptr;
     int32_t* decode_gather_rel_pos_ = nullptr;
+
+    // Lazily allocated 1-layer sparse verify scratch (for MTP / speculative target-verify batches)
+    void*    verify_k_       = nullptr;
+    void*    verify_v_       = nullptr;
+    void*    verify_mask_    = nullptr;
+    int32_t* verify_rel_pos_ = nullptr;
+    size_t   verify_kv_bytes_      = 0;
+    size_t   verify_mask_bytes_    = 0;
+    size_t   verify_rel_pos_bytes_ = 0;
+    int32_t  verify_cap_kv_len_    = 0;
+    int32_t  verify_cap_k_         = 0;
+    int32_t  verify_cap_slots_     = 0;
+    // Per-owner-layer K-token staging for Shared-KV alias layers during verify (empty when no shared layers)
+    std::vector<void*> verify_owner_k_;
+    std::vector<void*> verify_owner_v_;
+    std::vector<bool>  layer_has_aliases_;
 
     std::vector<std::unique_ptr<OasisGgmlPool>> slots_;
     std::string last_error_;
