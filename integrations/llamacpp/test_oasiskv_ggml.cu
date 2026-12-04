@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -4814,6 +4815,745 @@ void test_prefill_pack_a_scratch_and_vec16() {
     std::printf("PASS\n");
 }
 
+void test_mtp_graphed_verify_and_fast_rollback() {
+    std::printf("[Test 19] MTP CUDA-graphed verify + zero-sync async 1-block fast rollback (F16/BF16, INT8/WHT-INT4, Shared-KV, 2-group)... ");
+    std::fflush(stdout);
+
+    // -------------------------------------------------------------------------
+    // Part A: 1-block fast rollback bijection & exactness across edge regimes
+    // -------------------------------------------------------------------------
+    struct RollbackCase {
+        OasisGgmlDType     dtype;
+        OasisHostQuantMode host_quant;
+        OasisIndexMode     index_mode;
+        int32_t            local_blocks;
+        uint64_t           ret_mask;
+        bool               shared_kv;
+    };
+    const RollbackCase cases[] = {
+        {OasisGgmlDType::F16,  OasisHostQuantMode::INT8,     OasisIndexMode::QUEST_INT8,  4, ~0ULL, true},
+        {OasisGgmlDType::BF16, OasisHostQuantMode::WHT_INT4, OasisIndexMode::SPHERE_INT4, 4, 0x5ULL, false},
+        {OasisGgmlDType::F16,  OasisHostQuantMode::WHT_INT4, OasisIndexMode::QUEST_INT8,  1, ~0ULL, false}, // ring_cap == 0
+    };
+
+    for (int ci = 0; ci < 3; ++ci) {
+        const auto& tc = cases[ci];
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers = tc.shared_kv ? 2 : 1;
+        cfg.n_head_q      = 8;
+        cfg.n_head_kv     = 4;
+        cfg.head_dim      = 128;
+        cfg.block_size    = 16;
+        cfg.sink_blocks   = 2;
+        cfg.sparse_blocks = 4;
+        cfg.local_blocks  = tc.local_blocks; // W = 10 or 7
+        cfg.max_seq_len   = 512;
+        cfg.transfer_cap_c = 2;
+        cfg.quest_alpha   = 1.0f;
+        cfg.index_mode    = tc.index_mode;
+        cfg.host_quant    = tc.host_quant;
+        cfg.sphere_beta   = 0.10f;
+        cfg.rope_dim      = 64;
+        cfg.kv_dtype      = tc.dtype;
+        cfg.layout        = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask   = true;
+        cfg.mask_n_q_pad  = 1;
+        if (tc.ret_mask != ~0ULL) {
+            cfg.layer_retrieval_head_masks = {tc.ret_mask};
+            cfg.local_only_window = tc.local_blocks * cfg.block_size;
+        }
+        if (tc.shared_kv) {
+            cfg.layer_kv_source = {0, 0};
+        }
+
+        OasisGgmlPool pool;
+        CHECK_OK(pool.init(cfg));
+        REQUIRE(pool.is_using_uva(), "Test 19 requires UVA-capable CUDA device");
+
+        const int32_t B = cfg.block_size;
+        const int32_t H = cfg.n_head_kv;
+        const int32_t Hq = cfg.n_head_q;
+        const int32_t D = cfg.head_dim;
+        const int32_t W = cfg.resident_blocks();
+        const int32_t L = cfg.n_full_layers;
+        const int32_t max_tok = 300;
+
+        std::mt19937 rng(static_cast<uint32_t>(19001 + ci * 97));
+        std::normal_distribution<float> dist(0.0f, 0.9f);
+        std::vector<float> hk(static_cast<size_t>(max_tok) * H * D);
+        std::vector<float> hv(static_cast<size_t>(max_tok) * H * D);
+        std::vector<float> hq(static_cast<size_t>(Hq) * D);
+        for (float& x : hk) x = dist(rng);
+        for (float& x : hv) x = dist(rng);
+        for (float& x : hq) x = dist(rng);
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, hk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, hv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, hq.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        auto append_range = [&](int32_t start, int32_t count) {
+            for (int32_t p = start; p < start + count; ++p) {
+                const float* tk = d_k + static_cast<size_t>(p) * H * D;
+                const float* tv = d_v + static_cast<size_t>(p) * H * D;
+                for (int32_t l = 0; l < L; ++l) {
+                    const bool is_sh = cfg.is_shared_layer(l);
+                    CHECK_OK(pool.wait_layer_ready(l));
+                    CHECK_OK(pool.append_decode_token_f32(l, is_sh ? nullptr : tk, is_sh ? nullptr : tv, p));
+                    CHECK_OK(pool.submit_lookahead_f32(l, d_q));
+                }
+            }
+            CHECK_OK(pool.sync_background());
+            CHECK_CUDA(cudaDeviceSynchronize());
+        };
+
+        auto check_all_layers = [&](int32_t expected_len, const char* tag) {
+            CHECK_OK(pool.sync_host_state(nullptr));
+            for (int32_t l = 0; l < L; ++l) {
+                REQUIRE(pool.layer_state(l).seq_len == expected_len, tag);
+                verify_table_invariants(pool, l, tag);
+            }
+        };
+
+        // 1) Sink boundary rollback: 20 -> 14 (blk 1 -> blk 0) and 35 -> 30 (blk 2 -> blk 1) and exact boundary 35 -> 32
+        append_range(0, 20);
+        CHECK_OK(pool.truncate_all(14));
+        check_all_layers(14, "t19-sink-blk1-to-blk0");
+        append_range(14, 21); // now 35 (blk 2 open)
+        CHECK_OK(pool.truncate_all(32)); // exact multiple of B: blk 2 -> blk 1 (rem=0 -> open_valid=B)
+        check_all_layers(32, "t19-sink-exact-boundary");
+        append_range(32, 3); // now 35
+        CHECK_OK(pool.truncate_all(30)); // blk 2 -> blk 1 (rem=14)
+        check_all_layers(30, "t19-tail-to-sink");
+
+        // 2) Ring-not-full boundary rollback: 50 -> 45 (blk 3 -> blk 2, restore_blk < sink_blocks)
+        append_range(30, 20); // now 50 (blk 3 open)
+        CHECK_OK(pool.truncate_all(45));
+        check_all_layers(45, "t19-ring-not-full");
+
+        // 3) Full sparse regime: prefill to 220, decode to 227 (cross blk 13 -> blk 14), snapshot sparse slots,
+        //    rollback 1 block to 221 (and exact boundary 224) and verify sparse slots preserved!
+        CHECK_OK(pool.reset_all());
+        for (int32_t l = 0; l < L; ++l) {
+            const bool is_sh = cfg.is_shared_layer(l);
+            CHECK_OK(pool.append_prefill_chunk_f32(l, is_sh ? nullptr : d_k, is_sh ? nullptr : d_v, 0, 220, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(pool.submit_lookahead_f32(l, d_q, nullptr, cfg.sparse_blocks));
+        }
+        CHECK_OK(pool.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // Plant query matching block `restore_blk = 13 - max(0, local_blocks - 1)` into sparse slots on ci == 0
+        if (tc.local_blocks > 1) {
+            const int32_t target_restore_blk = 13 - (tc.local_blocks - 1); // blk 10
+            std::vector<float> hq_match(static_cast<size_t>(Hq) * D, 0.0f);
+            const int32_t G = Hq / H;
+            for (int32_t h = 0; h < H; ++h) {
+                const float* kb = hk.data() + static_cast<size_t>(target_restore_blk * B + 3) * H * D + static_cast<size_t>(h) * D;
+                for (int32_t g = 0; g < G; ++g) {
+                    std::memcpy(hq_match.data() + static_cast<size_t>(h * G + g) * D, kb, static_cast<size_t>(D) * sizeof(float));
+                }
+            }
+            CHECK_CUDA(cudaMemcpy(d_q, hq_match.data(), hq_match.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (int32_t l = 0; l < L; ++l) {
+                CHECK_OK(pool.submit_lookahead_f32(l, d_q, nullptr, cfg.sparse_blocks));
+            }
+            CHECK_OK(pool.sync_background());
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
+
+        // Cross block boundary 220 -> 227 (blk 13 -> blk 14)
+        append_range(220, 7);
+        check_all_layers(227, "t19-pre-sparse-rollback");
+
+        // Snapshot sparse slots before 1-block rollback
+        std::vector<int32_t> g2c_before(static_cast<size_t>(H) * W);
+        CHECK_CUDA(cudaMemcpy(g2c_before.data(), pool.layer_state(0).gpu_to_cpu,
+                              g2c_before.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        // 1-block fast rollback 227 -> 224 (exact boundary) then append 2 -> 226 then rollback 226 -> 221
+        CHECK_OK(pool.truncate_all(224));
+        check_all_layers(224, "t19-sparse-exact-boundary");
+        append_range(224, 2); // now 226 (blk 14 open)
+        CHECK_OK(pool.truncate_all(221)); // blk 14 -> blk 13 (rem = 13)
+        check_all_layers(221, "t19-sparse-1blk-rollback");
+
+        // Verify sparse slots were NOT wiped (except any slot whose block was moved into r_slot!)
+        if (tc.local_blocks > 1) {
+            std::vector<int32_t> g2c_after(static_cast<size_t>(H) * W);
+            CHECK_CUDA(cudaMemcpy(g2c_after.data(), pool.layer_state(0).gpu_to_cpu,
+                                  g2c_after.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            const int32_t restore_blk = 13 - (tc.local_blocks - 1);
+            for (int32_t h = 0; h < H; ++h) {
+                if ((tc.ret_mask & (1ULL << h)) == 0) continue;
+                for (int32_t s = cfg.sink_blocks; s < cfg.local_slot_start(); ++s) {
+                    const int32_t prev_b = g2c_before[static_cast<size_t>(h) * W + s];
+                    const int32_t now_b  = g2c_after[static_cast<size_t>(h) * W + s];
+                    if (prev_b >= 0 && prev_b != restore_blk) {
+                        REQUIRE(now_b == prev_b, "1-block fast rollback must preserve untouched sparse slots");
+                    }
+                }
+            }
+        }
+
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_q));
+        pool.destroy();
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: CUDA-Graphed Verify + Zero-Sync Async Fast Rollback Bit-Exact Parity
+    //         (Owning + Shared-KV layer, F16/BF16, Quest/Sphere, INT8/WHT-INT4, rel_pos)
+    // -------------------------------------------------------------------------
+    for (int mode = 0; mode < 2; ++mode) {
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers     = 2;
+        cfg.layer_kv_source   = {0, 0}; // layer 0 owns KV, layer 1 shares KV!
+        cfg.n_head_q          = 8;
+        cfg.n_head_kv         = 2;
+        cfg.head_dim          = 128;
+        cfg.block_size        = 16;
+        cfg.sink_blocks       = 2;
+        cfg.sparse_blocks     = 6;
+        cfg.local_blocks      = 4; // W = 12, hot_kv_len = 192
+        cfg.max_seq_len       = 1024;
+        cfg.transfer_cap_c    = 3;
+        cfg.quest_alpha       = 1.0f;
+        cfg.index_mode        = (mode == 0) ? OasisIndexMode::QUEST_INT8 : OasisIndexMode::SPHERE_INT4;
+        cfg.host_quant        = (mode == 0) ? OasisHostQuantMode::WHT_INT4 : OasisHostQuantMode::INT8;
+        cfg.sphere_beta       = 0.10f;
+        cfg.rope_dim          = 64;
+        cfg.n_relative_extent = (mode == 0) ? 0 : 48;
+        cfg.kv_dtype          = (mode == 0) ? OasisGgmlDType::F16 : OasisGgmlDType::BF16;
+        cfg.layout            = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask       = true;
+        cfg.mask_n_q_pad      = 1;
+
+        OasisGgmlMultiSlotPool mp_eager, mp_graph;
+        CHECK_OK(mp_eager.init(cfg, 1));
+        CHECK_OK(mp_graph.init(cfg, 1));
+        REQUIRE(mp_graph.is_using_uva(), "Part B requires UVA");
+
+        constexpr int32_t K = 4;
+        const int32_t P0 = 267; // 16 full blocks + 11 tail tokens (sparse regime!)
+        const int32_t H = cfg.n_head_kv;
+        const int32_t Hq = cfg.n_head_q;
+        const int32_t D = cfg.head_dim;
+        const int32_t W = cfg.resident_blocks();
+        const int32_t B = cfg.block_size;
+        const int32_t n_rounds = 16;
+        const int32_t accepts[16] = {3, 2, 4, 1, 3, 2, 1, 4, 2, 3, 1, 2, 4, 1, 3, 2};
+
+        std::mt19937 rng(static_cast<uint32_t>(19900 + mode * 131));
+        std::normal_distribution<float> dist(0.0f, 0.85f);
+
+        std::vector<float> h_pk(static_cast<size_t>(P0) * H * D);
+        std::vector<float> h_pv(static_cast<size_t>(P0) * H * D);
+        std::vector<float> h_pq(static_cast<size_t>(Hq) * D);
+        for (float& x : h_pk) x = dist(rng);
+        for (float& x : h_pv) x = dist(rng);
+        for (float& x : h_pq) x = dist(rng);
+
+        float *d_pk = nullptr, *d_pv = nullptr, *d_pq = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_pk, h_pk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_pv, h_pv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_pq, h_pq.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_pk, h_pk.data(), h_pk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_pv, h_pv.data(), h_pv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_pq, h_pq.data(), h_pq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (int32_t l = 0; l < 2; ++l) {
+            const bool is_sh = (l == 1);
+            CHECK_OK(mp_eager.append_prefill_chunk_slot_f32(0, l, is_sh ? nullptr : d_pk, is_sh ? nullptr : d_pv, 0, P0, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(mp_eager.submit_lookahead_slot_f32(0, l, d_pq, nullptr, cfg.sparse_blocks));
+            CHECK_OK(mp_graph.append_prefill_chunk_slot_f32(0, l, is_sh ? nullptr : d_pk, is_sh ? nullptr : d_pv, 0, P0, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(mp_graph.submit_lookahead_slot_f32(0, l, d_pq, nullptr, cfg.sparse_blocks));
+        }
+        CHECK_OK(mp_eager.sync_background());
+        CHECK_OK(mp_graph.sync_background());
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        void *ek = nullptr, *ev = nullptr, *em = nullptr;
+        int32_t* er = nullptr;
+        size_t ekv_b = 0, em_b = 0, er_b = 0;
+        int32_t e_nkv = 0;
+        CHECK_OK(mp_eager.ensure_verify_scratch(1, K, &ek, &ev, &em, &er, &ekv_b, &em_b, &er_b, &e_nkv));
+
+        void *gk = nullptr, *gv = nullptr, *gm = nullptr;
+        int32_t* gr = nullptr;
+        size_t gkv_b = 0, gm_b = 0, gr_b = 0;
+        int32_t g_nkv = 0;
+        CHECK_OK(mp_graph.ensure_verify_scratch(1, K, &gk, &gv, &gm, &gr, &gkv_b, &gm_b, &gr_b, &g_nkv));
+        REQUIRE(e_nkv == g_nkv && ekv_b == gkv_b && em_b == gm_b && er_b == gr_b, "verify scratch shapes mismatch");
+
+        // Fixed device buffers for graph capture inputs (K tokens per verify round)
+        const size_t step_kv_elems = static_cast<size_t>(K) * H * D;
+        const size_t step_q_elems  = static_cast<size_t>(K) * Hq * D;
+        float *d_cur_k = nullptr, *d_cur_v = nullptr, *d_cur_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_cur_k, step_kv_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_cur_v, step_kv_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_cur_q, step_q_elems * sizeof(float)));
+
+        // Dedicated non-blocking main stream (just like ggml-cuda)
+        cudaStream_t main_stream = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking));
+
+        // Capture a single CUDA Graph containing verify_prepare_graph_f32 + verify_commit_graph_f32
+        // for BOTH owning layer 0 and shared layer 1, plus join_bg_in_capture!
+        cudaGraph_t cap_graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(main_stream, cudaStreamCaptureModeRelaxed));
+        for (int32_t l = 0; l < 2; ++l) {
+            const bool is_sh = (l == 1);
+            CHECK_OK(mp_graph.verify_prepare_graph_f32(
+                l, K, g_nkv, true, is_sh ? nullptr : d_cur_k, is_sh ? nullptr : d_cur_v,
+                gk, gv, gm, gr, main_stream));
+            CHECK_OK(mp_graph.verify_commit_graph_f32(
+                l, K, d_cur_q, is_sh ? nullptr : d_cur_k, is_sh ? nullptr : d_cur_v, main_stream));
+        }
+        CHECK_OK(mp_graph.join_bg_in_capture(main_stream));
+        CHECK_CUDA(cudaStreamEndCapture(main_stream, &cap_graph));
+        CHECK_CUDA(cudaGraphInstantiate(&graph_exec, cap_graph, nullptr, nullptr, 0));
+
+        // Pre-generate all round inputs on host
+        std::vector<std::vector<float>> rk(n_rounds, std::vector<float>(step_kv_elems));
+        std::vector<std::vector<float>> rv(n_rounds, std::vector<float>(step_kv_elems));
+        std::vector<std::vector<float>> rq(n_rounds, std::vector<float>(step_q_elems));
+        for (int r = 0; r < n_rounds; ++r) {
+            for (float& x : rk[r]) x = dist(rng);
+            for (float& x : rv[r]) x = dist(rng);
+            for (float& x : rq[r]) x = dist(rng);
+        }
+
+        int32_t cur_pos = P0;
+        for (int r = 0; r < n_rounds; ++r) {
+            // Upload round inputs asynchronously onto main_stream
+            CHECK_CUDA(cudaMemcpyAsync(d_cur_k, rk[r].data(), step_kv_elems * sizeof(float), cudaMemcpyHostToDevice, main_stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_cur_v, rv[r].data(), step_kv_elems * sizeof(float), cudaMemcpyHostToDevice, main_stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_cur_q, rq[r].data(), step_q_elems * sizeof(float), cudaMemcpyHostToDevice, main_stream));
+
+            // 1) Graphed verify + zero-sync async event handshake
+            if (mp_graph.has_pending_lookahead() || mp_graph.has_pending_mutation()) {
+                CHECK_OK(mp_graph.join_all_pending_to_stream(main_stream));
+            }
+            CHECK_CUDA(cudaGraphLaunch(graph_exec, main_stream));
+            mp_graph.mark_device_state_dirty(K);
+            CHECK_OK(mp_graph.record_main_stream_done(main_stream));
+
+            // 2) Eager reference verify on main_stream
+            const int32_t slot0[1] = {0};
+            const int32_t pos0[1]  = {cur_pos};
+            for (int32_t l = 0; l < 2; ++l) {
+                const bool is_sh = (l == 1);
+                CHECK_OK(mp_eager.verify_prepare_batch_f32(
+                    l, slot0, pos0, 1, K, e_nkv, true,
+                    is_sh ? nullptr : d_cur_k, is_sh ? nullptr : d_cur_v,
+                    ek, ev, em, er, main_stream));
+                CHECK_OK(mp_eager.verify_commit_batch_f32(
+                    l, slot0, pos0, 1, K, d_cur_q,
+                    is_sh ? nullptr : d_cur_k, is_sh ? nullptr : d_cur_v, main_stream));
+            }
+
+            // Check assembled verify scratch bit-exactness on the final round before rollback
+            if (r == n_rounds - 1) {
+                CHECK_CUDA(cudaStreamSynchronize(main_stream));
+                std::vector<uint8_t> h_ek(ekv_b), h_ev(ekv_b), h_em(em_b);
+                std::vector<uint8_t> h_gk(gkv_b), h_gv(gkv_b), h_gm(gm_b);
+                CHECK_CUDA(cudaMemcpy(h_ek.data(), ek, ekv_b, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_ev.data(), ev, ekv_b, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_em.data(), em, em_b, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_gk.data(), gk, gkv_b, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_gv.data(), gv, gkv_b, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(h_gm.data(), gm, gm_b, cudaMemcpyDeviceToHost));
+                REQUIRE(h_ek == h_gk && h_ev == h_gv && h_em == h_gm,
+                        "CUDA-graphed verify scratch K/V/mask must match eager bit-exactly after 16 rollback rounds");
+                if (cfg.n_relative_extent > 0) {
+                    std::vector<int32_t> h_er(er_b / sizeof(int32_t)), h_gr(gr_b / sizeof(int32_t));
+                    CHECK_CUDA(cudaMemcpy(h_er.data(), er, er_b, cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(h_gr.data(), gr, gr_b, cudaMemcpyDeviceToHost));
+                    REQUIRE(h_er == h_gr, "CUDA-graphed verify rel_pos must match eager bit-exactly");
+                }
+            }
+
+            const int32_t acc = accepts[r];
+            const int32_t new_len = cur_pos + acc;
+            if (acc < K) {
+                // Zero-sync async fast rollback on graphed pool (runs on bg_stream_ after main_done_event_)!
+                CHECK_OK(mp_graph.truncate_slot_fast_async(0, new_len, cur_pos + K));
+                REQUIRE(mp_graph.has_pending_mutation(), "truncate_slot_fast_async must mark pending mutation");
+                // Eager pool uses synchronous truncate on main_stream
+                CHECK_OK(mp_eager.truncate_slot(0, new_len, main_stream));
+            }
+            cur_pos = new_len;
+        }
+
+        // Sync both pools and verify 100% bit-exact final state on BOTH owning layer 0 and shared layer 1!
+        CHECK_CUDA(cudaStreamSynchronize(main_stream));
+        CHECK_OK(mp_graph.sync_background());
+        CHECK_OK(mp_eager.sync_background());
+        CHECK_OK(mp_graph.slot_pool(0)->sync_host_state(main_stream));
+        CHECK_OK(mp_eager.slot_pool(0)->sync_host_state(main_stream));
+
+        const size_t hot_b  = static_cast<size_t>(cfg.hot_slab_bytes());
+        const size_t mask_b = static_cast<size_t>(cfg.mask_head_count()) * W * B * sizeof(uint16_t);
+        for (int32_t l = 0; l < 2; ++l) {
+            const auto& sg = mp_graph.slot_pool(0)->layer_state(l);
+            const auto& se = mp_eager.slot_pool(0)->layer_state(l);
+            REQUIRE(sg.seq_len == cur_pos && se.seq_len == cur_pos, "final seq_len mismatch");
+            verify_table_invariants(*mp_graph.slot_pool(0), l, "t19-graph-final");
+            verify_table_invariants(*mp_eager.slot_pool(0), l, "t19-eager-final");
+
+            std::vector<uint8_t> gk_s(hot_b), gv_s(hot_b), gm_s(mask_b);
+            std::vector<uint8_t> ek_s(hot_b), ev_s(hot_b), em_s(mask_b);
+            std::vector<int32_t> gg2c(static_cast<size_t>(H) * W), eg2c(static_cast<size_t>(H) * W);
+            CHECK_CUDA(cudaMemcpy(gk_s.data(), sg.hot_k, hot_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gv_s.data(), sg.hot_v, hot_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gm_s.data(), sg.attn_mask_f16, mask_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ek_s.data(), se.hot_k, hot_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ev_s.data(), se.hot_v, hot_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(em_s.data(), se.attn_mask_f16, mask_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gg2c.data(), sg.gpu_to_cpu, gg2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(eg2c.data(), se.gpu_to_cpu, eg2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+            REQUIRE(gg2c == eg2c, "final gpu_to_cpu mismatch between graphed+async-rollback and eager");
+            REQUIRE(gk_s == ek_s && gv_s == ev_s, "final hot_k/hot_v mismatch between graphed+async-rollback and eager");
+            REQUIRE(gm_s == em_s, "final attn_mask_f16 mismatch between graphed+async-rollback and eager");
+
+            if (cfg.index_mode == OasisIndexMode::QUEST_INT8 && l == 0) {
+                std::vector<float> gtmin(static_cast<size_t>(H) * D), etmin(static_cast<size_t>(H) * D);
+                std::vector<float> gtmax(static_cast<size_t>(H) * D), etmax(static_cast<size_t>(H) * D);
+                CHECK_CUDA(cudaMemcpy(gtmin.data(), sg.tail_k_min, gtmin.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(etmin.data(), se.tail_k_min, etmin.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(gtmax.data(), sg.tail_k_max, gtmax.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(etmax.data(), se.tail_k_max, etmax.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                REQUIRE(gtmin == etmin && gtmax == etmax, "final tail_k_min/max mismatch (owner layer must not be clobbered by shared layer)");
+            }
+        }
+
+        CHECK_CUDA(cudaGraphExecDestroy(graph_exec));
+        CHECK_CUDA(cudaGraphDestroy(cap_graph));
+        CHECK_CUDA(cudaStreamDestroy(main_stream));
+        CHECK_CUDA(cudaFree(d_cur_k));
+        CHECK_CUDA(cudaFree(d_cur_v));
+        CHECK_CUDA(cudaFree(d_cur_q));
+        CHECK_CUDA(cudaFree(d_pk));
+        CHECK_CUDA(cudaFree(d_pv));
+        CHECK_CUDA(cudaFree(d_pq));
+        mp_graph.destroy();
+        mp_eager.destroy();
+    }
+
+    // -------------------------------------------------------------------------
+    // Part C: Regression tests for Round 1 audit findings:
+    //   C1) Underestimated old_seq_len hint & unknown-delta dirty state -> safe full fallback
+    //   C2) Multi-stream wait_layer_ready after truncate_fast_async
+    //   C3) Two-group unequal windows (retrieval local_blocks=1, local_only_blocks=2) eager == graph parity (owner + Shared-KV)
+    //   C4) Eager -np 2 verify + truncate_slot_fast_async keeps device_state_dirty == false (zero next-step sync)
+    // -------------------------------------------------------------------------
+    {
+        // C1 & C2: Underestimated old_seq_len, unknown-delta fallback, and multi-stream join
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers  = 1;
+        cfg.n_head_q       = 4;
+        cfg.n_head_kv      = 2;
+        cfg.head_dim       = 128;
+        cfg.block_size     = 16;
+        cfg.sink_blocks    = 2;
+        cfg.sparse_blocks  = 4;
+        cfg.local_blocks   = 4;
+        cfg.max_seq_len    = 512;
+        cfg.transfer_cap_c = 2;
+        cfg.kv_dtype       = OasisGgmlDType::F16;
+        cfg.layout         = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask    = true;
+        cfg.mask_n_q_pad   = 1;
+
+        OasisGgmlPool pool;
+        CHECK_OK(pool.init(cfg));
+        const int32_t P = 257; // blk 16 open
+        std::vector<float> hk(static_cast<size_t>(P) * cfg.n_head_kv * cfg.head_dim, 0.25f);
+        std::vector<float> hv(static_cast<size_t>(P) * cfg.n_head_kv * cfg.head_dim, -0.5f);
+        float *d_k = nullptr, *d_v = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, hk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, hv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        cudaStream_t streamA = nullptr, streamB = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&streamA, cudaStreamNonBlocking));
+        CHECK_CUDA(cudaStreamCreateWithFlags(&streamB, cudaStreamNonBlocking));
+
+        CHECK_OK(pool.append_prefill_chunk_f32(0, d_k, d_v, 0, P, OasisGgmlLayout::GGML_NHD, streamA));
+        CHECK_OK(pool.record_main_stream_done(streamA));
+        // Deliberately pass underestimated old_seq_len = 227 when actual seq_len is 257 (>1 block rollback to 221):
+        // must NOT take fast 1-block path and must safely fall back to full truncate with exact bijection!
+        CHECK_OK(pool.truncate_fast_async(221, 227));
+        REQUIRE(!pool.has_pending_mutation(), "C1: underestimated old_seq_len must take sync fallback, not async fast path");
+        CHECK_OK(pool.sync_host_state(nullptr));
+        REQUIRE(pool.layer_state(0).seq_len == 221, "C1: underestimated old_seq_len must truncate to exact 221");
+        verify_table_invariants(pool, 0, "t19-c1-underestimated");
+
+        // Unknown-delta dirty mark must also conservatively fall back to full truncate
+        pool.mark_device_state_dirty(); // default max_delta_tokens = -1
+        CHECK_OK(pool.truncate_fast_async(218, 221));
+        REQUIRE(!pool.has_pending_mutation(), "C1b: unknown-delta dirty mark must take sync fallback");
+        CHECK_OK(pool.sync_host_state(nullptr));
+        REQUIRE(pool.layer_state(0).seq_len == 218, "C1b: unknown-delta fallback must truncate to 218");
+        verify_table_invariants(pool, 0, "t19-c1-unknown-delta");
+
+        // C1c: Direct append_decode_token_graph_f32 outside capture invalidates bound -> safe full truncate!
+        for (int32_t step_i = 0; step_i < 39; ++step_i) {
+            CHECK_OK(pool.append_decode_token_graph_f32(0, d_k, d_v, streamA)); // 218 -> 257
+        }
+        CHECK_OK(pool.record_main_stream_done(streamA));
+        CHECK_OK(pool.truncate_fast_async(221, 227)); // underestimated hint while device length is 257!
+        REQUIRE(!pool.has_pending_mutation(), "C1c: direct graph append outside capture must fall back to sync truncate");
+        CHECK_OK(pool.sync_host_state(nullptr));
+        REQUIRE(pool.layer_state(0).seq_len == 221, "C1c: direct graph append rollback must truncate to exact 221");
+        verify_table_invariants(pool, 0, "t19-c1c-direct-graph-append");
+
+        // C2: Multi-stream wait_layer_ready (cudaStreamPerThread FIRST from two host threads + streamA/streamB)
+        //     using pinned readback buffers so cudaMemcpyAsync never implicitly blocks the host!
+        int32_t* h_len_pt1 = nullptr;
+        int32_t* h_len_pt2 = nullptr;
+        int32_t* h_len_b   = nullptr;
+        CHECK_CUDA(cudaHostAlloc(&h_len_pt1, sizeof(int32_t), cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(&h_len_pt2, sizeof(int32_t), cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(&h_len_b,   sizeof(int32_t), cudaHostAllocDefault));
+        *h_len_pt1 = -1;
+        *h_len_pt2 = -1;
+        *h_len_b   = -1;
+
+        CHECK_OK(pool.record_main_stream_done(streamA));
+        CHECK_OK(pool.truncate_fast_async(210, 221));
+        REQUIRE(pool.has_pending_mutation(), "C2: 1-block rollback must take async fast path");
+
+        // Call wait_layer_ready(cudaStreamPerThread) FIRST before any non-special stream so the cache stays empty
+        CHECK_OK(pool.wait_layer_ready(0, cudaStreamPerThread));
+        CHECK_CUDA(cudaMemcpyAsync(h_len_pt1, pool.layer_state(0).d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        // Second host thread calls wait_layer_ready(cudaStreamPerThread) on a distinct per-thread default stream
+        std::thread pt_thread([&]() {
+            CHECK_CUDA(cudaSetDevice(0));
+            CHECK_OK(pool.wait_layer_ready(0, cudaStreamPerThread));
+            CHECK_CUDA(cudaMemcpyAsync(h_len_pt2, pool.layer_state(0).d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CHECK_CUDA(cudaStreamSynchronize(cudaStreamPerThread));
+        });
+        // Also join on streamA and streamB without synchronizing streamA first
+        CHECK_OK(pool.wait_layer_ready(0, streamA));
+        CHECK_OK(pool.wait_layer_ready(0, streamB));
+        CHECK_CUDA(cudaMemcpyAsync(h_len_b, pool.layer_state(0).d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost, streamB));
+        pt_thread.join();
+        CHECK_CUDA(cudaStreamSynchronize(cudaStreamPerThread));
+        CHECK_CUDA(cudaStreamSynchronize(streamB));
+        REQUIRE(*h_len_pt1 == 210 && *h_len_pt2 == 210 && *h_len_b == 210,
+                "C2: dependent pinned reads on cudaStreamPerThread (2 threads) and streamB must observe d_seq_len=210");
+        CHECK_CUDA(cudaStreamSynchronize(streamA));
+        CHECK_CUDA(cudaFreeHost(h_len_pt1));
+        CHECK_CUDA(cudaFreeHost(h_len_pt2));
+        CHECK_CUDA(cudaFreeHost(h_len_b));
+        CHECK_OK(pool.sync_host_state(nullptr));
+        REQUIRE(pool.layer_state(0).seq_len == 210, "C2: multi-stream fast truncate seq_len mismatch");
+        verify_table_invariants(pool, 0, "t19-c2-multistream");
+
+        CHECK_CUDA(cudaStreamDestroy(streamA));
+        CHECK_CUDA(cudaStreamDestroy(streamB));
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        pool.destroy();
+    }
+    {
+        // C3: Two-group unequal local windows (retrieval local_blocks=1, local_only_blocks=2) eager == graph parity
+        // across owning layer 0 and Shared-KV layer 1!
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers              = 2;
+        cfg.layer_kv_source            = {0, 0};
+        cfg.n_head_q                   = 8;
+        cfg.n_head_kv                  = 4;
+        cfg.head_dim                   = 128;
+        cfg.block_size                 = 16;
+        cfg.sink_blocks                = 2;
+        cfg.sparse_blocks              = 4;
+        cfg.local_blocks               = 1;   // retrieval heads: ring_cap = 0 (tail only)
+        cfg.local_only_window          = 32;  // local-only heads: local_only_blocks = 2 (1 ring + 1 tail!)
+        cfg.layer_retrieval_head_masks = {0x5ULL, 0x5ULL}; // heads 0,2 retrieval; heads 1,3 local-only
+        cfg.max_seq_len                = 512;
+        cfg.transfer_cap_c             = 2;
+        cfg.kv_dtype                   = OasisGgmlDType::F16;
+        cfg.layout                     = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask                = true;
+        cfg.mask_n_q_pad               = 1;
+
+        OasisGgmlMultiSlotPool mp_e, mp_g;
+        CHECK_OK(mp_e.init(cfg, 1));
+        CHECK_OK(mp_g.init(cfg, 1));
+
+        constexpr int32_t K = 4;
+        const int32_t P0 = 62; // 2 tokens before block boundary 64 -> K=4 crosses blk 3 -> blk 4!
+        const int32_t H = cfg.n_head_kv, Hq = cfg.n_head_q, D = cfg.head_dim, W = cfg.resident_blocks();
+        std::mt19937 rng(19303);
+        std::normal_distribution<float> dist(0.0f, 0.7f);
+        std::vector<float> hk(static_cast<size_t>(P0 + K) * H * D);
+        std::vector<float> hv(static_cast<size_t>(P0 + K) * H * D);
+        std::vector<float> hq(static_cast<size_t>(K) * Hq * D);
+        for (float& x : hk) x = dist(rng);
+        for (float& x : hv) x = dist(rng);
+        for (float& x : hq) x = dist(rng);
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, hk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, hv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, hq.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (int32_t l = 0; l < 2; ++l) {
+            const bool sh = (l == 1);
+            CHECK_OK(mp_e.append_prefill_chunk_slot_f32(0, l, sh ? nullptr : d_k, sh ? nullptr : d_v, 0, P0, OasisGgmlLayout::GGML_NHD));
+            CHECK_OK(mp_g.append_prefill_chunk_slot_f32(0, l, sh ? nullptr : d_k, sh ? nullptr : d_v, 0, P0, OasisGgmlLayout::GGML_NHD));
+        }
+
+        void *ek = nullptr, *ev = nullptr, *em = nullptr;
+        void *gk = nullptr, *gv = nullptr, *gm = nullptr;
+        int32_t e_nkv = 0, g_nkv = 0;
+        CHECK_OK(mp_e.ensure_verify_scratch(1, K, &ek, &ev, &em, nullptr, nullptr, nullptr, nullptr, &e_nkv));
+        CHECK_OK(mp_g.ensure_verify_scratch(1, K, &gk, &gv, &gm, nullptr, nullptr, nullptr, nullptr, &g_nkv));
+
+        const float* kc = d_k + static_cast<size_t>(P0) * H * D;
+        const float* vc = d_v + static_cast<size_t>(P0) * H * D;
+        const int32_t s0[1] = {0}, p0[1] = {P0};
+        for (int32_t l = 0; l < 2; ++l) {
+            const bool sh = (l == 1);
+            CHECK_OK(mp_e.verify_prepare_batch_f32(l, s0, p0, 1, K, e_nkv, true, sh ? nullptr : kc, sh ? nullptr : vc, ek, ev, em, nullptr));
+            CHECK_OK(mp_e.verify_commit_batch_f32(l, s0, p0, 1, K, d_q, sh ? nullptr : kc, sh ? nullptr : vc));
+        }
+
+        cudaStream_t ms = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cudaGraph_t cg = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(ms, cudaStreamCaptureModeRelaxed));
+        for (int32_t l = 0; l < 2; ++l) {
+            const bool sh = (l == 1);
+            CHECK_OK(mp_g.verify_prepare_graph_f32(l, K, g_nkv, true, sh ? nullptr : kc, sh ? nullptr : vc, gk, gv, gm, nullptr, ms));
+            CHECK_OK(mp_g.verify_commit_graph_f32(l, K, d_q, sh ? nullptr : kc, sh ? nullptr : vc, ms));
+        }
+        CHECK_OK(mp_g.join_bg_in_capture(ms));
+        CHECK_CUDA(cudaStreamEndCapture(ms, &cg));
+        CHECK_CUDA(cudaGraphInstantiate(&ge, cg, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphLaunch(ge, ms));
+        mp_g.mark_device_state_dirty(K);
+        CHECK_CUDA(cudaStreamSynchronize(ms));
+        CHECK_OK(mp_e.sync_background());
+        CHECK_OK(mp_g.sync_background());
+        CHECK_OK(mp_g.slot_pool(0)->sync_host_state(ms));
+
+        const size_t hot_b = static_cast<size_t>(cfg.hot_slab_bytes());
+        for (int32_t l = 0; l < 2; ++l) {
+            verify_table_invariants(*mp_e.slot_pool(0), l, "t19-c3-eager");
+            verify_table_invariants(*mp_g.slot_pool(0), l, "t19-c3-graph");
+            std::vector<int32_t> eg2c(static_cast<size_t>(H) * W), gg2c(static_cast<size_t>(H) * W);
+            std::vector<uint8_t> ehk(hot_b), ghk(hot_b);
+            CHECK_CUDA(cudaMemcpy(eg2c.data(), mp_e.slot_pool(0)->layer_state(l).gpu_to_cpu, eg2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gg2c.data(), mp_g.slot_pool(0)->layer_state(l).gpu_to_cpu, gg2c.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ehk.data(), mp_e.slot_pool(0)->layer_state(l).hot_k, hot_b, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ghk.data(), mp_g.slot_pool(0)->layer_state(l).hot_k, hot_b, cudaMemcpyDeviceToHost));
+            REQUIRE(eg2c == gg2c, "C3: two-group local_blocks=1 gpu_to_cpu must match between eager and captured verify");
+            REQUIRE(ehk == ghk, "C3: two-group local_blocks=1 hot_k must match between eager and captured verify");
+            // Local-only heads (1, 3) must retain blk 3 in their ring slot (W - 2)
+            for (int32_t h : {1, 3}) {
+                REQUIRE(eg2c[static_cast<size_t>(h) * W + (W - 2)] == 3,
+                        "C3: local-only head with local_only_blocks=2 must keep prev_blk=3 in ring slot");
+            }
+        }
+
+        CHECK_CUDA(cudaGraphExecDestroy(ge));
+        CHECK_CUDA(cudaGraphDestroy(cg));
+        CHECK_CUDA(cudaStreamDestroy(ms));
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_q));
+        mp_g.destroy();
+        mp_e.destroy();
+    }
+    {
+        // C4: Eager -np 2 verify + truncate_slot_fast_async keeps device_state_dirty == false
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers  = 1;
+        cfg.n_head_q       = 4;
+        cfg.n_head_kv      = 2;
+        cfg.head_dim       = 128;
+        cfg.block_size     = 16;
+        cfg.sink_blocks    = 2;
+        cfg.sparse_blocks  = 4;
+        cfg.local_blocks   = 4;
+        cfg.max_seq_len    = 512;
+        cfg.transfer_cap_c = 2;
+        cfg.kv_dtype       = OasisGgmlDType::F16;
+        cfg.layout         = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask    = true;
+        cfg.mask_n_q_pad   = 1;
+
+        OasisGgmlMultiSlotPool mp2;
+        CHECK_OK(mp2.init(cfg, 2));
+        const int32_t P0 = 62, K = 4;
+        const size_t kv_sz = static_cast<size_t>(P0 + K) * cfg.n_head_kv * cfg.head_dim;
+        const size_t q_sz  = static_cast<size_t>(2 * K) * cfg.n_head_q * cfg.head_dim;
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k, 2 * kv_sz * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, 2 * kv_sz * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q, q_sz * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_k, 0, 2 * kv_sz * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_v, 0, 2 * kv_sz * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_q, 0, q_sz * sizeof(float)));
+
+        for (int32_t s = 0; s < 2; ++s) {
+            CHECK_OK(mp2.append_prefill_chunk_slot_f32(s, 0, d_k, d_v, 0, P0, OasisGgmlLayout::GGML_NHD));
+        }
+        void *vk = nullptr, *vv = nullptr, *vm = nullptr;
+        int32_t nkv = 0;
+        CHECK_OK(mp2.ensure_verify_scratch(2, K, &vk, &vv, &vm, nullptr, nullptr, nullptr, nullptr, &nkv));
+        cudaStream_t ms = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        const int32_t ids[2] = {0, 1}, pos[2] = {P0, P0};
+        CHECK_OK(mp2.verify_prepare_batch_f32(0, ids, pos, 2, K, nkv, true, d_k, d_v, vk, vv, vm, nullptr, ms));
+        CHECK_OK(mp2.verify_commit_batch_f32(0, ids, pos, 2, K, d_q, d_k, d_v, ms));
+        CHECK_OK(mp2.record_main_stream_done(ms));
+
+        CHECK_OK(mp2.truncate_slot_fast_async(0, P0 + 1, P0 + K));
+        REQUIRE(mp2.slot_pool(0)->has_pending_mutation(), "C4: slot 0 rollback must take async fast path");
+        CHECK_OK(mp2.truncate_slot_fast_async(1, P0 + 2, P0 + K));
+        REQUIRE(mp2.slot_pool(1)->has_pending_mutation(), "C4: slot 1 rollback must take async fast path");
+        REQUIRE(!mp2.slot_pool(0)->layer_state(0).device_state_dirty,
+                "C4: eager -np 2 fast rollback must keep device_state_dirty == false");
+        REQUIRE(!mp2.slot_pool(1)->layer_state(0).device_state_dirty,
+                "C4: eager -np 2 fast rollback must keep device_state_dirty == false");
+        REQUIRE(mp2.slot_pool(0)->layer_state(0).seq_len == P0 + 1 &&
+                mp2.slot_pool(1)->layer_state(0).seq_len == P0 + 2,
+                "C4: eager -np 2 fast rollback host seq_len mismatch");
+
+        // Follow immediately with another eager verify on ms (joins mut_done_event_ on GPU, zero host sync)
+        const int32_t pos2[2] = {P0 + 1, P0 + 2};
+        CHECK_OK(mp2.verify_prepare_batch_f32(0, ids, pos2, 2, K, nkv, true, d_k, d_v, vk, vv, vm, nullptr, ms));
+        CHECK_OK(mp2.verify_commit_batch_f32(0, ids, pos2, 2, K, d_q, d_k, d_v, ms));
+        CHECK_CUDA(cudaStreamSynchronize(ms));
+        CHECK_OK(mp2.sync_background());
+        verify_table_invariants(*mp2.slot_pool(0), 0, "t19-c4-slot0");
+        verify_table_invariants(*mp2.slot_pool(1), 0, "t19-c4-slot1");
+
+        CHECK_CUDA(cudaStreamDestroy(ms));
+        CHECK_CUDA(cudaFree(d_k));
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_q));
+        mp2.destroy();
+    }
+
+    std::printf("PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4847,6 +5587,7 @@ int main() {
     test_multi_slot_parallel();
     test_sparse_verify_mtp();
     test_prefill_pack_a_scratch_and_vec16();
+    test_mtp_graphed_verify_and_fast_rollback();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

@@ -3424,8 +3424,8 @@ OasisMetalStatus OasisMetalMultiSlotPool::verify_commit_batch_f32(
                 OASIS_TRY(m.from_slot(sp, sp->append_decode_token_f32(layer, kb, vb, base_pos + t, cmd_buf)));
             }
         }
-        const float* q_last = q_cur + (tok_base + (k_tokens - 1)) * q_tok_stride;
-        OASIS_TRY(m.from_slot(sp, sp->submit_lookahead_f32(layer, q_last, cmd_buf, cap_override)));
+        const float* q_first = q_cur + tok_base * q_tok_stride;
+        OASIS_TRY(m.from_slot(sp, sp->submit_lookahead_f32(layer, q_first, cmd_buf, cap_override)));
     }
     return OasisMetalStatus::OK;
 }

@@ -209,6 +209,18 @@ typedef __hip_bfloat162 oasis_bf162;
 #ifndef cudaMemcpy2D
 #define cudaMemcpy2D hipMemcpy2D
 #endif
+#ifndef cudaEventQuery
+#define cudaEventQuery hipEventQuery
+#endif
+#ifndef cudaErrorNotReady
+#define cudaErrorNotReady hipErrorNotReady
+#endif
+#ifndef cudaStreamLegacy
+#define cudaStreamLegacy hipStreamLegacy
+#endif
+#ifndef cudaStreamPerThread
+#define cudaStreamPerThread hipStreamPerThread
+#endif
 #ifndef cudaEventCreate
 #define cudaEventCreate hipEventCreate
 #endif

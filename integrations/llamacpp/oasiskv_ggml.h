@@ -649,9 +649,19 @@ public:
 
     // Mark all layers' device-side seq_len/step dirty before launching a cached CUDA graph replay
     // (since graph replay advances d_seq_len/d_step on GPU without invoking host C++ entry points).
-    void mark_device_state_dirty() noexcept {
+    // If `max_delta_tokens >= 0`, advances the pool's authoritative upper bound `max_device_seq_len_`
+    // so async fast rollback can verify 1-block eligibility without trusting caller hints; otherwise
+    // invalidates the bound so fast rollback conservatively falls back to full `truncate_all`.
+    void mark_device_state_dirty(int32_t max_delta_tokens = -1) noexcept {
         for (auto& st : layers_) {
             st.device_state_dirty = true;
+        }
+        if (max_delta_tokens >= 0 && max_device_seq_len_valid_) {
+            const int64_t next_bound = static_cast<int64_t>(max_device_seq_len_) + max_delta_tokens;
+            max_device_seq_len_ = static_cast<int32_t>(
+                std::min<int64_t>(next_bound, static_cast<int64_t>(cfg_.max_seq_len)));
+        } else {
+            max_device_seq_len_valid_ = false;
         }
     }
 
@@ -678,6 +688,9 @@ public:
     bool is_initialized() const noexcept { return initialized_; }
     bool is_using_uva() const noexcept { return use_uva_; }
     bool has_pending_lookahead() const noexcept;
+    bool has_pending_mutation() const noexcept { return mut_pending_; }
+    OasisGgmlStatus truncate_fast_async(int32_t new_seq_len, int32_t expected_old_seq_len);
+    OasisGgmlStatus record_main_stream_done(cudaStream_t main_stream);
     bool has_bg_forked_in_capture() const noexcept {
         return bg_capture_stream_.load(std::memory_order_acquire) != kNoCaptureStream;
     }
@@ -746,6 +759,7 @@ private:
     friend class OasisGgmlMultiSlotPool;
     OasisGgmlStatus set_cuda_error(int cuda_err, const char* context);
     OasisGgmlStatus validate_layer(int32_t layer) const;
+    OasisGgmlStatus ensure_mutation_joined(cudaStream_t stream);
     OasisGgmlStatus sync_layer_host_state_if_dirty(int32_t layer, cudaStream_t stream);
     OasisGgmlStatus refresh_mask(int32_t layer, cudaStream_t stream);
     OasisGgmlStatus refresh_mask_dynamic(int32_t layer, cudaStream_t stream);
@@ -766,14 +780,22 @@ private:
         const void* v_new_dev,
         OasisGgmlDType input_dtype,
         int32_t pos,
-        cudaStream_t main_stream
+        cudaStream_t main_stream,
+        bool do_refresh_mask = true
     );
     OasisGgmlStatus append_decode_token_graph_impl(
         int32_t layer,
         const void* k_new_dev,
         const void* v_new_dev,
         OasisGgmlDType input_dtype,
-        cudaStream_t main_stream
+        cudaStream_t main_stream,
+        bool do_refresh_mask = true
+    );
+    OasisGgmlStatus truncate_fast_dynamic_layer(
+        int32_t layer,
+        int32_t new_seq_len,
+        int32_t expected_old_seq_len,
+        cudaStream_t stream
     );
     OasisGgmlStatus score_layer_index_impl(
         int32_t layer,
@@ -807,6 +829,13 @@ private:
     int32_t prefill_tile_blocks_ = 0;
     cudaStream_t bg_stream_           = nullptr;
     cudaEvent_t  capture_join_event_  = nullptr;  // bg_stream -> main_stream join before cudaStreamEndCapture
+    cudaEvent_t  main_done_event_          = nullptr;  // main_stream -> bg_stream handoff for async truncate
+    cudaEvent_t  mut_done_event_           = nullptr;  // bg_stream -> main_stream handoff after async truncate
+    bool         has_main_done_event_      = false;
+    bool         mut_pending_              = false;
+    cudaStream_t mut_joined_stream_        = nullptr;  // stream that already enqueued wait on latest mut_done_event_
+    int32_t      max_device_seq_len_       = 0;        // authoritative host upper bound on all layers' *d_seq_len
+    bool         max_device_seq_len_valid_ = true;     // false if an untracked CUDA graph replay occurred
     float*       d_wht_signs_         = nullptr;  // [D] deterministic +/-1.0f WHT signs (SPHERE_INT4 only)
     float*       shared_scores_scratch_ = nullptr;  // [H_kv, M] shared across layers on bg_stream
     void*   prefill_scratch_k_          = nullptr;  // Lazily allocated 1-layer shared prefill scratch K
@@ -895,6 +924,11 @@ public:
     OasisGgmlStatus reset_all(cudaStream_t main_stream = nullptr);
     OasisGgmlStatus reset_slot(int32_t slot_id, cudaStream_t main_stream = nullptr);
     OasisGgmlStatus truncate_slot(int32_t slot_id, int32_t new_seq_len, cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus truncate_slot_fast_async(
+        int32_t slot_id,
+        int32_t new_seq_len,
+        int32_t expected_old_seq_len = -1
+    );
     OasisGgmlStatus copy_slot(
         int32_t src_slot,
         int32_t dst_slot,
@@ -997,6 +1031,29 @@ public:
         cudaStream_t main_stream = nullptr,
         int32_t cap_override = -1
     );
+    // CUDA-graph-compatible single-slot (n_slots == 1, use_uva == true) sparse target-verify prepare & commit.
+    OasisGgmlStatus verify_prepare_graph_f32(
+        int32_t layer,
+        int32_t verify_tokens_per_seq,
+        int32_t total_kv_len,
+        bool causal,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        void* dst_k_dev,
+        void* dst_v_dev,
+        void* dst_mask_dev,
+        int32_t* dst_rel_pos_dev,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus verify_commit_graph_f32(
+        int32_t layer,
+        int32_t verify_tokens_per_seq,
+        const float* q_cur_dev,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        cudaStream_t main_stream = nullptr,
+        int32_t cap_override = -1
+    );
 
     // Single-slot chunked prefill materialize & commit
     OasisGgmlStatus prefill_materialize_slot_f32(
@@ -1058,9 +1115,11 @@ public:
     // Synchronization & CUDA-graph helpers
     OasisGgmlStatus join_all_pending_to_stream(cudaStream_t main_stream);
     OasisGgmlStatus join_bg_in_capture(cudaStream_t main_stream);
-    void mark_device_state_dirty() noexcept;
+    OasisGgmlStatus record_main_stream_done(cudaStream_t main_stream);
+    void mark_device_state_dirty(int32_t max_delta_tokens = -1) noexcept;
     OasisGgmlStatus sync_background();
     bool has_pending_lookahead() const noexcept;
+    bool has_pending_mutation() const noexcept;
     bool has_bg_forked_in_capture() const noexcept;
 
     // Stacked hot-slab view (`ne[3] = n_slots`, `mask_ne[3] = n_slots`, `rel_pos_ne[1] = n_slots`)
