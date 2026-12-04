@@ -6102,6 +6102,106 @@ static void test_native_qsa_path2b() {
             REQUIRE(pool.logical_seq_len(0, 0) == 104, "T20 Part D2: cumulative rollback seq_len mismatch");
         }
 
+        // --------------------------------------------------------------------
+        // Part D3: Capture 1-token decode graph on a fresh single-slot pool BEFORE
+        //          any prefill, then run multi-token prefill + grow pool_io_scratch,
+        //          then replay the original decode graph (Fable P1 UAF regression!)
+        // --------------------------------------------------------------------
+        {
+            OasisQsaMultiSlotPool p1;
+            OasisQsaConfig cfg1 = cfg;
+            cfg1.prefill_p_cap_override = 32;
+            CHECK_OK(p1.init(cfg1, 1));
+
+            cudaStream_t s1 = nullptr;
+            CHECK_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+
+            float*   d_dec_raw_out = nullptr;
+            int32_t* d_dec_pos_out = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_dec_raw_out, static_cast<size_t>(D_idx) * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_dec_pos_out, 4u * sizeof(int32_t)));
+
+            // Capture 1-token decode graph on fresh pool (before any prefill/verify!)
+            const int32_t sid0 = 0, pos0 = 0;
+            const auto h_ip0 = pack_inp_pos(0, 1);
+            CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data(), static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data(), static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data(),  static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data(),  static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip0.data(), h_ip0.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s1));
+
+            cudaGraph_t d3_graph = nullptr;
+            cudaGraphExec_t d3_exec = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(s1, cudaStreamCaptureModeRelaxed));
+            CHECK_OK(p1.pool_raw_mean_f32(0, &sid0, &pos0, 1, 1, 1, true,
+                d_k_raw, d_inp_pos, d_dec_raw_out, d_dec_pos_out, s1));
+            CHECK_OK(p1.decode_prepare_f32(0, &sid0, &pos0, 1, 1, true,
+                d_dec_raw_out, d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, s1));
+            CHECK_CUDA(cudaStreamEndCapture(s1, &d3_graph));
+            CHECK_CUDA(cudaGraphInstantiate(&d3_exec, d3_graph, nullptr, nullptr, 0));
+
+            // Replay token 0 -> seq_len == 1
+            CHECK_CUDA(cudaGraphLaunch(d3_exec, s1));
+            CHECK_OK(p1.record_main_stream_done(s1));
+            p1.mark_device_state_dirty(1);
+            CHECK_CUDA(cudaStreamSynchronize(s1));
+            REQUIRE(p1.logical_seq_len(0, 0) == 1, "T20 Part D3: initial captured decode seq_len != 1");
+
+            // Now allocate prefill scratch (d_pf_scores_scratch_ / d_pf_topk_scratch_) and grow pool_io_scratch
+            const int32_t pf_n = 128;
+            const int32_t pf_start = 1;
+            const int32_t pf_q_tile = cfg1.prefill_q_tile();
+            void *pf_k1 = nullptr, *pf_v1 = nullptr, *pf_m1 = nullptr;
+            int32_t pf_kv_len1 = 0, pf_pcap1 = 0;
+            CHECK_OK(p1.ensure_prefill_scratch(pf_n, pf_q_tile, &pf_k1, &pf_v1, &pf_m1, nullptr, nullptr, &pf_kv_len1, &pf_pcap1));
+            void *pf_raw_io = nullptr, *pf_pos_io = nullptr;
+            const int32_t pf_new_cap = (pf_n + kpool - 1) / kpool + 32;  // forces pool_io_scratch growth (> 32)!
+            CHECK_OK(p1.ensure_pool_io_scratch(pf_new_cap, &pf_raw_io, &pf_pos_io, nullptr, nullptr, nullptr));
+
+            const auto h_ip_pf = pack_inp_pos(pf_start, pf_n);
+            CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(pf_start) * D_idx, static_cast<size_t>(pf_n) * D_idx * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(pf_start) * H_idx * D_idx, static_cast<size_t>(pf_n) * H_idx * D_idx * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(pf_start) * H_kv * D, static_cast<size_t>(pf_n) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(pf_start) * H_kv * D, static_cast<size_t>(pf_n) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice, s1));
+            CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip_pf.data(), h_ip_pf.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s1));
+
+            CHECK_OK(p1.pool_raw_mean_f32(0, &sid0, &pf_start, 1, pf_n, pf_new_cap, false,
+                d_k_raw, d_inp_pos, static_cast<float*>(pf_raw_io), static_cast<int32_t*>(pf_pos_io), s1));
+            CHECK_OK(p1.prefill_setup_f32(0, 0, pf_start, pf_n, pf_new_cap, pf_kv_len1,
+                static_cast<const float*>(pf_raw_io), d_k_kv, d_v_kv, pf_k1, pf_v1, s1));
+            for (int32_t to = 0; to < pf_n; to += pf_q_tile) {
+                const int32_t tn = std::min(pf_q_tile, pf_n - to);
+                CHECK_OK(p1.prefill_tile_prepare_f32(0, 0, pf_start, pf_n, to, tn, pf_kv_len1,
+                    (to + tn == pf_n), true, d_q_idx + static_cast<size_t>(to) * H_idx * D_idx, pf_k1, pf_v1, pf_m1, s1));
+            }
+            CHECK_OK(p1.prefill_commit_f32(0, 0, pf_start, pf_n, pf_kv_len1, true, pf_k1, pf_v1, s1));
+            CHECK_CUDA(cudaStreamSynchronize(s1));
+            REQUIRE(p1.logical_seq_len(0, 0) == 129, "T20 Part D3: prefill seq_len != 129");
+
+            // Replay the ORIGINAL captured 1-token decode graph WITHOUT recapturing!
+            for (int32_t step = 0; step < 3; ++step) {
+                const int32_t cur_p = 129 + step;
+                const auto h_ip_c = pack_inp_pos(cur_p, 1);
+                CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(cur_p) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, s1));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(cur_p) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice, s1));
+                CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(cur_p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, s1));
+                CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(cur_p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, s1));
+                CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip_c.data(), h_ip_c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s1));
+                CHECK_CUDA(cudaGraphLaunch(d3_exec, s1));
+                CHECK_OK(p1.record_main_stream_done(s1));
+                p1.mark_device_state_dirty(1);
+            }
+            CHECK_CUDA(cudaStreamSynchronize(s1));
+            REQUIRE(p1.logical_seq_len(0, 0) == 132, "T20 Part D3: post-prefill replayed decode graph seq_len != 132");
+
+            CHECK_CUDA(cudaGraphExecDestroy(d3_exec));
+            CHECK_CUDA(cudaGraphDestroy(d3_graph));
+            CHECK_CUDA(cudaFree(d_dec_raw_out));
+            CHECK_CUDA(cudaFree(d_dec_pos_out));
+            CHECK_CUDA(cudaStreamDestroy(s1));
+            p1.destroy();
+        }
+
         // Verify golden_score_pool unused warning silenced cleanly
         (void) golden_score_pool(260, 0);
         (void) tag;

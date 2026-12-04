@@ -68,6 +68,12 @@ typedef __hip_bfloat162 oasis_bf162;
 #ifndef cudaSuccess
 #define cudaSuccess hipSuccess
 #endif
+#ifndef cudaErrorMemoryAllocation
+#define cudaErrorMemoryAllocation hipErrorOutOfMemory
+#endif
+#ifndef cudaDevAttrCanMapHostMemory
+#define cudaDevAttrCanMapHostMemory hipDeviceAttributeCanMapHostMemory
+#endif
 #ifndef cudaMemcpyDeviceToDevice
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
 #endif
@@ -90,6 +96,9 @@ typedef __hip_bfloat162 oasis_bf162;
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #endif
 // Functions
+#ifndef cudaDeviceGetAttribute
+#define cudaDeviceGetAttribute hipDeviceGetAttribute
+#endif
 #ifndef cudaDeviceSynchronize
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #endif

@@ -12135,6 +12135,7 @@ __global__ void qsa_append_kv_tokens_kernel(
     int32_t max_seq_len,
     int32_t R_raw
 ) {
+    if (threadIdx.x >= 32u) return;
     const int32_t t = static_cast<int32_t>(blockIdx.x);
     const int32_t h = static_cast<int32_t>(blockIdx.y);
     const int lane  = static_cast<int>(threadIdx.x & 31u);
@@ -13492,6 +13493,7 @@ __global__ void qsa_prefill_copy_chunk_and_bnd_kernel(
     const int32_t* __restrict__ d_prev_seq_len,
     const int32_t* __restrict__ d_ring_lo_ptr
 ) {
+    if (threadIdx.x >= 32u) return;
     const int32_t idx = static_cast<int32_t>(blockIdx.x);
     const int32_t h   = static_cast<int32_t>(blockIdx.y);
     const int lane    = static_cast<int>(threadIdx.x & 31u);
@@ -13883,13 +13885,21 @@ __global__ void qsa_warm_clock_from_prefill_kernel(
 
 __global__ void qsa_warm_clock_bind_kernel(
     const int32_t* __restrict__ pf_last_topk,
+    const int32_t* __restrict__ pf_pool_to_slot,
+    const uint32_t* __restrict__ pf_pool_gen,
+    const uint32_t* __restrict__ pf_gen,
     int32_t* __restrict__ slot_to_pool,
     int32_t* __restrict__ pool_to_slot,
     uint8_t* __restrict__ slot_ref,
     uint32_t* __restrict__ slot_epoch,
     int32_t* __restrict__ d_clock_hand,
     uint32_t* __restrict__ d_cur_epoch,
+    int32_t start_pos,
+    int32_t base_chunk,
+    int32_t prefill_kv_len,
     int32_t W_pages,
+    int32_t P_cap,
+    int32_t kpool,
     int32_t n_top_pool,
     int32_t max_pools
 ) {
@@ -13906,10 +13916,23 @@ __global__ void qsa_warm_clock_bind_kernel(
     }
     __syncthreads();
 
+    const int32_t prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+    const uint32_t gen = *pf_gen;
     const int32_t limit = (n_top_pool < W_pages) ? n_top_pool : W_pages;
     for (int32_t i = tid; i < limit; i += static_cast<int>(blockDim.x)) {
         const int32_t p = pf_last_topk[i];
-        if (p >= 0 && p < max_pools) {
+        if (p < 0 || p >= max_pools) continue;
+        // Validate source availability BEFORE binding so a missing source page can never leave stale KV bound!
+        int32_t src_col0 = -1;
+        if (p < prior_pools) {
+            if (pf_pool_gen[p] == gen) {
+                const int32_t pw = pf_pool_to_slot[p];
+                if (pw >= 0 && pw < P_cap) src_col0 = pw * kpool;
+            }
+        } else {
+            src_col0 = base_chunk + (p * kpool - start_pos);
+        }
+        if (src_col0 >= 0 && src_col0 + kpool <= prefill_kv_len) {
             slot_to_pool[i] = p;
             pool_to_slot[p] = i;
             slot_ref[i]     = 1u;
@@ -14068,7 +14091,7 @@ static void launch_qsa_append_kv_impl(
     cudaStream_t stream
 ) {
     dim3 grid(static_cast<unsigned int>(k_per_seq), static_cast<unsigned int>(H_kv));
-    qsa_append_kv_tokens_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, 32, 0, stream>>>(
+    qsa_append_kv_tokens_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, 64, 0, stream>>>(
         k_cur, v_cur,
         reinterpret_cast<HOT_T*>(kv_ring_k),
         reinterpret_cast<HOT_T*>(kv_ring_v),
@@ -14137,7 +14160,7 @@ static void launch_qsa_fill_miss_impl(
     cudaStream_t stream
 ) {
     dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(H_kv));
-    dim3 block(static_cast<unsigned int>(32 * kpool));
+    dim3 block(static_cast<unsigned int>(((32 * kpool + 63) / 64) * 64));
     qsa_fill_miss_pages_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, block, 0, stream>>>(
         miss_pools, miss_slots, d_miss_count, d_seq_len_ptr, d_ring_lo_ptr, eager_ring_end,
         reinterpret_cast<const HOT_T*>(kv_ring_k),
@@ -14205,7 +14228,7 @@ static void launch_qsa_verify_fill_union_impl(
     cudaStream_t stream
 ) {
     dim3 grid(128u, static_cast<unsigned int>(H_kv));
-    dim3 block(static_cast<unsigned int>(32 * kpool));
+    dim3 block(static_cast<unsigned int>(((32 * kpool + 63) / 64) * 64));
     qsa_verify_fill_union_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, block, 0, stream>>>(
         union_pools, d_union_count, pool_to_slot, slot_to_pool,
         reinterpret_cast<const HOT_T*>(hot_k), reinterpret_cast<const HOT_T*>(hot_v),
@@ -14272,7 +14295,7 @@ static void launch_qsa_prefill_copy_chunk_impl(
 ) {
     const int32_t bnd_tail = (start_pos > 0) ? (start_pos % kpool) : 0;
     dim3 grid(static_cast<unsigned int>(bnd_tail + n_tokens), static_cast<unsigned int>(H_kv));
-    qsa_prefill_copy_chunk_and_bnd_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, 32, 0, stream>>>(
+    qsa_prefill_copy_chunk_and_bnd_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, 64, 0, stream>>>(
         k_cur, v_cur,
         reinterpret_cast<const HOT_T*>(kv_ring_k), reinterpret_cast<const HOT_T*>(kv_ring_v),
         host_k, host_v, scale_k, scale_v, wht_signs,
@@ -14334,7 +14357,8 @@ static void launch_qsa_restore_rings_impl(
     cudaStream_t stream
 ) {
     if (restore_count <= 0) return;
-    const int32_t n_warps = std::min<int32_t>(8, std::max<int32_t>(1, H_kv));
+    int32_t n_warps = std::min<int32_t>(8, std::max<int32_t>(2, H_kv));
+    n_warps = (n_warps + 1) & ~1;
     qsa_restore_open_tail_rings_kernel<HOT_T, USE_WHT4, D_CONST><<<static_cast<unsigned int>(restore_count), static_cast<unsigned int>(32 * n_warps), 0, stream>>>(
         reinterpret_cast<const __half*>(host_raw_f16), host_pos_i32,
         host_k, host_v, scale_k, scale_v, wht_signs,
@@ -14549,9 +14573,27 @@ OasisGgmlStatus OasisQsaMultiSlotPool::init(const OasisQsaConfig& cfg, int32_t n
     err = cudaMalloc(&d_miss_count_, sizeof(int32_t));
     if (err != cudaSuccess) { destroy(); return set_cuda_error(err, "cudaMalloc(qsa d_miss_count)"); }
 
-    // Pre-size working scratch for decode (1 query per slot, 1 new pool per slot)
-    OasisGgmlStatus ws = ensure_work_scratch(std::max<int32_t>(1, n_slots_), std::max<int32_t>(16, n_slots_));
+    // Pre-size fixed-lifetime decode/verify work scratch so captured CUDA graphs NEVER see freed/reallocated
+    // internal pointers even if a 1-token prompt captures a decode graph before any multi-token prefill or verify!
+    // - d_layer_new_pool_ids_[L]: fixed at cfg_.max_pools() (~2.5 MiB total at 256K / 10L)
+    // - d_scores_scratch_ / d_topk_scratch_: fixed at max(kMaxVerifyTokens, n_slots_) (~8 MiB at 256K for n_slots=1)
+    // - d_miss_pools_ / d_miss_slots_: fixed at max(hot_pages, prefill_cache_pages)
+    // Prefill uses its own dedicated d_pf_scores_scratch_ / d_pf_topk_scratch_.
+    const int32_t init_q_cap   = std::max<int32_t>(kMaxVerifyTokens, n_slots_);
+    const int32_t init_new_cap = std::max<int32_t>(
+        cfg_.max_pools() + 1,
+        n_slots_ * ((kMaxVerifyTokens + cfg_.kpool - 1) / cfg_.kpool));
+    OasisGgmlStatus ws = ensure_work_scratch(init_q_cap, init_new_cap);
     if (ws != OasisGgmlStatus::OK) { destroy(); return ws; }
+
+    // Initial external pool_io_scratch (exposed as ggml tensor pointers; may grow eagerly in ensure_pool_io_scratch)
+    const int32_t init_io_cap = std::max<int32_t>(kMaxVerifyTokens, n_slots_);
+    const int32_t n_planes    = std::max<int32_t>(1, cfg_.n_pos_per_embd);
+    err = cudaMalloc(&d_pooled_raw_buf_, static_cast<size_t>(init_io_cap) * cfg_.head_dim_idx * sizeof(float));
+    if (err != cudaSuccess) { destroy(); return set_cuda_error(err, "cudaMalloc(qsa d_pooled_raw_buf)"); }
+    err = cudaMalloc(&d_new_pool_pos_buf_, static_cast<size_t>(init_io_cap) * n_planes * sizeof(int32_t));
+    if (err != cudaSuccess) { destroy(); return set_cuda_error(err, "cudaMalloc(qsa d_new_pool_pos_buf)"); }
+    pool_io_cap_ = init_io_cap;
 
     slots_.resize(static_cast<size_t>(n_slots_));
     initialized_ = true;
@@ -14574,6 +14616,10 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_work_scratch(int32_t min_q_batch, 
     const int32_t req_miss   = std::max<int32_t>(cfg_.hot_pages(), cfg_.prefill_cache_pages());
 
     if (min_q_batch > work_q_cap_) {
+        if (d_scores_scratch_ || d_topk_scratch_) {
+            // Only reachable for eager multi-slot verify (n_slots > 1); sync before replacing buffers.
+            (void) cudaDeviceSynchronize();
+        }
         if (d_scores_scratch_) { (void) cudaFree(d_scores_scratch_); d_scores_scratch_ = nullptr; }
         if (d_topk_scratch_)   { (void) cudaFree(d_topk_scratch_);   d_topk_scratch_   = nullptr; }
         work_q_cap_ = 0;
@@ -14597,23 +14643,16 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_work_scratch(int32_t min_q_batch, 
         work_miss_cap_ = req_miss;
     }
 
-    if (min_new_cap > work_new_cap_) {
-        for (auto& ptr : d_layer_new_pool_ids_) {
-            if (ptr) { (void) cudaFree(ptr); ptr = nullptr; }
-        }
-        if (d_pooled_raw_buf_)   { (void) cudaFree(d_pooled_raw_buf_);   d_pooled_raw_buf_   = nullptr; }
-        if (d_new_pool_pos_buf_) { (void) cudaFree(d_new_pool_pos_buf_); d_new_pool_pos_buf_ = nullptr; }
-        work_new_cap_ = 0;
+    if (work_new_cap_ == 0) {
+        const int32_t fixed_new_cap = std::max<int32_t>(max_pools, min_new_cap);
         for (size_t l = 0; l < d_layer_new_pool_ids_.size(); ++l) {
-            cudaError_t err = cudaMalloc(&d_layer_new_pool_ids_[l], static_cast<size_t>(min_new_cap) * sizeof(int32_t));
+            cudaError_t err = cudaMalloc(&d_layer_new_pool_ids_[l], static_cast<size_t>(fixed_new_cap) * sizeof(int32_t));
             if (err != cudaSuccess) return set_cuda_error(err, "cudaMalloc(qsa d_layer_new_pool_ids)");
         }
-        cudaError_t err = cudaMalloc(&d_pooled_raw_buf_, static_cast<size_t>(min_new_cap) * cfg_.head_dim_idx * sizeof(float));
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaMalloc(qsa d_pooled_raw_buf)");
-        const int32_t n_planes = std::max<int32_t>(1, cfg_.n_pos_per_embd);
-        err = cudaMalloc(&d_new_pool_pos_buf_, static_cast<size_t>(min_new_cap) * n_planes * sizeof(int32_t));
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaMalloc(qsa d_new_pool_pos_buf)");
-        work_new_cap_ = min_new_cap;
+        work_new_cap_ = fixed_new_cap;
+    } else if (min_new_cap > work_new_cap_) {
+        last_error_ = "OasisQsaMultiSlotPool::ensure_work_scratch: min_new_cap exceeds fixed max_pools capacity";
+        return OasisGgmlStatus::OUT_OF_RANGE;
     }
 
     return OasisGgmlStatus::OK;
@@ -14780,7 +14819,7 @@ void OasisQsaMultiSlotPool::destroy() {
         if (ptr) { (void) cudaFree(ptr); ptr = nullptr; }
     }
     d_layer_new_pool_ids_.clear();
-    work_q_cap_ = work_new_cap_ = work_miss_cap_ = 0;
+    work_q_cap_ = work_new_cap_ = pool_io_cap_ = work_miss_cap_ = pf_work_q_cap_ = 0;
 
     for (auto& p : stacked_hot_k_)    { if (p) (void) cudaFree(p); }
     for (auto& p : stacked_hot_v_)    { if (p) (void) cudaFree(p); }
@@ -14860,6 +14899,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::record_slot_main_done(int32_t slot_id, cu
         cap_status == cudaStreamCaptureStatusActive) {
         return OasisGgmlStatus::OK;
     }
+#if OASIS_HIP
+    if (slot.main_done_recorded) {
+        cudaError_t se = cudaEventSynchronize(slot.main_done_event);
+        if (se != cudaSuccess) return set_cuda_error(se, "cudaEventSynchronize(qsa slot main_done before re-record)");
+        slot.main_done_recorded = false;
+    }
+#endif
     cudaError_t err = cudaEventRecord(slot.main_done_event, stream);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(qsa slot main_done)");
     slot.main_done_recorded = true;
@@ -15427,14 +15473,35 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_pool_io_scratch(
 ) {
     if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
     if (min_new_cap < 1) min_new_cap = 1;
-    OasisGgmlStatus ws = ensure_work_scratch(std::max<int32_t>(work_q_cap_, 1), std::max<int32_t>(work_new_cap_, min_new_cap));
-    if (ws != OasisGgmlStatus::OK) return ws;
+    if (min_new_cap > work_new_cap_) {
+        last_error_ = "OasisQsaMultiSlotPool::ensure_pool_io_scratch: min_new_cap exceeds max_pools";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
     const int32_t n_planes = std::max<int32_t>(1, cfg_.n_pos_per_embd);
+    if (min_new_cap > pool_io_cap_) {
+        ScopedCudaDevice dev_guard(cfg_.device_id);
+        if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa pool_io_scratch)");
+        if (d_pooled_raw_buf_ || d_new_pool_pos_buf_) {
+            (void) cudaDeviceSynchronize();
+        }
+        if (d_pooled_raw_buf_)   { (void) cudaFree(d_pooled_raw_buf_);   d_pooled_raw_buf_   = nullptr; }
+        if (d_new_pool_pos_buf_) { (void) cudaFree(d_new_pool_pos_buf_); d_new_pool_pos_buf_ = nullptr; }
+        pool_io_cap_ = 0;
+        cudaError_t err = cudaMalloc(&d_pooled_raw_buf_, static_cast<size_t>(min_new_cap) * cfg_.head_dim_idx * sizeof(float));
+        if (err != cudaSuccess) return set_cuda_error(err, "cudaMalloc(qsa d_pooled_raw_buf)");
+        err = cudaMalloc(&d_new_pool_pos_buf_, static_cast<size_t>(min_new_cap) * n_planes * sizeof(int32_t));
+        if (err != cudaSuccess) {
+            (void) cudaFree(d_pooled_raw_buf_);
+            d_pooled_raw_buf_ = nullptr;
+            return set_cuda_error(err, "cudaMalloc(qsa d_new_pool_pos_buf)");
+        }
+        pool_io_cap_ = min_new_cap;
+    }
     if (out_pooled_raw)   *out_pooled_raw   = d_pooled_raw_buf_;
     if (out_new_pool_pos) *out_new_pool_pos = d_new_pool_pos_buf_;
-    if (out_raw_bytes)    *out_raw_bytes    = static_cast<size_t>(work_new_cap_) * cfg_.head_dim_idx * sizeof(float);
-    if (out_pos_bytes)    *out_pos_bytes    = static_cast<size_t>(work_new_cap_) * n_planes * sizeof(int32_t);
-    if (out_cap_new)      *out_cap_new      = work_new_cap_;
+    if (out_raw_bytes)    *out_raw_bytes    = static_cast<size_t>(pool_io_cap_) * cfg_.head_dim_idx * sizeof(float);
+    if (out_pos_bytes)    *out_pos_bytes    = static_cast<size_t>(pool_io_cap_) * n_planes * sizeof(int32_t);
+    if (out_cap_new)      *out_cap_new      = pool_io_cap_;
     return OasisGgmlStatus::OK;
 }
 
@@ -15458,11 +15525,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
     const int32_t kv_len = ((raw_kv + 255) / 256) * 256;
 
     const int32_t req_new = (n_tokens + cfg_.kpool - 1) / cfg_.kpool;
-    OasisGgmlStatus ws = ensure_work_scratch(std::max<int32_t>(mask_q, work_q_cap_), std::max<int32_t>(req_new, work_new_cap_));
-    if (ws != OasisGgmlStatus::OK) return ws;
+    if (req_new > work_new_cap_) {
+        last_error_ = "OasisQsaMultiSlotPool::ensure_prefill_scratch: n_tokens exceeds max_seq_len pools";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
 
-    if (!prefill_k_ || n_tokens > prefill_cap_tokens_ || mask_q > prefill_cap_q_tile_ ||
-        kv_len > prefill_cap_kv_len_ || p_cap > pf_p_cap_) {
+    if (!prefill_k_ || !d_pf_scores_scratch_ || n_tokens > prefill_cap_tokens_ || mask_q > prefill_cap_q_tile_ ||
+        mask_q > pf_work_q_cap_ || kv_len > prefill_cap_kv_len_ || p_cap > pf_p_cap_) {
         release_prefill_scratch(nullptr);
         ScopedCudaDevice dev_guard(cfg_.device_id);
         if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa prefill_scratch)");
@@ -15470,10 +15539,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
         const size_t kv_bytes   = static_cast<size_t>(cfg_.n_head_kv) * kv_len * cfg_.head_dim * 2u;
         const size_t mask_bytes = static_cast<size_t>(mask_q) * kv_len * sizeof(__half);
         const size_t mp         = static_cast<size_t>(cfg_.max_pools());
+        const size_t ntp        = static_cast<size_t>(cfg_.n_top_pool());
 
         if (cudaMalloc(&prefill_k_, kv_bytes) != cudaSuccess ||
             cudaMalloc(&prefill_v_, kv_bytes) != cudaSuccess ||
             cudaMalloc(&prefill_mask_, mask_bytes) != cudaSuccess ||
+            cudaMalloc(&d_pf_scores_scratch_, static_cast<size_t>(mask_q) * mp * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_pf_topk_scratch_,   static_cast<size_t>(mask_q) * ntp * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_slot_to_pool_, static_cast<size_t>(p_cap) * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_pool_to_slot_, mp * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_pool_gen_,     mp * sizeof(uint32_t)) != cudaSuccess ||
@@ -15482,7 +15554,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
             cudaMalloc(&d_pf_clock_hand_,   sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_cur_epoch_,    sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_gen_,          sizeof(uint32_t)) != cudaSuccess ||
-            cudaMalloc(&d_pf_last_topk_,    static_cast<size_t>(cfg_.n_top_pool()) * sizeof(int32_t)) != cudaSuccess) {
+            cudaMalloc(&d_pf_last_topk_,    ntp * sizeof(int32_t)) != cudaSuccess) {
             cudaError_t err = cudaGetLastError();
             release_prefill_scratch(nullptr);
             return set_cuda_error(err, "cudaMalloc(qsa prefill_scratch)");
@@ -15503,6 +15575,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
         prefill_cap_kv_len_ = kv_len;
         prefill_cap_tokens_ = n_tokens;
         prefill_cap_q_tile_ = mask_q;
+        pf_work_q_cap_      = mask_q;
         pf_p_cap_           = p_cap;
     }
 
@@ -15517,23 +15590,25 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
 }
 
 void OasisQsaMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
-    if (!prefill_k_ && !d_pf_slot_to_pool_) return;
+    if (!prefill_k_ && !d_pf_slot_to_pool_ && !d_pf_scores_scratch_) return;
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (stream) (void) cudaStreamSynchronize(stream);
-    if (prefill_k_)         { (void) cudaFree(prefill_k_);         prefill_k_         = nullptr; }
-    if (prefill_v_)         { (void) cudaFree(prefill_v_);         prefill_v_         = nullptr; }
-    if (prefill_mask_)      { (void) cudaFree(prefill_mask_);      prefill_mask_      = nullptr; }
-    if (d_pf_slot_to_pool_) { (void) cudaFree(d_pf_slot_to_pool_); d_pf_slot_to_pool_ = nullptr; }
-    if (d_pf_pool_to_slot_) { (void) cudaFree(d_pf_pool_to_slot_); d_pf_pool_to_slot_ = nullptr; }
-    if (d_pf_pool_gen_)     { (void) cudaFree(d_pf_pool_gen_);     d_pf_pool_gen_     = nullptr; }
-    if (d_pf_slot_ref_)     { (void) cudaFree(d_pf_slot_ref_);     d_pf_slot_ref_     = nullptr; }
-    if (d_pf_slot_epoch_)   { (void) cudaFree(d_pf_slot_epoch_);   d_pf_slot_epoch_   = nullptr; }
-    if (d_pf_clock_hand_)   { (void) cudaFree(d_pf_clock_hand_);   d_pf_clock_hand_   = nullptr; }
-    if (d_pf_cur_epoch_)    { (void) cudaFree(d_pf_cur_epoch_);    d_pf_cur_epoch_    = nullptr; }
-    if (d_pf_gen_)          { (void) cudaFree(d_pf_gen_);          d_pf_gen_          = nullptr; }
-    if (d_pf_last_topk_)    { (void) cudaFree(d_pf_last_topk_);    d_pf_last_topk_    = nullptr; }
+    if (prefill_k_)           { (void) cudaFree(prefill_k_);           prefill_k_           = nullptr; }
+    if (prefill_v_)           { (void) cudaFree(prefill_v_);           prefill_v_           = nullptr; }
+    if (prefill_mask_)        { (void) cudaFree(prefill_mask_);        prefill_mask_        = nullptr; }
+    if (d_pf_scores_scratch_) { (void) cudaFree(d_pf_scores_scratch_); d_pf_scores_scratch_ = nullptr; }
+    if (d_pf_topk_scratch_)   { (void) cudaFree(d_pf_topk_scratch_);   d_pf_topk_scratch_   = nullptr; }
+    if (d_pf_slot_to_pool_)   { (void) cudaFree(d_pf_slot_to_pool_);   d_pf_slot_to_pool_   = nullptr; }
+    if (d_pf_pool_to_slot_)   { (void) cudaFree(d_pf_pool_to_slot_);   d_pf_pool_to_slot_   = nullptr; }
+    if (d_pf_pool_gen_)       { (void) cudaFree(d_pf_pool_gen_);       d_pf_pool_gen_       = nullptr; }
+    if (d_pf_slot_ref_)       { (void) cudaFree(d_pf_slot_ref_);       d_pf_slot_ref_       = nullptr; }
+    if (d_pf_slot_epoch_)     { (void) cudaFree(d_pf_slot_epoch_);     d_pf_slot_epoch_     = nullptr; }
+    if (d_pf_clock_hand_)     { (void) cudaFree(d_pf_clock_hand_);     d_pf_clock_hand_     = nullptr; }
+    if (d_pf_cur_epoch_)      { (void) cudaFree(d_pf_cur_epoch_);      d_pf_cur_epoch_      = nullptr; }
+    if (d_pf_gen_)            { (void) cudaFree(d_pf_gen_);            d_pf_gen_            = nullptr; }
+    if (d_pf_last_topk_)      { (void) cudaFree(d_pf_last_topk_);      d_pf_last_topk_      = nullptr; }
     prefill_kv_bytes_ = prefill_mask_bytes_ = 0;
-    prefill_cap_kv_len_ = prefill_cap_tokens_ = prefill_cap_q_tile_ = pf_p_cap_ = 0;
+    prefill_cap_kv_len_ = prefill_cap_tokens_ = prefill_cap_q_tile_ = pf_work_q_cap_ = pf_p_cap_ = 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -15561,20 +15636,15 @@ OasisGgmlStatus OasisQsaMultiSlotPool::pool_raw_mean_f32(
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
 
-    const int32_t m_per_slot = (k_per_seq + cfg_.kpool - 1) / cfg_.kpool;
-    if (b_seq * m_per_slot > n_new_cap) {
-        last_error_ = "OasisQsaMultiSlotPool::pool_raw_mean_f32: n_new_cap too small";
+    if (is_graph && b_seq != 1) {
+        last_error_ = "OasisQsaMultiSlotPool::pool_raw_mean_f32: graph mode requires single slot (b_seq == 1)";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
 
-    if (!is_graph) {
-        OasisGgmlStatus ws = ensure_work_scratch(std::max<int32_t>(work_q_cap_, 1), std::max<int32_t>(work_new_cap_, n_new_cap));
-        if (ws != OasisGgmlStatus::OK) return ws;
-    } else {
-        if (n_new_cap > work_new_cap_) {
-            last_error_ = "OasisQsaMultiSlotPool::pool_raw_mean_f32: work_new_cap_ not pre-sized before graph capture";
-            return OasisGgmlStatus::INVALID_ARGUMENT;
-        }
+    const int32_t m_per_slot = (k_per_seq + cfg_.kpool - 1) / cfg_.kpool;
+    if (b_seq * m_per_slot > n_new_cap || n_new_cap > work_new_cap_) {
+        last_error_ = "OasisQsaMultiSlotPool::pool_raw_mean_f32: invalid n_new_cap";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
     }
 
     ScopedCudaDevice dev_guard(cfg_.device_id);
@@ -15582,7 +15652,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::pool_raw_mean_f32(
 
     int32_t* d_new_ids = d_layer_new_pool_ids_[static_cast<size_t>(layer)];
     const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
-    const int32_t threads_d = std::min<int32_t>(256, cfg_.head_dim_idx);
+    const int32_t threads_d = std::max<int32_t>(64, std::min<int32_t>(256, cfg_.head_dim_idx));
 
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     (void) cudaStreamIsCapturing(main_stream, &cap_status);
@@ -15654,7 +15724,9 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
 ) {
     if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
     if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
-    if (b_dec < 1 || b_dec > n_slots_ || !pooled_new_dev || !q_idx_dev || !k_cur_dev || !v_cur_dev) {
+    if (b_dec < 1 || b_dec > n_slots_ || (is_graph && b_dec != 1) ||
+        b_dec > work_q_cap_ || b_dec > work_new_cap_ ||
+        !pooled_new_dev || !q_idx_dev || !k_cur_dev || !v_cur_dev) {
         last_error_ = "OasisQsaMultiSlotPool::decode_prepare_f32: invalid arguments";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
@@ -15667,7 +15739,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
     const int32_t MP    = cfg_.max_pools();
     const int32_t N_hot = cfg_.hot_kv_len();
     const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
-    const int32_t threads_d = std::min<int32_t>(256, cfg_.head_dim_idx);
+    const int32_t threads_d = std::max<int32_t>(64, std::min<int32_t>(256, cfg_.head_dim_idx));
     const size_t kv_slice_bytes   = static_cast<size_t>(cfg_.hot_slab_bytes());
     const size_t mask_slice_bytes = static_cast<size_t>(N_hot) * sizeof(__half);
 
@@ -15819,8 +15891,17 @@ OasisGgmlStatus OasisQsaMultiSlotPool::verify_prepare_f32(
 ) {
     if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
     if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
-    if (b_seq < 1 || b_seq > verify_cap_slots_ || k_per_seq < 2 || k_per_seq > verify_cap_k_ ||
-        verify_kv_len > verify_cap_kv_len_ || !pooled_new_dev || !q_idx_dev ||
+    const int32_t m_per_slot = (k_per_seq + cfg_.kpool - 1) / cfg_.kpool;
+    const int32_t WP    = cfg_.hot_pages();
+    const int32_t MP    = cfg_.max_pools();
+    const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
+    const int32_t V_pages = std::min<int32_t>(MP, k_per_seq * cfg_.n_top_pool());
+    const int32_t min_verify_kv = V_pages * cfg_.kpool + cfg_.kpool + k_per_seq;
+    if (b_seq < 1 || b_seq > verify_cap_slots_ || (is_graph && b_seq != 1) ||
+        k_per_seq < 2 || k_per_seq > verify_cap_k_ ||
+        verify_kv_len < min_verify_kv || verify_kv_len > verify_cap_kv_len_ ||
+        b_seq * k_per_seq > work_q_cap_ || b_seq * m_per_slot > work_new_cap_ ||
+        !pooled_new_dev || !q_idx_dev ||
         !k_cur_dev || !v_cur_dev || !dst_k_dev || !dst_v_dev || !dst_mask_dev) {
         last_error_ = "OasisQsaMultiSlotPool::verify_prepare_f32: invalid arguments or verify scratch not sized";
         return OasisGgmlStatus::INVALID_ARGUMENT;
@@ -15830,12 +15911,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::verify_prepare_f32(
     if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa verify_prepare)");
 
     int32_t* d_new_ids = d_layer_new_pool_ids_[static_cast<size_t>(layer)];
-    const int32_t m_per_slot = (k_per_seq + cfg_.kpool - 1) / cfg_.kpool;
-    const int32_t WP    = cfg_.hot_pages();
-    const int32_t MP    = cfg_.max_pools();
-    const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
-    const int32_t V_pages = std::min<int32_t>(MP, k_per_seq * cfg_.n_top_pool());
-    const int32_t threads_d = std::min<int32_t>(256, cfg_.head_dim_idx);
+    const int32_t threads_d = std::max<int32_t>(64, std::min<int32_t>(256, cfg_.head_dim_idx));
     const size_t v_kv_slice   = static_cast<size_t>(cfg_.n_head_kv) * verify_kv_len * cfg_.head_dim * 2u;
     const size_t v_mask_slice = static_cast<size_t>(k_per_seq) * verify_kv_len * sizeof(__half);
 
@@ -15993,8 +16069,20 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_setup_f32(
     if (vs != OasisGgmlStatus::OK) return vs;
     if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
     if (start_pos < 0 || n_tokens < 1 || start_pos + n_tokens > cfg_.max_seq_len ||
+        n_new_cap < 1 || n_new_cap > work_new_cap_ ||
+        !prefill_k_ || n_tokens > prefill_cap_tokens_ || prefill_kv_len > prefill_cap_kv_len_ ||
         !pooled_new_dev || !k_cur_dev || !v_cur_dev || !dst_k_dev || !dst_v_dev) {
-        last_error_ = "OasisQsaMultiSlotPool::prefill_setup_f32: invalid arguments";
+        last_error_ = "OasisQsaMultiSlotPool::prefill_setup_f32: invalid arguments or prefill scratch not sized";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    const int32_t MP = cfg_.max_pools();
+    const int32_t prior_pools = (start_pos > 0) ? (start_pos / cfg_.kpool) : 0;
+    const bool    direct_map  = (prior_pools <= pf_p_cap_);
+    const int32_t eff_p_cap   = direct_map ? prior_pools : pf_p_cap_;
+    const int32_t base_chunk  = (start_pos > 0) ? (eff_p_cap * cfg_.kpool + cfg_.kpool) : 0;
+    if (prefill_kv_len < base_chunk + n_tokens) {
+        last_error_ = "OasisQsaMultiSlotPool::prefill_setup_f32: prefill_kv_len too small for chunk";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
 
@@ -16009,12 +16097,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_setup_f32(
     SlotState& slot = slots_[static_cast<size_t>(slot_id)];
     LayerSlotState& st = slot.layers[static_cast<size_t>(layer)];
     int32_t* d_new_ids = d_layer_new_pool_ids_[static_cast<size_t>(layer)];
-    const int32_t MP = cfg_.max_pools();
-    const int32_t prior_pools = (start_pos > 0) ? (start_pos / cfg_.kpool) : 0;
-    const bool    direct_map  = (prior_pools <= pf_p_cap_);
-    const int32_t eff_p_cap   = direct_map ? prior_pools : pf_p_cap_;
-    const int32_t base_chunk  = (start_pos > 0) ? (eff_p_cap * cfg_.kpool + cfg_.kpool) : 0;
-    const int32_t threads_d = std::min<int32_t>(256, cfg_.head_dim_idx);
+    const int32_t threads_d = std::max<int32_t>(64, std::min<int32_t>(256, cfg_.head_dim_idx));
 
     // 1. Scatter newly completed pooled keys into d_idx_pooled
     qsa_scatter_pooled_keys_kernel<<<static_cast<unsigned int>(n_new_cap), static_cast<unsigned int>(threads_d), 0, main_stream>>>(
@@ -16073,9 +16156,29 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
     OasisGgmlStatus vs = validate_slot(slot_id);
     if (vs != OasisGgmlStatus::OK) return vs;
     if (layer < 0 || layer >= cfg_.n_full_layers) return OasisGgmlStatus::OUT_OF_RANGE;
-    if (tile_tokens < 1 || tile_tokens > prefill_cap_q_tile_ ||
+    if (!prefill_k_ || !d_pf_scores_scratch_ || !d_pf_topk_scratch_ ||
+        start_pos < 0 || n_tokens < 1 || tile_offset < 0 || tile_tokens < 1 ||
+        tile_offset + tile_tokens > n_tokens ||
+        tile_tokens > prefill_cap_q_tile_ || tile_tokens > pf_work_q_cap_ ||
+        prefill_kv_len > prefill_cap_kv_len_ ||
         !q_idx_tile_dev || !prefill_k_dev || !prefill_v_dev || !dst_mask_dev) {
-        last_error_ = "OasisQsaMultiSlotPool::prefill_tile_prepare_f32: invalid arguments";
+        last_error_ = "OasisQsaMultiSlotPool::prefill_tile_prepare_f32: invalid arguments or prefill scratch not sized";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    const int32_t MP = cfg_.max_pools();
+    const int32_t tile_start_pos = start_pos + tile_offset;
+    const int32_t max_vis = (tile_start_pos + tile_tokens) / cfg_.kpool;
+    const int32_t prior_pools = (start_pos > 0) ? (start_pos / cfg_.kpool) : 0;
+    const bool    direct_map  = (prior_pools <= pf_p_cap_);
+    const int32_t eff_p_cap   = direct_map ? prior_pools : pf_p_cap_;
+    const int32_t base_chunk  = (start_pos > 0) ? (eff_p_cap * cfg_.kpool + cfg_.kpool) : 0;
+    if (prefill_kv_len < base_chunk + n_tokens) {
+        last_error_ = "OasisQsaMultiSlotPool::prefill_tile_prepare_f32: prefill_kv_len too small for chunk";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (!direct_map && static_cast<int64_t>(tile_tokens) * cfg_.n_top_pool() > pf_p_cap_) {
+        last_error_ = "OasisQsaMultiSlotPool::prefill_tile_prepare_f32: CLOCK mode requires tile_tokens * n_top_pool <= pf_p_cap_";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
 
@@ -16084,13 +16187,6 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
 
     SlotState& slot = slots_[static_cast<size_t>(slot_id)];
     LayerSlotState& st = slot.layers[static_cast<size_t>(layer)];
-    const int32_t MP = cfg_.max_pools();
-    const int32_t tile_start_pos = start_pos + tile_offset;
-    const int32_t max_vis = (tile_start_pos + tile_tokens) / cfg_.kpool;
-    const int32_t prior_pools = (start_pos > 0) ? (start_pos / cfg_.kpool) : 0;
-    const bool    direct_map  = (prior_pools <= pf_p_cap_);
-    const int32_t eff_p_cap   = direct_map ? prior_pools : pf_p_cap_;
-    const int32_t base_chunk  = (start_pos > 0) ? (eff_p_cap * cfg_.kpool + cfg_.kpool) : 0;
 
     // 1. Score tile_tokens queries against d_idx_pooled[0..max_vis-1]
     //    Skip scoring completely when max_vis <= n_top_pool (e.g. chunk 0: all visible pools are selected!)
@@ -16104,7 +16200,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
                             static_cast<unsigned int>((tile_tokens + 31) / 32));
             qsa_score_pools_tile_wmma_kernel<<<grid, 256, smem, main_stream>>>(
                 q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
-                d_scores_scratch_, tile_start_pos, tile_tokens,
+                d_pf_scores_scratch_, tile_start_pos, tile_tokens,
                 cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
             );
         } else
@@ -16116,13 +16212,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
                                 static_cast<size_t>(8)  * cfg_.head_dim_idx * sizeof(float);
             qsa_score_pools_tile_kernel<<<grid, 256, smem, main_stream>>>(
                 q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
-                d_scores_scratch_, tile_start_pos, tile_tokens,
+                d_pf_scores_scratch_, tile_start_pos, tile_tokens,
                 cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
             );
         } else {
             qsa_score_pools_vec_kernel<<<dim3(256u, static_cast<unsigned int>(tile_tokens)), 256, 0, main_stream>>>(
                 q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
-                d_scores_scratch_, nullptr, tile_start_pos + tile_tokens,
+                d_pf_scores_scratch_, nullptr, tile_start_pos + tile_tokens,
                 0, tile_tokens, cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP, true
             );
         }
@@ -16130,13 +16226,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
 
     // 2. Exact 3-pass radix Top-K for all tile_tokens queries
     qsa_radix_topk_kernel<<<static_cast<unsigned int>(tile_tokens), 512, 0, main_stream>>>(
-        d_scores_scratch_, d_topk_scratch_,
+        d_pf_scores_scratch_, d_pf_topk_scratch_,
         nullptr, tile_start_pos, tile_tokens, cfg_.kpool, MP, cfg_.n_top_pool(), true
     );
 
     // 3. Plan hits/misses in the 1-layer prefill page cache (direct 1-to-1 up to pf_p_cap_, CLOCK above!)
     qsa_prefill_tile_plan_kernel<<<1, 512, 0, main_stream>>>(
-        d_topk_scratch_, tile_tokens, cfg_.n_top_pool(), prior_pools, eff_p_cap, MP,
+        d_pf_topk_scratch_, tile_tokens, cfg_.n_top_pool(), prior_pools, eff_p_cap, MP,
         d_pf_slot_to_pool_, d_pf_pool_to_slot_, d_pf_pool_gen_,
         d_pf_slot_ref_, d_pf_slot_epoch_, d_pf_clock_hand_, d_pf_cur_epoch_, d_pf_gen_,
         d_miss_pools_, d_miss_slots_, d_miss_count_,
@@ -16157,7 +16253,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
     // 5. Build compact FP16 tile mask [tile_tokens, prefill_kv_len]
     qsa_prefill_tile_mask_kernel<<<static_cast<unsigned int>(tile_tokens), 256, 0, main_stream>>>(
         reinterpret_cast<__half*>(dst_mask_dev),
-        d_topk_scratch_, d_pf_pool_to_slot_, d_pf_pool_gen_, d_pf_gen_,
+        d_pf_topk_scratch_, d_pf_pool_to_slot_, d_pf_pool_gen_, d_pf_gen_,
         start_pos, tile_offset, tile_tokens, prefill_kv_len, base_chunk,
         cfg_.kpool, cfg_.n_top_pool(), eff_p_cap
     );
@@ -16209,8 +16305,10 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_commit_f32(
         const int32_t base_chunk  = (start_pos > 0) ? (eff_p_cap * cfg_.kpool + cfg_.kpool) : 0;
 
         qsa_warm_clock_bind_kernel<<<1, 256, 0, main_stream>>>(
-            d_pf_last_topk_, st.d_slot_to_pool, st.d_pool_to_slot, st.d_slot_ref, st.d_slot_epoch,
-            st.d_clock_hand, st.d_cur_epoch, WP, ntp, MP
+            d_pf_last_topk_, d_pf_pool_to_slot_, d_pf_pool_gen_, d_pf_gen_,
+            st.d_slot_to_pool, st.d_pool_to_slot, st.d_slot_ref, st.d_slot_epoch,
+            st.d_clock_hand, st.d_cur_epoch,
+            start_pos, base_chunk, prefill_kv_len, WP, eff_p_cap, cfg_.kpool, ntp, MP
         );
         dim3 grid(static_cast<unsigned int>(std::min(ntp, WP)), static_cast<unsigned int>(cfg_.n_head_kv));
         if (cfg_.kv_dtype == OasisGgmlDType::BF16) {
@@ -16263,8 +16361,20 @@ OasisGgmlStatus OasisQsaMultiSlotPool::record_main_stream_done(cudaStream_t main
     if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa record_main_done)");
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(main_stream, &cap_status) == cudaSuccess &&
+        cap_status == cudaStreamCaptureStatusActive) {
+        return OasisGgmlStatus::OK;
+    }
     for (auto& slot : slots_) {
         if (!slot.allocated) continue;
+#if OASIS_HIP
+        if (slot.main_done_recorded) {
+            cudaError_t se = cudaEventSynchronize(slot.main_done_event);
+            if (se != cudaSuccess) return set_cuda_error(se, "cudaEventSynchronize(qsa main_done before re-record)");
+            slot.main_done_recorded = false;
+        }
+#endif
         cudaError_t err = cudaEventRecord(slot.main_done_event, main_stream);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(qsa main_done_event)");
         slot.main_done_recorded = true;

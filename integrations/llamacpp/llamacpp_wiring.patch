@@ -8753,7 +8753,7 @@ diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
 index 3866d59..01a0231 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
-@@ -39,16 +39,21 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+@@ -39,16 +39,22 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                              /* layer filters */
      const layer_filter_cb & filter_attn,
      const layer_filter_cb & filter_recr,
@@ -8773,12 +8773,13 @@ index 3866d59..01a0231 100644
 -    mem_idx(filter_idx == nullptr ? nullptr : [&] {
 +    mem_idx((filter_idx == nullptr ||
 +             (oasiskv.enabled && model.hparams.indexer_kpool > 1 &&
-+              model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool_select_tail))
++              model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool_select_tail &&
++              model.hparams.indexer_head_size > 0))
 +            ? nullptr : [&] {
          // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
          std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
          // a k-pool indexer caches its per-token rows and the pooled key side by side
-@@ -79,34 +84,52 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
+@@ -79,34 +85,52 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
          // follow the recurrent pattern for creating the ubatch splits
          std::vector<llama_ubatch> ubatches;
  
@@ -8852,7 +8853,7 @@ index 3866d59..01a0231 100644
          }
  
          // prepare the recurrent batches first
-@@ -181,6 +204,9 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
+@@ -181,6 +205,9 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
  }
  
  bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -8862,7 +8863,7 @@ index 3866d59..01a0231 100644
      // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
      if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
          return false;
-@@ -252,6 +278,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
+@@ -252,6 +279,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
  }
  
  void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -8873,7 +8874,7 @@ index 3866d59..01a0231 100644
      llama_memory_hybrid::state_write(io, seq_id, flags);
  
      // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
-@@ -261,6 +291,10 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
+@@ -261,6 +292,10 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
  }
  
  void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -8884,7 +8885,7 @@ index 3866d59..01a0231 100644
      // note: repeats llama_memory_hybrid::state_read
      // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
  
-@@ -550,14 +584,16 @@ bool llama_memory_hybrid_idx_context::next() {
+@@ -550,14 +585,16 @@ bool llama_memory_hybrid_idx_context::next() {
  }
  
  bool llama_memory_hybrid_idx_context::apply() {
@@ -8905,7 +8906,7 @@ index 3866d59..01a0231 100644
          mem->kpool_layout_update();
          if (!kpool_st) {
              kpool_st = std::make_unique<kpool_state>();
-@@ -566,7 +602,7 @@ bool llama_memory_hybrid_idx_context::apply() {
+@@ -566,7 +603,7 @@ bool llama_memory_hybrid_idx_context::apply() {
          i_kpool  = i_cur;
      }
  

@@ -1197,14 +1197,15 @@ private:
 //     exact FP32 pooling, zero dequantization loss on open tail or MTP boundary
 //     rollbacks, plus pinned host backup for arbitrary-distance suffix `seq_rm`.
 //   - Reuses model's own `index_k_norm` + `build_rope(new_pool_pos)` on GPU so
-//     IMRoPE/M-RoPE is 100% bit-exact for text and multimodal inputs.
+//     IMRoPE/M-RoPE is 100% bit-exact for text inputs.
 //   - Stateful GPU CLOCK hot slab (`W_pages = max(resident/kpool, 2*n_top_pool)`)
 //     with miss-only UVA host INT8 / WHT-INT4 gather and fused causal indexer
 //     scoring + exact 3-pass radix Top-K: 100% CUDA-graph-capturable for K=1
 //     decode and K=2..32 MTP verify.
 //   - Tier-2 Block-Union Sparse Prefill with a shared 1-layer stateful page cache
-//     (`P_cap >= Q_TILE * n_top_pool`, mathematically overflow-free) feeding
-//     unmodified `ggml_flash_attn_ext` with `n_kv_max = n_sel`.
+//     (direct 1-to-1 up to `P_cap` with `q_tile <= 128`, CLOCK above with
+//     `q_tile * n_top_pool <= P_cap`, overflow-free) feeding unmodified
+//     `ggml_flash_attn_ext` with `n_kv_max = n_sel`.
 // ============================================================================
 struct OasisQsaConfig {
     int32_t n_full_layers   = 10;      // QSA attention layers only (GDN layers stay native)
@@ -1567,16 +1568,24 @@ private:
     std::vector<int32_t*> d_layer_new_pool_ids_;
 
     // Shared 1-layer scoring / top-k / miss-list / pool-io work scratch
-    float*   d_scores_scratch_   = nullptr;  // [work_q_cap_, max_pools]
-    int32_t* d_topk_scratch_     = nullptr;  // [work_q_cap_, n_top_pool]
+    // Decode/verify scratch (`d_scores_scratch_`, `d_topk_scratch_`, `d_miss_*`, `d_layer_new_pool_ids_`)
+    // is pre-sized in init() so single-slot captured CUDA graphs never reference reallocated buffers.
+    float*   d_scores_scratch_   = nullptr;  // [work_q_cap_, max_pools] (decode / verify)
+    int32_t* d_topk_scratch_     = nullptr;  // [work_q_cap_, n_top_pool] (decode / verify)
     int32_t* d_miss_pools_       = nullptr;  // [work_miss_cap_]
     int32_t* d_miss_slots_       = nullptr;  // [work_miss_cap_]
     int32_t* d_miss_count_       = nullptr;  // [1]
-    float*   d_pooled_raw_buf_   = nullptr;  // [work_new_cap_, D_idx]
-    int32_t* d_new_pool_pos_buf_ = nullptr;  // [n_pos_per_embd * work_new_cap_]
+    float*   d_pooled_raw_buf_   = nullptr;  // [pool_io_cap_, D_idx] (external ggml tensor backing)
+    int32_t* d_new_pool_pos_buf_ = nullptr;  // [n_pos_per_embd * pool_io_cap_] (external ggml tensor backing)
     int32_t  work_q_cap_         = 0;
-    int32_t  work_new_cap_       = 0;
+    int32_t  work_new_cap_       = 0;        // fixed to cfg_.max_pools() for d_layer_new_pool_ids_
+    int32_t  pool_io_cap_        = 0;
     int32_t  work_miss_cap_      = 0;
+
+    // Dedicated eager prefill scoring / top-k scratch (never referenced by captured decode/verify graphs)
+    float*   d_pf_scores_scratch_ = nullptr; // [pf_work_q_cap_, max_pools]
+    int32_t* d_pf_topk_scratch_   = nullptr; // [pf_work_q_cap_, n_top_pool]
+    int32_t  pf_work_q_cap_       = 0;
 
     // Shared 1-layer decode gather scratch (non-contiguous multi-slot decode)
     void*  decode_gather_k_    = nullptr;
