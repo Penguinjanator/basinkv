@@ -1186,4 +1186,441 @@ private:
     std::string last_error_;
 };
 
+// ============================================================================
+// OasisQsaConfig & OasisQsaMultiSlotPool — Native QSA-Guided BasinKV (Path 2b)
+// ============================================================================
+// Purpose-built for k-pool Query-Sparse Attention (Qwen4 / LLM_ARCH_QWEN4EXP):
+//   - Compact contiguous GPU pooled-only indexer cache (`F16 [max_pools, D_idx]`):
+//     64 B/tok/L (8x smaller than stock `mem_idx`), zero `gather_pooled`, zero
+//     O(n_pool) CPU `set_input_kpool` loop.
+//   - 64-token GPU FP32 raw-key + I32 M-RoPE-pos + FP16/BF16 KV recent-tail ring:
+//     exact FP32 pooling, zero dequantization loss on open tail or MTP boundary
+//     rollbacks, plus pinned host backup for arbitrary-distance suffix `seq_rm`.
+//   - Reuses model's own `index_k_norm` + `build_rope(new_pool_pos)` on GPU so
+//     IMRoPE/M-RoPE is 100% bit-exact for text and multimodal inputs.
+//   - Stateful GPU CLOCK hot slab (`W_pages = max(resident/kpool, 2*n_top_pool)`)
+//     with miss-only UVA host INT8 / WHT-INT4 gather and fused causal indexer
+//     scoring + exact 3-pass radix Top-K: 100% CUDA-graph-capturable for K=1
+//     decode and K=2..32 MTP verify.
+//   - Tier-2 Block-Union Sparse Prefill with a shared 1-layer stateful page cache
+//     (`P_cap >= Q_TILE * n_top_pool`, mathematically overflow-free) feeding
+//     unmodified `ggml_flash_attn_ext` with `n_kv_max = n_sel`.
+// ============================================================================
+struct OasisQsaConfig {
+    int32_t n_full_layers   = 10;      // QSA attention layers only (GDN layers stay native)
+    int32_t n_head_q        = 16;      // Query heads H_q
+    int32_t n_head_kv       = 2;       // KV heads H_kv
+    int32_t head_dim        = 256;     // Attention head dim D
+    int32_t max_seq_len     = 262144;  // Maximum logical sequence length (tokens)
+    int32_t kpool           = 4;       // Tokens per QSA pool (compress_ratio, [2..16])
+    int32_t n_head_idx      = 4;       // Indexer query heads H_idx ([1..64])
+    int32_t head_dim_idx    = 128;     // Indexer head dim D_idx (multiple of 32 in [32..256])
+    int32_t top_k_tokens    = 2048;    // QSA token budget (divisible by kpool -> n_top_pool = 512)
+    int32_t n_pos_per_embd  = 4;       // M-RoPE planes (4 for qwen4exp, 1 for 1D RoPE)
+    int32_t resident_tokens = 4096;    // Target CLOCK hot-slab tokens (auto-raised to >= 2*top_k_tokens)
+    OasisHostQuantMode host_quant = OasisHostQuantMode::INT8;
+    OasisGgmlDType     kv_dtype   = OasisGgmlDType::F16;
+    uint64_t           wht_seed   = 2026ULL;
+    int32_t            device_id  = 0;
+    int32_t            prefill_p_cap_override = 0;  // 0 = auto (16384 pages = 64K tokens); >0 overrides for tests
+
+    static constexpr int32_t kRecentTailRing = 64;  // FP16/BF16 KV + FP32 raw idx ring (covers K<=32 MTP rollback)
+
+    int32_t n_top_pool() const noexcept {
+        return (kpool > 0) ? (top_k_tokens / kpool) : 0;
+    }
+    int32_t n_sel_tokens() const noexcept {
+        return (kpool > 0) ? (n_top_pool() * kpool + (kpool - 1)) : 0;
+    }
+    int32_t hot_pages() const noexcept {
+        if (kpool <= 0) return 0;
+        const int32_t min_pages = std::max<int32_t>(512, 2 * n_top_pool());
+        const int32_t req_pages = (resident_tokens > 0) ? ((resident_tokens + kpool - 1) / kpool) : min_pages;
+        return std::max<int32_t>(req_pages, min_pages);
+    }
+    int32_t hot_kv_len() const noexcept {
+        if (kpool <= 0) return 0;
+        const int32_t raw = hot_pages() * kpool + kpool;
+        return ((raw + 31) / 32) * 32;  // 32-token aligned for FlashAttention; >= 4128 when hot_pages=1024,kpool=4
+    }
+    int32_t max_pools() const noexcept {
+        if (kpool <= 0 || max_seq_len <= 0) return 0;
+        return max_seq_len / kpool;
+    }
+    int32_t host_kv_dim() const noexcept {
+        return (host_quant == OasisHostQuantMode::WHT_INT4) ? (head_dim / 2) : head_dim;
+    }
+    int64_t hot_slab_elems() const noexcept {
+        return static_cast<int64_t>(n_head_kv) * hot_kv_len() * head_dim;
+    }
+    int64_t hot_slab_bytes() const noexcept {
+        return hot_slab_elems() * 2;
+    }
+    int32_t prefill_q_tile() const noexcept {
+        const int32_t ntp = std::max<int32_t>(1, n_top_pool());
+        const int32_t target_pages = (prefill_p_cap_override > 0) ? prefill_p_cap_override : 16384;
+        int32_t qt = target_pages / ntp;
+        if (qt >= 8) {
+            qt = (qt / 8) * 8;  // exact multiple of FA sparse ncols1=8
+        }
+        if (qt < 1) qt = 1;
+        if (qt > 64) qt = 64;
+        return qt;
+    }
+    int32_t prefill_cache_pages() const noexcept {
+        const int32_t target_pages = (prefill_p_cap_override > 0) ? prefill_p_cap_override : 16384;
+        return std::max<int32_t>(target_pages, prefill_q_tile() * n_top_pool());
+    }
+};
+
+class OasisQsaMultiSlotPool {
+public:
+    static constexpr int32_t kMaxSlots        = 256;
+    static constexpr int32_t kMaxVerifyTokens = 32;
+
+    OasisQsaMultiSlotPool();
+    ~OasisQsaMultiSlotPool();
+
+    OasisQsaMultiSlotPool(const OasisQsaMultiSlotPool&) = delete;
+    OasisQsaMultiSlotPool& operator=(const OasisQsaMultiSlotPool&) = delete;
+
+    OasisGgmlStatus init(const OasisQsaConfig& cfg, int32_t n_slots);
+    void destroy();
+
+    // Lifecycle & mutations
+    OasisGgmlStatus reset_all(cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus reset_slot(int32_t slot_id, cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus truncate_slot(int32_t slot_id, int32_t new_seq_len, cudaStream_t main_stream = nullptr);
+    OasisGgmlStatus truncate_slot_fast_async(
+        int32_t slot_id,
+        int32_t new_seq_len,
+        int32_t expected_old_seq_len = -1
+    );
+    OasisGgmlStatus copy_slot(
+        int32_t src_slot,
+        int32_t dst_slot,
+        int32_t max_copy_len = -1,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Zero-copy stacked hot-slab view (`ne = [D, hot_kv_len, H_kv, n_slots]`, `mask_ne = [hot_kv_len, 1, 1, n_slots]`)
+    OasisGgmlStatus get_hot_kv_ptrs(int32_t layer, OasisGgmlHotKvView* out_view) const;
+
+    // Shared 1-layer decode gather scratch (for non-contiguous multi-slot decode)
+    OasisGgmlStatus ensure_decode_gather(
+        void** out_k,
+        void** out_v,
+        void** out_mask,
+        size_t* out_kv_bytes,
+        size_t* out_mask_bytes
+    );
+
+    // Shared 1-layer verify scratch (`[D, verify_kv_len, H_kv, n_batch_slots]`)
+    OasisGgmlStatus ensure_verify_scratch(
+        int32_t n_batch_slots,
+        int32_t verify_tokens_per_seq,
+        void** out_k,
+        void** out_v,
+        void** out_mask,
+        size_t* out_kv_bytes,
+        size_t* out_mask_bytes,
+        int32_t* out_kv_len
+    );
+    void release_verify_scratch(cudaStream_t stream = nullptr);
+
+    // Shared 1-layer GPU scratch for QSA_POOL_RAW_MEAN outputs (pooled_raw [D_idx, n_new_cap] & new_pool_pos [n_pos_planes * n_new_cap])
+    OasisGgmlStatus ensure_pool_io_scratch(
+        int32_t min_new_cap,
+        void** out_pooled_raw,
+        void** out_new_pool_pos,
+        size_t* out_raw_bytes,
+        size_t* out_pos_bytes,
+        int32_t* out_cap_new
+    );
+
+    // Shared 1-layer Tier-2 block-union sparse prefill page cache + mask
+    OasisGgmlStatus ensure_prefill_scratch(
+        int32_t n_tokens,
+        int32_t q_tile,
+        void** out_k,
+        void** out_v,
+        void** out_mask,
+        size_t* out_kv_bytes,
+        size_t* out_mask_bytes,
+        int32_t* out_kv_len,
+        int32_t* out_p_cap
+    );
+    void release_prefill_scratch(cudaStream_t stream = nullptr);
+
+    // Stage 1: Append k_raw + inp_pos to recent-tail ring & host backup, emit raw means & member-0 M-RoPE pos
+    OasisGgmlStatus pool_raw_mean_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        const int32_t* start_positions,
+        int32_t b_seq,
+        int32_t k_per_seq,
+        int32_t n_new_cap,
+        bool is_graph,
+        const float* k_raw_dev,
+        const int32_t* inp_pos_dev,
+        float* out_pooled_raw_dev,
+        int32_t* out_new_pool_pos_dev,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Stage 2a: Decode (K=1 per slot) — scatter pooled_new, append KV, causal score + radix Top-K + CLOCK miss-fill + mask
+    OasisGgmlStatus decode_prepare_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        const int32_t* positions,
+        int32_t b_dec,
+        int32_t n_new_cap,
+        bool is_graph,
+        const float* pooled_new_dev,
+        const float* q_idx_dev,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        void* gather_k,
+        void* gather_v,
+        void* gather_mask,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Stage 2b: MTP Verify (K=2..32 per slot) — scatter pooled_new, append K KV, score + Top-K + exact union + warm CLOCK + mask
+    OasisGgmlStatus verify_prepare_f32(
+        int32_t layer,
+        const int32_t* slot_ids,
+        const int32_t* start_positions,
+        int32_t b_seq,
+        int32_t k_per_seq,
+        int32_t n_new_cap,
+        int32_t verify_kv_len,
+        bool causal,
+        bool is_graph,
+        const float* pooled_new_dev,
+        const float* q_idx_dev,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        void* dst_k_dev,
+        void* dst_v_dev,
+        void* dst_mask_dev,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Stage 2c: Tier-2 Block-Union Sparse Prefill (single slot, n_tokens >= 1)
+    OasisGgmlStatus prefill_setup_f32(
+        int32_t slot_id,
+        int32_t layer,
+        int32_t start_pos,
+        int32_t n_tokens,
+        int32_t n_new_cap,
+        int32_t prefill_kv_len,
+        const float* pooled_new_dev,
+        const float* k_cur_dev,
+        const float* v_cur_dev,
+        void* dst_k_dev,
+        void* dst_v_dev,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus prefill_tile_prepare_f32(
+        int32_t slot_id,
+        int32_t layer,
+        int32_t start_pos,
+        int32_t n_tokens,
+        int32_t tile_offset,
+        int32_t tile_tokens,
+        int32_t prefill_kv_len,
+        bool is_last_tile,
+        bool is_final_prefill_chunk,
+        const float* q_idx_tile_dev,
+        void* prefill_k_dev,
+        void* prefill_v_dev,
+        void* dst_mask_dev,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus prefill_commit_f32(
+        int32_t slot_id,
+        int32_t layer,
+        int32_t start_pos,
+        int32_t n_tokens,
+        int32_t prefill_kv_len,
+        bool is_final_prefill_chunk,
+        const void* prefill_k_dev,
+        const void* prefill_v_dev,
+        cudaStream_t main_stream = nullptr
+    );
+
+    // Synchronization & CUDA-graph hooks
+    OasisGgmlStatus join_all_pending_to_stream(cudaStream_t main_stream);
+    OasisGgmlStatus record_main_stream_done(cudaStream_t main_stream);
+    void mark_device_state_dirty(int32_t max_delta_tokens = -1) noexcept;
+    OasisGgmlStatus sync_background();
+    bool has_pending_mutation() const noexcept;
+    bool has_pending_mutation_slot(int32_t slot_id) const noexcept;
+
+    // Inspection / telemetry helpers (for unit tests & diagnostics)
+    int32_t logical_seq_len(int32_t slot_id, int32_t layer = 0);
+    uint64_t cumulative_hits(int32_t slot_id, int32_t layer) const;
+    uint64_t cumulative_misses(int32_t slot_id, int32_t layer) const;
+
+    bool is_initialized() const noexcept { return initialized_; }
+    bool is_using_uva() const noexcept { return use_uva_; }
+    int32_t n_slots() const noexcept { return n_slots_; }
+    const OasisQsaConfig& config() const noexcept { return cfg_; }
+    const std::string& last_error() const noexcept { return last_error_; }
+
+    static OasisGgmlMemoryFootprint estimate_memory_footprint(
+        const OasisQsaConfig& cfg,
+        int32_t n_slots
+    ) noexcept;
+
+private:
+    struct LayerSlotState {
+        // Non-owning slice pointers into stacked_hot_k/v/mask
+        void* hot_k    = nullptr;
+        void* hot_v    = nullptr;
+        void* hot_mask = nullptr;
+
+        // Compact contiguous GPU pooled indexer keys: __half [max_pools, D_idx]
+        void* d_idx_pooled = nullptr;
+
+        // 64-token GPU recent-tail rings (zero dequant loss on open tail & MTP rollback)
+        float*   d_idx_raw_ring     = nullptr;  // [R_raw, D_idx]
+        int32_t* d_idx_raw_pos_ring = nullptr;  // [R_raw, 4]
+        void*    d_kv_tail_ring_k   = nullptr;  // HOT_T [H_kv, R_raw, D]
+        void*    d_kv_tail_ring_v   = nullptr;  // HOT_T [H_kv, R_raw, D]
+
+        // GPU CLOCK hot-slab metadata
+        int32_t*  d_seq_len      = nullptr;  // [1]
+        int32_t*  d_ring_lo      = nullptr;  // [1] valid GPU ring lower bound: [d_ring_lo, d_seq_len)
+        int32_t*  d_slot_to_pool = nullptr;  // [W_pages]
+        int32_t*  d_pool_to_slot = nullptr;  // [max_pools]
+        uint8_t*  d_slot_ref     = nullptr;  // [W_pages]
+        uint32_t* d_slot_epoch   = nullptr;  // [W_pages]
+        int32_t*  d_clock_hand   = nullptr;  // [1]
+        uint32_t* d_cur_epoch    = nullptr;  // [1]
+        uint64_t* d_hit_counter  = nullptr;  // [1]
+        uint64_t* d_miss_counter = nullptr;  // [1]
+
+        // Pinned UVA host archive (INT8 or WHT-INT4 KV + FP16 raw indexer keys)
+        int8_t* host_k_i8        = nullptr;  // [H_kv, max_seq_len, host_kv_dim]
+        int8_t* host_v_i8        = nullptr;
+        float*  host_k_scale     = nullptr;  // [H_kv, max_seq_len]
+        float*  host_v_scale     = nullptr;
+        void*   host_idx_raw_f16 = nullptr;  // __half [max_seq_len, D_idx]
+        int8_t* dev_host_k_i8    = nullptr;
+        int8_t* dev_host_v_i8    = nullptr;
+        float*  dev_host_k_scale = nullptr;
+        float*  dev_host_v_scale = nullptr;
+        void*   dev_host_idx_raw_f16 = nullptr;
+
+        int32_t seq_len            = 0;
+        bool    device_state_dirty = false;
+    };
+
+    struct SlotState {
+        bool allocated = false;
+        std::vector<LayerSlotState> layers;
+
+        // Shared across layers within a slot: M-RoPE 4-int32 pos backup on pinned host
+        int32_t* host_idx_raw_pos     = nullptr;  // [max_seq_len, 4]
+        int32_t* dev_host_idx_raw_pos = nullptr;
+
+        // Async fast-rollback state (mirrors OasisGgmlPool API v10 multi-stream safety)
+        cudaStream_t mut_stream         = nullptr;
+        cudaEvent_t  mut_done_event     = nullptr;
+        cudaEvent_t  main_done_event    = nullptr;
+        bool         mut_pending        = false;
+        bool         main_done_recorded = false;
+        cudaStream_t mut_joined_stream  = nullptr;
+        bool         mut_joined_valid   = false;
+        bool         len_bound_valid    = true;
+        int32_t      max_device_seq_len = 0;
+        int32_t      ring_lo_bound      = 0;     // conservative host upper bound on d_ring_lo for fast rollback safety
+    };
+
+    OasisGgmlStatus set_cuda_error(int cuda_err, const char* context);
+    OasisGgmlStatus validate_slot(int32_t slot_id) const;
+    OasisGgmlStatus ensure_slot_allocated(int32_t slot_id, cudaStream_t stream);
+    OasisGgmlStatus wait_slot_mutation_ready(int32_t slot_id, cudaStream_t stream);
+    OasisGgmlStatus sync_slot_host(int32_t slot_id);
+    OasisGgmlStatus record_slot_main_done(int32_t slot_id, cudaStream_t stream);
+    OasisGgmlStatus ensure_work_scratch(int32_t min_q_batch, int32_t min_new_cap);
+    OasisGgmlStatus sync_slot_seq_len_from_device(int32_t slot_id);
+    void free_slot(int32_t slot_id);
+
+    OasisQsaConfig cfg_{};
+    int32_t n_slots_     = 0;
+    int32_t cc_major_    = 0;
+    bool    initialized_ = false;
+    bool    use_uva_     = false;
+
+    // Deterministic WHT signs for WHT-INT4 host KV compression (length D)
+    float* d_wht_signs_ = nullptr;
+
+    // Stacked per-layer GPU hot slabs: [n_slots, H_kv, hot_kv_len, D] & [n_slots, hot_kv_len]
+    std::vector<void*> stacked_hot_k_;
+    std::vector<void*> stacked_hot_v_;
+    std::vector<void*> stacked_hot_mask_;
+
+    // Per-layer device new-pool IDs scratch: [n_full_layers][work_new_cap_]
+    std::vector<int32_t*> d_layer_new_pool_ids_;
+
+    // Shared 1-layer scoring / top-k / miss-list / pool-io work scratch
+    float*   d_scores_scratch_   = nullptr;  // [work_q_cap_, max_pools]
+    int32_t* d_topk_scratch_     = nullptr;  // [work_q_cap_, n_top_pool]
+    int32_t* d_miss_pools_       = nullptr;  // [work_miss_cap_]
+    int32_t* d_miss_slots_       = nullptr;  // [work_miss_cap_]
+    int32_t* d_miss_count_       = nullptr;  // [1]
+    float*   d_pooled_raw_buf_   = nullptr;  // [work_new_cap_, D_idx]
+    int32_t* d_new_pool_pos_buf_ = nullptr;  // [n_pos_per_embd * work_new_cap_]
+    int32_t  work_q_cap_         = 0;
+    int32_t  work_new_cap_       = 0;
+    int32_t  work_miss_cap_      = 0;
+
+    // Shared 1-layer decode gather scratch (non-contiguous multi-slot decode)
+    void*  decode_gather_k_    = nullptr;
+    void*  decode_gather_v_    = nullptr;
+    void*  decode_gather_mask_ = nullptr;
+
+    // Shared 1-layer verify scratch
+    void*     verify_k_             = nullptr;
+    void*     verify_v_             = nullptr;
+    void*     verify_mask_          = nullptr;
+    int32_t*  d_verify_union_pools_ = nullptr;  // [verify_cap_slots_, verify_cap_v_pages_]
+    int32_t*  d_verify_union_count_ = nullptr;  // [verify_cap_slots_]
+    uint32_t* d_verify_pool_epoch_  = nullptr;  // [verify_cap_slots_, max_pools]
+    int32_t*  d_verify_pool_u_      = nullptr;  // [verify_cap_slots_, max_pools]
+    uint32_t* d_verify_cur_epoch_   = nullptr;  // [verify_cap_slots_]
+    size_t    verify_kv_bytes_      = 0;
+    size_t    verify_mask_bytes_    = 0;
+    int32_t   verify_cap_kv_len_    = 0;
+    int32_t   verify_cap_v_pages_   = 0;
+    int32_t   verify_cap_k_         = 0;
+    int32_t   verify_cap_slots_     = 0;
+
+    // Shared 1-layer Tier-2 block-union sparse prefill page cache + mask
+    void*     prefill_k_           = nullptr;
+    void*     prefill_v_           = nullptr;
+    void*     prefill_mask_        = nullptr;
+    int32_t*  d_pf_slot_to_pool_   = nullptr;  // [pf_p_cap_]
+    int32_t*  d_pf_pool_to_slot_   = nullptr;  // [max_pools]
+    uint32_t* d_pf_pool_gen_       = nullptr;  // [max_pools]
+    uint8_t*  d_pf_slot_ref_       = nullptr;  // [pf_p_cap_]
+    uint32_t* d_pf_slot_epoch_     = nullptr;  // [pf_p_cap_]
+    int32_t*  d_pf_clock_hand_     = nullptr;  // [1]
+    uint32_t* d_pf_cur_epoch_      = nullptr;  // [1]
+    uint32_t* d_pf_gen_            = nullptr;  // [1]
+    int32_t*  d_pf_last_topk_      = nullptr;  // [n_top_pool]
+    size_t    prefill_kv_bytes_    = 0;
+    size_t    prefill_mask_bytes_  = 0;
+    int32_t   prefill_cap_kv_len_  = 0;
+    int32_t   prefill_cap_tokens_  = 0;
+    int32_t   prefill_cap_q_tile_  = 0;
+    int32_t   pf_p_cap_            = 0;
+
+    std::vector<SlotState> slots_;
+    std::string last_error_;
+};
+
 }  // namespace oasiskv

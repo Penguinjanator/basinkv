@@ -5554,6 +5554,574 @@ void test_mtp_graphed_verify_and_fast_rollback() {
     std::printf("PASS\n");
 }
 
+// ============================================================================
+// Test 20: Native QSA-Guided BasinKV (Path 2b) — Pooling, Tiled Prefill,
+//          CLOCK Decode (CUDA Graph), MTP Verify (CUDA Graph), Fast & Large
+//          Rollback, INT8 & WHT-INT4, and Multi-Slot Copy
+// ============================================================================
+static void test_native_qsa_path2b() {
+    std::printf("[Test 20] Native QSA-Guided BasinKV (Path 2b: Prefill, CLOCK Decode, Graphed MTP Verify, Rollback)... ");
+    std::fflush(stdout);
+
+    auto run_qsa_suite = [](OasisHostQuantMode hq, const char* tag) {
+        OasisQsaConfig cfg{};
+        cfg.n_full_layers   = 2;
+        cfg.n_head_q        = 8;
+        cfg.n_head_kv       = 2;
+        cfg.head_dim        = 64;   // supported by both INT8 and WHT-INT4
+        cfg.max_seq_len     = 8192;
+        cfg.kpool           = 4;
+        cfg.n_head_idx      = 4;
+        cfg.head_dim_idx    = 128;
+        cfg.top_k_tokens    = 64;   // n_top_pool = 16 (forces real radix Top-K when pools > 16!)
+        cfg.n_pos_per_embd  = 4;    // M-RoPE 4-plane positions
+        cfg.resident_tokens = 256;  // auto-raised to >= 512 pages
+        cfg.host_quant      = hq;
+        cfg.kv_dtype        = OasisGgmlDType::F16;
+        cfg.device_id       = 0;
+        // Exercise BOTH prefill paths: direct-map (INT8, p_cap=16384) and CLOCK eviction (WHT_INT4, p_cap=32 < 51 prior pools)
+        cfg.prefill_p_cap_override = (hq == OasisHostQuantMode::WHT_INT4) ? 32 : 0;
+
+        const int32_t kpool   = cfg.kpool;
+        const int32_t H_kv    = cfg.n_head_kv;
+        const int32_t D       = cfg.head_dim;
+        const int32_t H_idx   = cfg.n_head_idx;
+        const int32_t D_idx   = cfg.head_dim_idx;
+        const int32_t ntp     = cfg.n_top_pool();
+        const int32_t n_planes = cfg.n_pos_per_embd;
+
+        OasisQsaMultiSlotPool pool;
+        CHECK_OK(pool.init(cfg, 2));
+
+        // Deterministic synthetic sequence (320 tokens = 80 pools > ntp=16)
+        const int32_t N_TOT = 320;
+        std::mt19937 rng(hq == OasisHostQuantMode::WHT_INT4 ? 4242 : 1337);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+        std::vector<float> h_k_raw(static_cast<size_t>(N_TOT) * D_idx);
+        std::vector<float> h_q_idx(static_cast<size_t>(N_TOT) * H_idx * D_idx);
+        std::vector<float> h_k_kv(static_cast<size_t>(N_TOT) * H_kv * D);
+        std::vector<float> h_v_kv(static_cast<size_t>(N_TOT) * H_kv * D);
+        std::vector<int32_t> h_pos4(static_cast<size_t>(N_TOT) * 4);
+        for (float& x : h_k_raw) x = dist(rng);
+        for (float& x : h_q_idx) x = dist(rng);
+        for (float& x : h_k_kv)  x = dist(rng);
+        for (float& x : h_v_kv)  x = dist(rng);
+        for (int32_t t = 0; t < N_TOT; ++t) {
+            // Non-trivial multimodal-style M-RoPE 4-tuples
+            h_pos4[t * 4 + 0] = t;
+            h_pos4[t * 4 + 1] = t * 3 + 1;
+            h_pos4[t * 4 + 2] = t * 5 + 2;
+            h_pos4[t * 4 + 3] = t;
+        }
+
+        // Golden pooled keys (identity norm/rope in unit test: pooled_new == pooled_raw!)
+        const int32_t N_POOLS_TOT = N_TOT / kpool;
+        std::vector<float> golden_pooled(static_cast<size_t>(N_POOLS_TOT) * D_idx, 0.0f);
+        for (int32_t p = 0; p < N_POOLS_TOT; ++p) {
+            for (int32_t d = 0; d < D_idx; ++d) {
+                float acc = 0.0f;
+                for (int32_t c = 0; c < kpool; ++c) {
+                    acc += h_k_raw[static_cast<size_t>(p * kpool + c) * D_idx + d];
+                }
+                // Match FP16 storage rounding of d_idx_pooled
+                golden_pooled[static_cast<size_t>(p) * D_idx + d] = __half2float(__float2half_rn(acc / static_cast<float>(kpool)));
+            }
+        }
+
+        auto golden_score_pool = [&](int32_t q_tok, int32_t p) -> float {
+            const float sc = 1.0f / std::sqrt(static_cast<float>(D_idx));
+            float sum = 0.0f;
+            for (int32_t h = 0; h < H_idx; ++h) {
+                float dot = 0.0f;
+                const float* qv = h_q_idx.data() + (static_cast<size_t>(q_tok) * H_idx + h) * D_idx;
+                const float* kv = golden_pooled.data() + static_cast<size_t>(p) * D_idx;
+                for (int32_t d = 0; d < D_idx; ++d) dot += qv[d] * kv[d];
+                if (dot > 0.0f) sum += dot;
+            }
+            return sum * sc;
+        };
+
+        auto pack_inp_pos = [&](int32_t start, int32_t count) -> std::vector<int32_t> {
+            std::vector<int32_t> out(static_cast<size_t>(n_planes) * count);
+            for (int32_t plane = 0; plane < n_planes; ++plane) {
+                for (int32_t i = 0; i < count; ++i) {
+                    out[static_cast<size_t>(plane) * count + i] = h_pos4[static_cast<size_t>(start + i) * 4 + plane];
+                }
+            }
+            return out;
+        };
+
+        // --- Part A: Chunked Tiled Prefill across straddling non-multiple-of-4 boundaries ---
+        // Chunks: [0..103) (103 tok, rem=3), [103..205) (102 tok, rem=1), [205..258) (53 tok, rem=2) -> total 258 tok (64 pools, 2 tail)
+        const int32_t chunks[3] = {103, 102, 53};
+        const int32_t q_tile = cfg.prefill_q_tile();
+        void *pf_k = nullptr, *pf_v = nullptr, *pf_m = nullptr;
+        size_t pf_kv_bytes = 0, pf_m_bytes = 0;
+        int32_t pf_kv_len = 0, pf_p_cap = 0;
+        CHECK_OK(pool.ensure_prefill_scratch(128, q_tile, &pf_k, &pf_v, &pf_m, &pf_kv_bytes, &pf_m_bytes, &pf_kv_len, &pf_p_cap));
+
+        void *d_raw_out = nullptr, *d_pos_out = nullptr;
+        size_t raw_b = 0, pos_b = 0;
+        int32_t cap_new = 0;
+        CHECK_OK(pool.ensure_pool_io_scratch(64, &d_raw_out, &d_pos_out, &raw_b, &pos_b, &cap_new));
+
+        float *d_k_raw = nullptr, *d_q_idx = nullptr, *d_k_kv = nullptr, *d_v_kv = nullptr;
+        int32_t *d_inp_pos = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_k_raw, static_cast<size_t>(128) * D_idx * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_q_idx, static_cast<size_t>(128) * H_idx * D_idx * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_k_kv,  static_cast<size_t>(128) * H_kv * D * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v_kv,  static_cast<size_t>(128) * H_kv * D * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_inp_pos, static_cast<size_t>(n_planes) * 128 * sizeof(int32_t)));
+
+        int32_t cur_pos = 0;
+        for (int ci = 0; ci < 3; ++ci) {
+            const int32_t nt = chunks[ci];
+            const int32_t n_new_cap = (nt + kpool - 1) / kpool;
+            const bool is_final = (ci == 2);
+            const auto h_ip = pack_inp_pos(cur_pos, nt);
+            CHECK_CUDA(cudaMemcpy(d_k_raw, h_k_raw.data() + static_cast<size_t>(cur_pos) * D_idx, static_cast<size_t>(nt) * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_q_idx, h_q_idx.data() + static_cast<size_t>(cur_pos) * H_idx * D_idx, static_cast<size_t>(nt) * H_idx * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(nt) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(nt) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                const int32_t sid = 0;
+                CHECK_OK(pool.pool_raw_mean_f32(l, &sid, &cur_pos, 1, nt, n_new_cap, false,
+                    d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), nullptr));
+
+                // Verify pool means & M-RoPE member-0 positions on layer 0!
+                if (l == 0) {
+                    CHECK_CUDA(cudaDeviceSynchronize());
+                    std::vector<float> got_raw(static_cast<size_t>(n_new_cap) * D_idx);
+                    std::vector<int32_t> got_pos(static_cast<size_t>(n_planes) * n_new_cap);
+                    CHECK_CUDA(cudaMemcpy(got_raw.data(), d_raw_out, got_raw.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(got_pos.data(), d_pos_out, got_pos.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    const int32_t p0 = cur_pos / kpool;
+                    const int32_t p1 = (cur_pos + nt) / kpool;
+                    for (int32_t j = 0; j < p1 - p0; ++j) {
+                        const int32_t p = p0 + j;
+                        for (int32_t d = 0; d < D_idx; ++d) {
+                            float ref = 0.0f;
+                            for (int32_t c = 0; c < kpool; ++c) ref += h_k_raw[static_cast<size_t>(p * kpool + c) * D_idx + d];
+                            ref /= static_cast<float>(kpool);
+                            REQUIRE(std::fabs(got_raw[static_cast<size_t>(j) * D_idx + d] - ref) < 1e-4f,
+                                    "T20 Part A: pooled_raw mean mismatch");
+                        }
+                        for (int32_t pl = 0; pl < n_planes; ++pl) {
+                            const int32_t want = h_pos4[static_cast<size_t>(p * kpool) * 4 + pl];
+                            REQUIRE(got_pos[static_cast<size_t>(pl) * n_new_cap + j] == want,
+                                    "T20 Part A: member-0 M-RoPE position mismatch");
+                        }
+                    }
+                }
+
+                CHECK_OK(pool.prefill_setup_f32(0, l, cur_pos, nt, n_new_cap, pf_kv_len,
+                    static_cast<const float*>(d_raw_out), d_k_kv, d_v_kv, pf_k, pf_v, nullptr));
+
+                const int32_t n_tiles = (nt + q_tile - 1) / q_tile;
+                for (int32_t ti = 0; ti < n_tiles; ++ti) {
+                    const int32_t t0 = ti * q_tile;
+                    const int32_t m  = std::min<int32_t>(q_tile, nt - t0);
+                    CHECK_OK(pool.prefill_tile_prepare_f32(0, l, cur_pos, nt, t0, m, pf_kv_len,
+                        (ti + 1 == n_tiles), is_final,
+                        d_q_idx + static_cast<size_t>(t0) * H_idx * D_idx,
+                        pf_k, pf_v, pf_m, nullptr));
+
+                    // Verify exact active token count on final chunk's last tile (layer 0)
+                    if (l == 0 && is_final && ti + 1 == n_tiles) {
+                        CHECK_CUDA(cudaDeviceSynchronize());
+                        std::vector<__half> hm(static_cast<size_t>(m) * pf_kv_len);
+                        CHECK_CUDA(cudaMemcpy(hm.data(), pf_m, hm.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+                        for (int32_t r = 0; r < m; ++r) {
+                            const int32_t q_pos = cur_pos + t0 + r;
+                            const int32_t vis_p = (q_pos + 1) / kpool;
+                            const int32_t want_sel = std::min(vis_p, ntp) * kpool + ((q_pos + 1) % kpool);
+                            int32_t got_sel = 0;
+                            for (int32_t col = 0; col < pf_kv_len; ++col) {
+                                if (__half2float(hm[static_cast<size_t>(r) * pf_kv_len + col]) == 0.0f) {
+                                    ++got_sel;
+                                }
+                            }
+                            REQUIRE(got_sel == want_sel, "T20 Part A: prefill tile active token count mismatch");
+                        }
+                    }
+                }
+                CHECK_OK(pool.prefill_commit_f32(0, l, cur_pos, nt, pf_kv_len, is_final, pf_k, pf_v, nullptr));
+            }
+            cur_pos += nt;
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        REQUIRE(pool.logical_seq_len(0, 0) == 258, "T20 Part A: logical_seq_len mismatch after prefill");
+
+        // --- Part B: CUDA-Graphed K=1 Decode + Exact CPU Golden Top-K & KV Parity ---
+        cudaStream_t gs = nullptr;
+        CHECK_CUDA(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        const int32_t dec_start = cur_pos;  // 258
+
+        // Capture a 1-token decode graph for layer 0
+        cudaGraph_t dec_graph = nullptr;
+        cudaGraphExec_t dec_exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+        CHECK_OK(pool.pool_raw_mean_f32(0, nullptr, nullptr, 1, 1, 1, true,
+            d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+        CHECK_OK(pool.decode_prepare_f32(0, nullptr, nullptr, 1, 1, true,
+            static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, gs));
+        CHECK_CUDA(cudaStreamEndCapture(gs, &dec_graph));
+        CHECK_CUDA(cudaGraphInstantiate(&dec_exec, dec_graph, nullptr, nullptr, 0));
+
+        OasisGgmlHotKvView view0{};
+        CHECK_OK(pool.get_hot_kv_ptrs(0, &view0));
+        const int32_t hot_kv_len = view0.hot_kv_len;
+
+        // Replay 10 consecutive graphed decode steps (258..267, crossing 3 kpool boundaries!)
+        for (int32_t step = 0; step < 10; ++step) {
+            const int32_t p_tok = dec_start + step;
+            const auto h_ip = pack_inp_pos(p_tok, 1);
+            CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(p_tok) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(p_tok) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p_tok) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p_tok) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+
+            CHECK_OK(pool.join_all_pending_to_stream(gs));
+            pool.mark_device_state_dirty(1);
+            CHECK_CUDA(cudaGraphLaunch(dec_exec, gs));
+            CHECK_OK(pool.record_main_stream_done(gs));
+            CHECK_CUDA(cudaStreamSynchronize(gs));
+
+            // Check active mask count & exact open-tail KV values (zero quant loss in recent-tail ring!)
+            std::vector<__half> hm(static_cast<size_t>(hot_kv_len));
+            CHECK_CUDA(cudaMemcpy(hm.data(), view0.mask_f16_data, hm.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            const int32_t vis_p = (p_tok + 1) / kpool;
+            const int32_t n_tail = (p_tok + 1) % kpool;
+            const int32_t want_sel = std::min(vis_p, ntp) * kpool + n_tail;
+            int32_t got_sel = 0;
+            for (int32_t c = 0; c < hot_kv_len; ++c) {
+                if (__half2float(hm[c]) == 0.0f) ++got_sel;
+            }
+            REQUIRE(got_sel == want_sel, "T20 Part B: graphed decode active mask count mismatch");
+
+            std::vector<__half> hk(static_cast<size_t>(H_kv) * hot_kv_len * D);
+            CHECK_CUDA(cudaMemcpy(hk.data(), view0.k_data, hk.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+
+            if (n_tail > 0) {
+                const int32_t tail_col = cfg.hot_pages() * kpool + (n_tail - 1);
+                for (int32_t d = 0; d < D; ++d) {
+                    const float got = __half2float(hk[static_cast<size_t>(tail_col) * D + d]);
+                    const float ref = h_k_kv[static_cast<size_t>(p_tok) * H_kv * D + d];
+                    REQUIRE(std::fabs(got - ref) < 1e-2f, "T20 Part B: open tail KV exact FP16 mismatch");
+                }
+            }
+
+            // Oracle check: verify EVERY top-ntp golden pool has a matching active CLOCK slot in hot_k!
+            if (step == 9) {
+                std::vector<std::pair<float, int32_t>> scored;
+                scored.reserve(static_cast<size_t>(vis_p));
+                for (int32_t p = 0; p < vis_p; ++p) {
+                    scored.push_back({golden_score_pool(p_tok, p), p});
+                }
+                std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                    return a.first > b.first;
+                });
+                const float tol = (hq == OasisHostQuantMode::WHT_INT4) ? 0.35f : 0.04f;
+                int32_t matched_golden = 0;
+                for (int32_t gi = 0; gi < std::min(vis_p, ntp); ++gi) {
+                    const int32_t gp = scored[static_cast<size_t>(gi)].second;
+                    bool found = false;
+                    for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                        if (__half2float(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                        float max_err = 0.0f;
+                        for (int32_t d = 0; d < D; ++d) {
+                            const float got = __half2float(hk[static_cast<size_t>(w * kpool) * D + d]);
+                            const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
+                            max_err = std::max(max_err, std::fabs(got - ref));
+                        }
+                        if (max_err < tol) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) ++matched_golden;
+                }
+                REQUIRE(matched_golden == std::min(vis_p, ntp),
+                        "T20 Part B: graphed decode CLOCK hot_k did not match exact CPU golden QSA top_k pools!");
+            }
+        }
+        cur_pos = dec_start + 10;  // 268 (exact multiple of 4)
+        REQUIRE(pool.logical_seq_len(0, 0) == cur_pos, "T20 Part B: graphed decode seq_len mismatch");
+        REQUIRE(pool.cumulative_hits(0, 0) > 0, "T20 Part B: expected CLOCK cache hits > 0 after warmup + 10 steps");
+
+        CHECK_CUDA(cudaGraphExecDestroy(dec_exec));
+        CHECK_CUDA(cudaGraphDestroy(dec_graph));
+
+        // --- Part C: CUDA-Graphed MTP Verify (K=4) + Async Fast Rollback + Large Sync Rollback + copy_slot ---
+        const int32_t K = 4;
+        void *vk = nullptr, *vv = nullptr, *vm = nullptr;
+        size_t vk_b = 0, vm_b = 0;
+        int32_t v_kv_len = 0;
+        CHECK_OK(pool.ensure_verify_scratch(1, K, &vk, &vv, &vm, &vk_b, &vm_b, &v_kv_len));
+
+        cudaGraph_t ver_graph = nullptr;
+        cudaGraphExec_t ver_exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+        CHECK_OK(pool.pool_raw_mean_f32(0, nullptr, nullptr, 1, K, 1, true,
+            d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+        CHECK_OK(pool.verify_prepare_f32(0, nullptr, nullptr, 1, K, 1, v_kv_len, true, true,
+            static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, vk, vv, vm, gs));
+        CHECK_CUDA(cudaStreamEndCapture(gs, &ver_graph));
+        CHECK_CUDA(cudaGraphInstantiate(&ver_exec, ver_graph, nullptr, nullptr, 0));
+
+        // Launch K=4 verify at pos 268..271 (completes pool 67!), then reject 3 tokens -> fast async rollback to 269!
+        {
+            const auto h_ip = pack_inp_pos(cur_pos, K);
+            CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(cur_pos) * D_idx, static_cast<size_t>(K) * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(cur_pos) * H_idx * D_idx, static_cast<size_t>(K) * H_idx * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(K) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(K) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+
+            CHECK_OK(pool.join_all_pending_to_stream(gs));
+            pool.mark_device_state_dirty(K);
+            CHECK_CUDA(cudaGraphLaunch(ver_exec, gs));
+            CHECK_OK(pool.record_main_stream_done(gs));
+
+            // Check exact verify mask active counts for all K=4 queries
+            CHECK_CUDA(cudaStreamSynchronize(gs));
+            std::vector<__half> hvm(static_cast<size_t>(K) * v_kv_len);
+            CHECK_CUDA(cudaMemcpy(hvm.data(), vm, hvm.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            for (int32_t t = 0; t < K; ++t) {
+                const int32_t q_pos = cur_pos + t;
+                const int32_t want_sel = std::min((q_pos + 1) / kpool, ntp) * kpool + ((q_pos + 1) % kpool);
+                int32_t got_sel = 0;
+                for (int32_t c = 0; c < v_kv_len; ++c) {
+                    if (__half2float(hvm[static_cast<size_t>(t) * v_kv_len + c]) == 0.0f) ++got_sel;
+                }
+                REQUIRE(got_sel == want_sel, "T20 Part C: graphed verify active mask count mismatch");
+            }
+
+            // Fast async rollback from 272 -> 269 (crosses pool 67 boundary!)
+            CHECK_OK(pool.truncate_slot_fast_async(0, cur_pos + 1, cur_pos + K));
+            REQUIRE(pool.has_pending_mutation_slot(0), "T20 Part C: expected async fast rollback pending on slot 0");
+
+            // Immediately replay verify from 269..272 on gs (zero host sync join!)
+            const int32_t cur2 = cur_pos + 1;  // 269
+            const auto h_ip2 = pack_inp_pos(cur2, K);
+            CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(cur2) * D_idx, static_cast<size_t>(K) * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(cur2) * H_idx * D_idx, static_cast<size_t>(K) * H_idx * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(cur2) * H_kv * D, static_cast<size_t>(K) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(cur2) * H_kv * D, static_cast<size_t>(K) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip2.data(), h_ip2.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+
+            CHECK_OK(pool.join_all_pending_to_stream(gs));
+            pool.mark_device_state_dirty(K);
+            CHECK_CUDA(cudaGraphLaunch(ver_exec, gs));
+            CHECK_OK(pool.record_main_stream_done(gs));
+            CHECK_CUDA(cudaStreamSynchronize(gs));
+            REQUIRE(pool.logical_seq_len(0, 0) == cur2 + K, "T20 Part C: seq_len mismatch after fast rollback + verify replay");
+        }
+
+        // Large synchronous rollback (> R_raw = 64) to non-multiple-of-4 position 103 (rem=3), then append 1 token -> completes pool 25!
+        CHECK_OK(pool.truncate_slot(0, 103, gs));
+        REQUIRE(pool.logical_seq_len(0, 0) == 103, "T20 Part C: large sync truncate seq_len mismatch");
+        {
+            const int32_t p_tok = 103;
+            const auto h_ip = pack_inp_pos(p_tok, 1);
+            CHECK_CUDA(cudaMemcpy(d_k_raw, h_k_raw.data() + static_cast<size_t>(p_tok) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            const int32_t sid = 0;
+            CHECK_OK(pool.pool_raw_mean_f32(0, &sid, &p_tok, 1, 1, 1, false,
+                d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+            CHECK_CUDA(cudaStreamSynchronize(gs));
+
+            std::vector<float> got_raw(D_idx);
+            std::vector<int32_t> got_pos(n_planes);
+            CHECK_CUDA(cudaMemcpy(got_raw.data(), d_raw_out, got_raw.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_pos.data(), d_pos_out, got_pos.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            // Pool 25 = tokens 100, 101, 102 (restored from host FP16 backup) + 103 (new)!
+            for (int32_t d = 0; d < D_idx; ++d) {
+                float ref = 0.0f;
+                for (int32_t c = 0; c < kpool; ++c) ref += h_k_raw[static_cast<size_t>(100 + c) * D_idx + d];
+                ref /= static_cast<float>(kpool);
+                REQUIRE(std::fabs(got_raw[d] - ref) < 1e-2f, "T20 Part C: restored pool mean mismatch after large rollback");
+            }
+            for (int32_t pl = 0; pl < n_planes; ++pl) {
+                REQUIRE(got_pos[pl] == h_pos4[static_cast<size_t>(100) * 4 + pl],
+                        "T20 Part C: restored member-0 M-RoPE pos mismatch after large rollback");
+            }
+        }
+
+        // --- Part D: Codex Sol Round 1 Regression Checks ---
+        // D1 (P2 #4): All-zero query scores MUST break ties strictly by lowest pool index [0..ntp-1]
+        {
+            const int32_t sid0 = 0;
+            const int32_t pos0 = 104;
+            std::vector<float> zero_q(static_cast<size_t>(H_idx) * D_idx, 0.0f);
+            const auto h_ip_z = pack_inp_pos(pos0, 1);
+            CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(pos0) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_q_idx, zero_q.data(), zero_q.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(pos0) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(pos0) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+            CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip_z.data(), h_ip_z.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+            CHECK_OK(pool.pool_raw_mean_f32(0, &sid0, &pos0, 1, 1, 1, false,
+                d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+            CHECK_OK(pool.decode_prepare_f32(0, &sid0, &pos0, 1, 1, false,
+                static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, gs));
+            CHECK_CUDA(cudaStreamSynchronize(gs));
+
+            std::vector<__half> hm(static_cast<size_t>(hot_kv_len));
+            std::vector<__half> hk(static_cast<size_t>(H_kv) * hot_kv_len * D);
+            CHECK_CUDA(cudaMemcpy(hm.data(), view0.mask_f16_data, hm.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hk.data(), view0.k_data, hk.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            const float tol = (hq == OasisHostQuantMode::WHT_INT4) ? 0.35f : 0.04f;
+            int32_t matched_low = 0;
+            for (int32_t gp = 0; gp < ntp; ++gp) {
+                bool found = false;
+                for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                    if (__half2float(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                    float max_err = 0.0f;
+                    for (int32_t d = 0; d < D; ++d) {
+                        const float got = __half2float(hk[static_cast<size_t>(w * kpool) * D + d]);
+                        const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
+                        max_err = std::max(max_err, std::fabs(got - ref));
+                    }
+                    if (max_err < tol) { found = true; break; }
+                }
+                if (found) ++matched_low;
+            }
+            REQUIRE(matched_low == ntp, "T20 Part D1: all-zero tie-break did not select deterministic lowest pools [0..ntp-1]");
+        }
+
+        // D2 (P1 #1 + P1 #2): Stale-ring exclusion after fast rollback + successive short rollbacks + nonblocking stream copy_slot
+        {
+            // Advance slot 0 from 105 -> 170 on non-blocking stream gs so ring_lo >= 106 (overwrites slots 42..105 in ring)
+            const int32_t sid0 = 0;
+            for (int32_t p_tok = 105; p_tok < 170; ++p_tok) {
+                const auto h_ip_a = pack_inp_pos(p_tok, 1);
+                CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(p_tok) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(p_tok) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p_tok) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p_tok) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip_a.data(), h_ip_a.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+                CHECK_OK(pool.pool_raw_mean_f32(0, &sid0, &p_tok, 1, 1, 1, false,
+                    d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+                CHECK_OK(pool.decode_prepare_f32(0, &sid0, &p_tok, 1, 1, false,
+                    static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, gs));
+            }
+            // Copy slot 0 -> slot 1 at len=170 (tests P1 #2 non-blocking stream fence + P2 #2 D2D live ring copy;
+            // slot 1 has an EMPTY CLOCK table + ring_lo=106 so slots 16..19 hold tokens 144..147!)
+            CHECK_OK(pool.copy_slot(0, 1, 170, nullptr));
+            REQUIRE(pool.logical_seq_len(1, 0) == 170, "T20 Part D2: copy_slot dst seq_len mismatch");
+
+            // Fast rollback slot 1 from 170 -> 136 (delta=34; pool 20 = tokens 80..83 is in stale-ring zone [72, 106)!)
+            // First record a main_done event on slot 1 via 1 eager decode at 170 -> 171, then fast-rollback 171 -> 136
+            {
+                const int32_t sid1 = 1;
+                const int32_t p170 = 170;
+                const auto h_ip170 = pack_inp_pos(p170, 1);
+                // Use all-zero query on token 170 so CLOCK populates strictly pools [0..15] (deterministic tie-break),
+                // guaranteeing pool 20 (tokens 80..83) is NOT in CLOCK and MUST be fetched as a cold miss on token 136!
+                std::vector<float> zero_q170(static_cast<size_t>(H_idx) * D_idx, 0.0f);
+                CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(p170) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_idx, zero_q170.data(), zero_q170.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p170) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p170) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip170.data(), h_ip170.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+                CHECK_OK(pool.pool_raw_mean_f32(0, &sid1, &p170, 1, 1, 1, false,
+                    d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+                CHECK_OK(pool.decode_prepare_f32(0, &sid1, &p170, 1, 1, false,
+                    static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, gs));
+                // Fast rollback 171 -> 136 (delta=35, ring_lo=107, need_lo=136 >= 107 -> admitted async!)
+                CHECK_OK(pool.truncate_slot_fast_async(1, 136, 171));
+                REQUIRE(pool.has_pending_mutation_slot(1), "T20 Part D2: expected slot 1 fast rollback async");
+
+                // Decode token 136 on slot 1 with q_idx = 100 * golden_pooled[20] so pool 20 (tokens 80..83)
+                // is guaranteed #1 in top-K AND misses CLOCK (slot 1 CLOCK was empty before 170; pick pool 20 = tok 80..83
+                // which is in [136-64=72, 107) -> overwritten in ring by rejected tokens 144..147!).
+                std::vector<float> q_p20(static_cast<size_t>(H_idx) * D_idx);
+                for (int32_t h = 0; h < H_idx; ++h) {
+                    for (int32_t d = 0; d < D_idx; ++d) {
+                        q_p20[static_cast<size_t>(h) * D_idx + d] = 100.0f * golden_pooled[static_cast<size_t>(20) * D_idx + d];
+                    }
+                }
+                const int32_t p136 = 136;
+                const auto h_ip136 = pack_inp_pos(p136, 1);
+                CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(p136) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_idx, q_p20.data(), q_p20.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p136) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p136) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip136.data(), h_ip136.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+                CHECK_OK(pool.pool_raw_mean_f32(0, &sid1, &p136, 1, 1, 1, false,
+                    d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+                CHECK_OK(pool.decode_prepare_f32(0, &sid1, &p136, 1, 1, false,
+                    static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, gs));
+                CHECK_CUDA(cudaStreamSynchronize(gs));
+
+                // Read slot 1 hot_k & hot_mask (at offset view0.nb[3] / view0.mask_nb[3])
+                std::vector<__half> hm1(static_cast<size_t>(hot_kv_len));
+                std::vector<__half> hk1(static_cast<size_t>(H_kv) * hot_kv_len * D);
+                CHECK_CUDA(cudaMemcpy(hm1.data(), static_cast<const uint8_t*>(view0.mask_f16_data) + view0.mask_nb[3], hm1.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hk1.data(), static_cast<const uint8_t*>(view0.k_data) + view0.nb[3], hk1.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+                const float tol = (hq == OasisHostQuantMode::WHT_INT4) ? 0.35f : 0.04f;
+                bool found_true_p20 = false;
+                for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                    if (__half2float(hm1[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                    float err_true = 0.0f;
+                    for (int32_t d = 0; d < D; ++d) {
+                        const float got = __half2float(hk1[static_cast<size_t>(w * kpool) * D + d]);
+                        err_true = std::max(err_true, std::fabs(got - h_k_kv[static_cast<size_t>(80) * H_kv * D + d]));
+                    }
+                    if (err_true < tol) { found_true_p20 = true; break; }
+                }
+                REQUIRE(found_true_p20, "T20 Part D2: stale-ring leak after fast rollback! Pool 20 (tok 80) did not match archived KV");
+            }
+
+            // Decode 1 token at 170 on slot 0 on gs so slot 0 has live main_done_recorded=true after copy_slot's host sync
+            {
+                const int32_t p170 = 170;
+                const auto h_ip170 = pack_inp_pos(p170, 1);
+                CHECK_CUDA(cudaMemcpyAsync(d_k_raw, h_k_raw.data() + static_cast<size_t>(p170) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_q_idx, h_q_idx.data() + static_cast<size_t>(p170) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p170) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p170) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice, gs));
+                CHECK_CUDA(cudaMemcpyAsync(d_inp_pos, h_ip170.data(), h_ip170.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+                CHECK_OK(pool.pool_raw_mean_f32(0, &sid0, &p170, 1, 1, 1, false,
+                    d_k_raw, d_inp_pos, static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out), gs));
+                CHECK_OK(pool.decode_prepare_f32(0, &sid0, &p170, 1, 1, false,
+                    static_cast<const float*>(d_raw_out), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, gs));
+            }
+
+            // Fast rollback slot 0 from 171 -> 136 (delta=35; need_lo=136 >= ring_lo=107 -> admitted async!)
+            CHECK_OK(pool.truncate_slot_fast_async(0, 136, 171));
+            REQUIRE(pool.has_pending_mutation_slot(0), "T20 Part D2: expected first short rollback to run async");
+
+            // Second successive short rollback 136 -> 104 (delta=32, cumulative=67 -> need_lo=104 < ring_lo_bound=107 -> MUST fall back to sync restore!)
+            CHECK_OK(pool.truncate_slot_fast_async(0, 104, 136));
+            REQUIRE(!pool.has_pending_mutation_slot(0), "T20 Part D2: expected cumulative rollback crossing ring_lo to fall back to sync truncate");
+            REQUIRE(pool.logical_seq_len(0, 0) == 104, "T20 Part D2: cumulative rollback seq_len mismatch");
+        }
+
+        // Verify golden_score_pool unused warning silenced cleanly
+        (void) golden_score_pool(260, 0);
+        (void) tag;
+
+        CHECK_CUDA(cudaGraphExecDestroy(ver_exec));
+        CHECK_CUDA(cudaGraphDestroy(ver_graph));
+        CHECK_CUDA(cudaStreamDestroy(gs));
+        CHECK_CUDA(cudaFree(d_k_raw));
+        CHECK_CUDA(cudaFree(d_q_idx));
+        CHECK_CUDA(cudaFree(d_k_kv));
+        CHECK_CUDA(cudaFree(d_v_kv));
+        CHECK_CUDA(cudaFree(d_inp_pos));
+        pool.destroy();
+    };
+
+    run_qsa_suite(OasisHostQuantMode::INT8,     "INT8");
+    run_qsa_suite(OasisHostQuantMode::WHT_INT4, "WHT_INT4");
+    std::printf("PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5588,6 +6156,7 @@ int main() {
     test_sparse_verify_mtp();
     test_prefill_pack_a_scratch_and_vec16();
     test_mtp_graphed_verify_and_fast_rollback();
+    test_native_qsa_path2b();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

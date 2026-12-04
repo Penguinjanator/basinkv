@@ -72,6 +72,11 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-bench llama-
 The same preset works for the other live-verified GGUF families. Swap the model and context:
 
 ```bash
+# Qwen4-35B-A3B (GDN + native QSA hybrid, API v11 CUDA/ROCm) at 256K (~23.5 GiB peak VRAM; INT8 recommended)
+/tmp/llama.cpp/build-cuda/bin/llama-server \
+  -m Qwen4-35B-A3B-UD-Q4_K_M.gguf -ngl 99 -c 262144 -b 2048 -ub 2048 -fa on -np 1 \
+  --oasiskv --oasiskv-kv-quant int8 --spec-type draft-mtp --spec-draft-n-max 3
+
 # Gemma 4 26B-A4B (SWA + D = 512 global layers; Gemma 4 31B and Gemma 3 27B use the same flags), 128K
 /tmp/llama.cpp/build-cuda/bin/llama-server \
   -m gemma-4-26B-A4B-it-UD-IQ4_NL.gguf -ngl 99 -c 131072 -fa on -np 1 \
@@ -166,6 +171,7 @@ Full matrix with per-checkpoint evidence: [`docs/SUPPORTED_MODELS.md`](docs/SUPP
 | **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`) | Live-verified | Live-verified (incl. `OKVP1` `ram`/`nvme`/`mixed` on paged `SWAKVPool`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
 | **Shared-KV tail layers** (`num_kv_shared_layers > 0`) | Gemma 4 E4B / E2B, Gemma 3n | Live-verified on E4B | Live-verified on E4B | Architecturally supported (`SupportsHMA`) |
 | **Looped ShortConv + SWA + relative bias** | Inkling 2 Mini (`D = 128`, `rel_extent = 1024`) | Live-verified | Wired and kernel-tested (`cache_mode = "off"`) | Planned |
+| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp`, 30 GDN + 10 QSA) | Live-verified (CUDA/ROCm API v11; Metal rejects QSA) | Planned | Planned |
 | **Multi-head latent attention (MLA)** | DeepSeek-V3/R1, GLM-5, Kimi K2 | Rejected at init | Rejected at init | Rejected at init |
 
 ---
@@ -178,6 +184,7 @@ Every number below comes from [`docs/summaries/benchmark-track-a-oasiskv.md`](do
 
 | Model & context | Hardware | Stock baseline | **BasinKV** | Quality check |
 |---|---|---|---|---|
+| `Qwen4-35B-A3B` UD-Q4_K_M (GDN + QSA) @ 256K | A100-SXM4-80GB | 73.1 tok/s (`30.8 GiB` peak), 12/18 coding | **67.9 tok/s**, **`23.5 GiB`** (`-7.20 GiB`), `2,428 tok/s` WMMA pp; **109.7 tok/s** MTP @ 27K | **12/12 (100%)** 256K RULER (6 tasks); **15/18 (83.3%)** coding (`INT8`, 0 stale traps) |
 | `Qwen3.6-35B-A3B` Q4_K_M @ 256K | NVIDIA L4 (24 GB) | CUDA OOM (from 64K) | **67.12 tok/s**, `84.8 MiB` GPU KV+idx (`21.4 GiB` peak) | Live 64K & 203K passkeys: **PASS** |
 | `Qwen3.6-35B-A3B` Q4_K_M @ 256K | A100-80GB PCIe | 95.01 tok/s (`31.5 GiB`) | **141.12 tok/s (1.49x)**, `22.4 GiB` (`-8.91 GiB`) | 18/18 iterative coding; 96.2% retrieval @ 240K |
 | `Qwen3-8B` Q4_K_M @ 128K | A100-80GB PCIe | 54.28 tok/s | **124.29 tok/s (2.29x)** | 16/18 coding (`W = 4,096`) |
