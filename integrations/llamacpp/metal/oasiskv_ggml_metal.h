@@ -391,6 +391,8 @@ public:
 
     OasisMetalStatus ensure_prefill_scratch(int32_t min_tokens, void** out_k, void** out_v,
                                             int32_t* out_cap_tokens = nullptr);
+    OasisMetalStatus ensure_prefill_mask(size_t min_bytes, void** out_mask,
+                                         size_t* out_cap_bytes = nullptr);
     void release_prefill_scratch();
 
     OasisMetalStatus get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* out_view) const;
@@ -462,9 +464,11 @@ public:
     OasisMetalStatus submit_lookahead_slot_f32(int32_t slot_id, int32_t layer, const float* q,
                                                void* cmd_buf = nullptr, int32_t cap_override = -1);
 
-    // Dense chunked-prefill K/V scratch (owned by slot 0's pool; shared by every slot).
+    // Dense chunked-prefill K/V + mask scratch (owned by slot 0's pool; shared by every slot).
     OasisMetalStatus ensure_prefill_scratch(int32_t min_tokens, void** out_k, void** out_v,
                                             int32_t* out_cap_tokens = nullptr);
+    OasisMetalStatus ensure_prefill_mask(size_t min_bytes, void** out_mask,
+                                         size_t* out_cap_bytes = nullptr);
     void release_prefill_scratch();
 
     // Shared decode gather scratch (lazily allocated) for non-contiguous active slot subsets.

@@ -3805,6 +3805,120 @@ __global__ void materialize_full_prefix_and_append_cur_kernel(
     }
 }
 
+// Vectorized 16-element (128-bit UVA INT8 load, 16x fewer scale loads, 2x128-bit HOT_T store)
+// specialization for D % 16 == 0 and 16-byte aligned base pointers. Bit-identical to scalar.
+template <typename HOT_T, typename IN_T>
+__global__ void materialize_full_prefix_and_append_cur_vec16_kernel(
+    const int8_t* __restrict__ cpu_k_dev,       // [H_kv, M, B, D] (16B aligned)
+    const int8_t* __restrict__ cpu_v_dev,       // [H_kv, M, B, D] (16B aligned)
+    const float*  __restrict__ cpu_k_scale_dev, // [H_kv, M, B]
+    const float*  __restrict__ cpu_v_scale_dev, // [H_kv, M, B]
+    const HOT_T*  __restrict__ hot_k,
+    const HOT_T*  __restrict__ hot_v,
+    const IN_T*   __restrict__ k_cur,
+    const IN_T*   __restrict__ v_cur,
+    HOT_T*        __restrict__ dst_k,           // [H_kv, total_kv_len, D] (16B aligned)
+    HOT_T*        __restrict__ dst_v,           // [H_kv, total_kv_len, D] (16B aligned)
+    int32_t H_kv,
+    int32_t M,
+    int32_t B,
+    int32_t D,
+    int32_t start_pos,
+    int32_t n_tokens,
+    int32_t total_kv_len,
+    int32_t full_prefix_tokens,
+    int32_t open_slot,
+    int64_t hot_head_stride,
+    int64_t hot_slot_stride,
+    int64_t hot_tok_stride,
+    int64_t in_head_stride,
+    int64_t in_tok_stride
+) {
+    const int32_t D16 = D >> 4;
+    const int64_t total_vecs = static_cast<int64_t>(H_kv) * total_kv_len * D16;
+    const int64_t stride_h_dst = static_cast<int64_t>(total_kv_len) * D;
+    const int32_t end_pos = start_pos + n_tokens;
+
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_vecs;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int32_t d16 = static_cast<int32_t>(idx % D16);
+        const int32_t d = d16 << 4;
+        const int64_t ht = idx / D16;
+        const int32_t t = static_cast<int32_t>(ht % total_kv_len);
+        const int32_t h = static_cast<int32_t>(ht / total_kv_len);
+
+        HOT_T out_k[16];
+        HOT_T out_v[16];
+
+        if (t < full_prefix_tokens) {
+            const int32_t blk = t / B;
+            const int32_t off = t - blk * B;
+            const int64_t tok_idx = (static_cast<int64_t>(h) * M + blk) * B + off;
+            const int64_t elem_idx = tok_idx * D + d;
+            const uint4 k_pack = reinterpret_cast<const uint4*>(cpu_k_dev + elem_idx)[0];
+            const uint4 v_pack = reinterpret_cast<const uint4*>(cpu_v_dev + elem_idx)[0];
+            const float ks = cpu_k_scale_dev[tok_idx];
+            const float vs = cpu_v_scale_dev[tok_idx];
+
+            const uint32_t kw[4] = { k_pack.x, k_pack.y, k_pack.z, k_pack.w };
+            const uint32_t vw[4] = { v_pack.x, v_pack.y, v_pack.z, v_pack.w };
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t ku = kw[w];
+                const uint32_t vu = vw[w];
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int8_t kb = static_cast<int8_t>((ku >> (b * 8)) & 0xFFu);
+                    const int8_t vb = static_cast<int8_t>((vu >> (b * 8)) & 0xFFu);
+                    out_k[w * 4 + b] = from_f32<HOT_T>(static_cast<float>(kb) * ks);
+                    out_v[w * 4 + b] = from_f32<HOT_T>(static_cast<float>(vb) * vs);
+                }
+            }
+        } else if (t < start_pos) {
+            const int32_t off = t - full_prefix_tokens;
+            const int64_t src_off = static_cast<int64_t>(h) * hot_head_stride +
+                                    static_cast<int64_t>(open_slot) * hot_slot_stride +
+                                    static_cast<int64_t>(off) * hot_tok_stride + d;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                out_k[i] = hot_k[src_off + i];
+                out_v[i] = hot_v[src_off + i];
+            }
+        } else if (t < end_pos) {
+            const int32_t tok = t - start_pos;
+            const int64_t in_off = static_cast<int64_t>(h) * in_head_stride +
+                                   static_cast<int64_t>(tok) * in_tok_stride + d;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                out_k[i] = convert_elem<HOT_T, IN_T>(k_cur[in_off + i]);
+                out_v[i] = convert_elem<HOT_T, IN_T>(v_cur[in_off + i]);
+            }
+        } else {
+            const HOT_T z = from_f32<HOT_T>(0.0f);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                out_k[i] = z;
+                out_v[i] = z;
+            }
+        }
+
+        const int64_t dst_off = static_cast<int64_t>(h) * stride_h_dst +
+                                static_cast<int64_t>(t) * D + d;
+        uint4 k_lo, k_hi, v_lo, v_hi;
+        memcpy(&k_lo, &out_k[0], 16);
+        memcpy(&k_hi, &out_k[8], 16);
+        memcpy(&v_lo, &out_v[0], 16);
+        memcpy(&v_hi, &out_v[8], 16);
+        uint4* dst_k_v4 = reinterpret_cast<uint4*>(dst_k + dst_off);
+        uint4* dst_v_v4 = reinterpret_cast<uint4*>(dst_v + dst_off);
+        dst_k_v4[0] = k_lo;
+        dst_k_v4[1] = k_hi;
+        dst_v_v4[0] = v_lo;
+        dst_v_v4[1] = v_hi;
+    }
+}
+
 // Non-UVA fallback: dequantize one GPU-staged prefix tile `[tile_b_start .. tile_b_start + tile_n_blks)`
 // into `[H_kv, total_kv_len, D]` scratch K/V.
 template <typename HOT_T>
@@ -5201,8 +5315,47 @@ inline void dispatch_prefill_materialize(
             total_kv_len, open_slot, in_head_stride, in_tok_stride, dst_k_dev, dst_v_dev, stream);
         return;
     }
-    const int64_t total_elems = static_cast<int64_t>(cfg.n_head_kv) * total_kv_len * cfg.head_dim;
     const unsigned int threads = 256;
+    const bool vec16_ok =
+        (cfg.head_dim % 16 == 0) &&
+        ((reinterpret_cast<uintptr_t>(st.dev_host_k_i8) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(st.dev_host_v_i8) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_k_dev) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_v_dev) & 15u) == 0u);
+    if (vec16_ok) {
+        const int64_t total_vecs =
+            static_cast<int64_t>(cfg.n_head_kv) * total_kv_len * (cfg.head_dim >> 4);
+        const unsigned int blocks = static_cast<unsigned int>(
+            std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+        materialize_full_prefix_and_append_cur_vec16_kernel<HOT_T, IN_T><<<blocks, threads, 0, stream>>>(
+            st.dev_host_k_i8,
+            st.dev_host_v_i8,
+            st.dev_host_k_scale,
+            st.dev_host_v_scale,
+            reinterpret_cast<const HOT_T*>(st.hot_k),
+            reinterpret_cast<const HOT_T*>(st.hot_v),
+            k_cur,
+            v_cur,
+            reinterpret_cast<HOT_T*>(dst_k_dev),
+            reinterpret_cast<HOT_T*>(dst_v_dev),
+            cfg.n_head_kv,
+            cfg.max_blocks(),
+            cfg.block_size,
+            cfg.head_dim,
+            start_pos,
+            n_tokens,
+            total_kv_len,
+            full_prefix_tokens,
+            open_slot,
+            cfg.hot_head_stride(),
+            cfg.hot_slot_stride(),
+            cfg.hot_tok_stride(),
+            in_head_stride,
+            in_tok_stride
+        );
+        return;
+    }
+    const int64_t total_elems = static_cast<int64_t>(cfg.n_head_kv) * total_kv_len * cfg.head_dim;
     const unsigned int blocks = static_cast<unsigned int>(
         std::min<int64_t>((total_elems + threads - 1) / threads, 65535));
     materialize_full_prefix_and_append_cur_kernel<HOT_T, IN_T><<<blocks, threads, 0, stream>>>(
@@ -5913,7 +6066,7 @@ void OasisGgmlPool::destroy() {
     if (!initialized_ && bg_stream_ == nullptr && bg_copy_stream_ == nullptr &&
         capture_join_event_ == nullptr && d_wht_signs_ == nullptr &&
         shared_scores_scratch_ == nullptr && prefill_scratch_k_ == nullptr &&
-        prefill_scratch_v_ == nullptr && layers_.empty()) {
+        prefill_scratch_v_ == nullptr && prefill_mask_f16_ == nullptr && layers_.empty()) {
         return;
     }
     ScopedCudaDevice dev_guard(cfg_.device_id);
@@ -5931,7 +6084,12 @@ void OasisGgmlPool::destroy() {
         (void) cudaFree(prefill_scratch_v_);
         prefill_scratch_v_ = nullptr;
     }
+    if (prefill_mask_f16_) {
+        (void) cudaFree(prefill_mask_f16_);
+        prefill_mask_f16_ = nullptr;
+    }
     prefill_scratch_cap_tokens_ = 0;
+    prefill_mask_cap_bytes_ = 0;
     for (int32_t l = 0; l < static_cast<int32_t>(layers_.size()); ++l) {
         auto& st = layers_[static_cast<size_t>(l)];
         const bool owns_backing = (st.kv_source_layer < 0 || st.kv_source_layer == l);
@@ -8278,11 +8436,30 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_scratch(
         last_error_ = "ensure_prefill_scratch: invalid arguments";
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
-    const int32_t req_tokens = ((min_tokens + 255) / 256) * 256;
+    const int64_t req_tokens_64 = ((static_cast<int64_t>(min_tokens) + 255) / 256) * 256;
+    if (req_tokens_64 <= 0 || req_tokens_64 > INT32_MAX) {
+        last_error_ = "ensure_prefill_scratch: min_tokens overflow";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    const int32_t req_tokens = static_cast<int32_t>(req_tokens_64);
     if (req_tokens > prefill_scratch_cap_tokens_ ||
         prefill_scratch_k_ == nullptr || prefill_scratch_v_ == nullptr) {
         ScopedCudaDevice dev_guard(cfg_.device_id);
         if (dev_guard.err != cudaSuccess) return set_cuda_error(dev_guard.err, "ScopedCudaDevice(ensure_prefill_scratch)");
+
+        int64_t target_tokens_64 = std::max<int64_t>(req_tokens_64, 4096);
+        if (prefill_scratch_cap_tokens_ > 0) {
+            target_tokens_64 = std::max<int64_t>(
+                target_tokens_64, static_cast<int64_t>(prefill_scratch_cap_tokens_) * 2);
+        }
+        const int64_t max_tokens_64 =
+            ((static_cast<int64_t>(cfg_.max_seq_len) + 255) / 256) * 256;
+        if (max_tokens_64 > 0 && target_tokens_64 > max_tokens_64) {
+            target_tokens_64 = std::max<int64_t>(req_tokens_64, max_tokens_64);
+        }
+        if (target_tokens_64 > INT32_MAX) {
+            target_tokens_64 = req_tokens_64;
+        }
 
         if (prefill_scratch_k_ != nullptr || prefill_scratch_v_ != nullptr) {
             cudaError_t sync_err = cudaDeviceSynchronize();
@@ -8298,19 +8475,37 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_scratch(
             prefill_scratch_cap_tokens_ = 0;
         }
 
-        const size_t bytes = static_cast<size_t>(cfg_.n_head_kv) * req_tokens * cfg_.head_dim * 2u;
+        int32_t alloc_tokens = static_cast<int32_t>(target_tokens_64);
+        size_t bytes = static_cast<size_t>(cfg_.n_head_kv) * alloc_tokens * cfg_.head_dim * 2u;
         void* new_k = nullptr;
         void* new_v = nullptr;
         cudaError_t err = cudaMalloc(&new_k, bytes);
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaMalloc(prefill_scratch_k)");
-        err = cudaMalloc(&new_v, bytes);
+        if (err == cudaSuccess) {
+            err = cudaMalloc(&new_v, bytes);
+            if (err != cudaSuccess) {
+                (void) cudaFree(new_k);
+                new_k = nullptr;
+            }
+        }
+        if (err != cudaSuccess && alloc_tokens > req_tokens) {
+            (void) cudaGetLastError();
+            alloc_tokens = req_tokens;
+            bytes = static_cast<size_t>(cfg_.n_head_kv) * alloc_tokens * cfg_.head_dim * 2u;
+            err = cudaMalloc(&new_k, bytes);
+            if (err == cudaSuccess) {
+                err = cudaMalloc(&new_v, bytes);
+                if (err != cudaSuccess) {
+                    (void) cudaFree(new_k);
+                    new_k = nullptr;
+                }
+            }
+        }
         if (err != cudaSuccess) {
-            (void) cudaFree(new_k);
-            return set_cuda_error(err, "cudaMalloc(prefill_scratch_v)");
+            return set_cuda_error(err, "cudaMalloc(prefill_scratch)");
         }
         prefill_scratch_k_ = new_k;
         prefill_scratch_v_ = new_v;
-        prefill_scratch_cap_tokens_ = req_tokens;
+        prefill_scratch_cap_tokens_ = alloc_tokens;
     }
 
     *out_k = prefill_scratch_k_;
@@ -8321,9 +8516,70 @@ OasisGgmlStatus OasisGgmlPool::ensure_prefill_scratch(
     return OasisGgmlStatus::OK;
 }
 
+OasisGgmlStatus OasisGgmlPool::ensure_prefill_mask(
+    size_t min_bytes,
+    void** out_mask,
+    size_t* out_cap_bytes
+) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (min_bytes == 0 || out_mask == nullptr) {
+        last_error_ = "ensure_prefill_mask: invalid arguments";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (min_bytes > SIZE_MAX - 4095u) {
+        last_error_ = "ensure_prefill_mask: min_bytes overflow";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    const size_t req_bytes = ((min_bytes + 4095u) / 4096u) * 4096u;
+    if (req_bytes > prefill_mask_cap_bytes_ || prefill_mask_f16_ == nullptr) {
+        ScopedCudaDevice dev_guard(cfg_.device_id);
+        if (dev_guard.err != cudaSuccess) {
+            return set_cuda_error(dev_guard.err, "ScopedCudaDevice(ensure_prefill_mask)");
+        }
+
+        constexpr size_t kMinMaskBytes = 4u * 1024u * 1024u;
+        size_t target_bytes = std::max<size_t>(req_bytes, kMinMaskBytes);
+        if (prefill_mask_cap_bytes_ > 0 && prefill_mask_cap_bytes_ <= SIZE_MAX / 2u) {
+            target_bytes = std::max<size_t>(target_bytes, prefill_mask_cap_bytes_ * 2u);
+        }
+
+        if (prefill_mask_f16_ != nullptr) {
+            cudaError_t sync_err = cudaDeviceSynchronize();
+            if (sync_err != cudaSuccess) {
+                return set_cuda_error(sync_err, "cudaDeviceSynchronize(grow_prefill_mask)");
+            }
+            (void) cudaFree(prefill_mask_f16_);
+            prefill_mask_f16_ = nullptr;
+            prefill_mask_cap_bytes_ = 0;
+        }
+
+        size_t alloc_bytes = target_bytes;
+        void* new_mask = nullptr;
+        cudaError_t err = cudaMalloc(&new_mask, alloc_bytes);
+        if (err != cudaSuccess && alloc_bytes > req_bytes) {
+            (void) cudaGetLastError();
+            alloc_bytes = req_bytes;
+            err = cudaMalloc(&new_mask, alloc_bytes);
+        }
+        if (err != cudaSuccess) {
+            return set_cuda_error(err, "cudaMalloc(prefill_mask_f16)");
+        }
+        prefill_mask_f16_ = new_mask;
+        prefill_mask_cap_bytes_ = alloc_bytes;
+    }
+
+    *out_mask = prefill_mask_f16_;
+    if (out_cap_bytes != nullptr) {
+        *out_cap_bytes = prefill_mask_cap_bytes_;
+    }
+    return OasisGgmlStatus::OK;
+}
+
 void OasisGgmlPool::release_prefill_scratch(cudaStream_t stream) {
-    if (prefill_scratch_k_ == nullptr && prefill_scratch_v_ == nullptr) {
+    if (prefill_scratch_k_ == nullptr && prefill_scratch_v_ == nullptr &&
+        prefill_mask_f16_ == nullptr) {
         prefill_scratch_cap_tokens_ = 0;
+        prefill_mask_cap_bytes_ = 0;
         return;
     }
     ScopedCudaDevice dev_guard(cfg_.device_id);
@@ -8340,7 +8596,12 @@ void OasisGgmlPool::release_prefill_scratch(cudaStream_t stream) {
         (void) cudaFree(prefill_scratch_v_);
         prefill_scratch_v_ = nullptr;
     }
+    if (prefill_mask_f16_) {
+        (void) cudaFree(prefill_mask_f16_);
+        prefill_mask_f16_ = nullptr;
+    }
     prefill_scratch_cap_tokens_ = 0;
+    prefill_mask_cap_bytes_ = 0;
 }
 
 OasisGgmlStatus OasisGgmlPool::prefill_materialize_layer_f32(
@@ -9792,6 +10053,17 @@ OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_prefill_scratch(
     return st;
 }
 
+OasisGgmlStatus OasisGgmlMultiSlotPool::ensure_prefill_mask(
+    size_t min_bytes,
+    void** out_mask,
+    size_t* out_cap_bytes
+) {
+    if (!initialized_ || !slots_[0]) return OasisGgmlStatus::NOT_INITIALIZED;
+    const OasisGgmlStatus st = slots_[0]->ensure_prefill_mask(min_bytes, out_mask, out_cap_bytes);
+    if (st != OasisGgmlStatus::OK) last_error_ = slots_[0]->last_error();
+    return st;
+}
+
 void OasisGgmlMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
     if (initialized_ && slots_[0]) {
         slots_[0]->release_prefill_scratch(stream);
@@ -9942,9 +10214,9 @@ OasisGgmlStatus OasisGgmlMultiSlotPool::decode_append_batch_f32(
         seen[s] = true;
     }
 
-    if (has_prefill_scratch()) {
-        release_prefill_scratch(main_stream);
-    }
+    // deliberate: do NOT release prefill scratch here; under -np > 1 interleaved prefill/decode
+    // (or CUDA graph capture), callers cache non-owning scratch wrappers until explicit pool
+    // reset/truncate/copy/import/destroy or release_prefill_scratch().
 
     const int64_t kv_tok_stride = static_cast<int64_t>(cfg_.n_head_kv) * cfg_.head_dim;
     for (int32_t b = 0; b < n_tokens; ++b) {

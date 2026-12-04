@@ -4641,6 +4641,179 @@ void test_sparse_verify_mtp() {
     std::printf("PASS\n");
 }
 
+void test_prefill_pack_a_scratch_and_vec16() {
+    std::printf("[Test 18] Prefill Pack A (geometric scratch/mask growth + vec16 bit-exact parity)... ");
+    std::fflush(stdout);
+
+    // Part A: geometric growth & mask buffer lifecycle
+    {
+        OasisGgmlConfig cfg{};
+        cfg.n_full_layers = 1;
+        cfg.n_head_q = 4;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 6;
+        cfg.max_seq_len = 16384;
+        cfg.transfer_cap_c = 4;
+        cfg.kv_dtype = OasisGgmlDType::F16;
+        cfg.layout = OasisGgmlLayout::GGML_HND;
+        cfg.enable_mask = true;
+
+        OasisGgmlMultiSlotPool mpool;
+        CHECK_OK(mpool.init(cfg, 2));
+        REQUIRE(!mpool.has_prefill_scratch(), "fresh pool must not hold prefill scratch");
+
+        void* k1 = nullptr; void* v1 = nullptr; int32_t cap1 = 0;
+        CHECK_OK(mpool.ensure_prefill_scratch(512, &k1, &v1, &cap1));
+        REQUIRE(k1 != nullptr && v1 != nullptr && cap1 == 4096, "initial geometric scratch cap should be 4096");
+        REQUIRE(mpool.has_prefill_scratch(), "has_prefill_scratch should be true after ensure_prefill_scratch");
+
+        void* k2 = nullptr; void* v2 = nullptr; int32_t cap2 = 0;
+        CHECK_OK(mpool.ensure_prefill_scratch(3072, &k2, &v2, &cap2));
+        REQUIRE(k2 == k1 && v2 == v1 && cap2 == 4096, "sub-capacity scratch request must reuse buffer without realloc");
+
+        void* k3 = nullptr; void* v3 = nullptr; int32_t cap3 = 0;
+        CHECK_OK(mpool.ensure_prefill_scratch(4352, &k3, &v3, &cap3));
+        REQUIRE(cap3 == 8192, "geometric scratch growth should double to 8192");
+
+        void* k4 = nullptr; void* v4 = nullptr; int32_t cap4 = 0;
+        CHECK_OK(mpool.ensure_prefill_scratch(12000, &k4, &v4, &cap4));
+        REQUIRE(cap4 == 16384, "geometric scratch growth should clamp at max_seq_len");
+
+        mpool.release_prefill_scratch();
+        REQUIRE(!mpool.has_prefill_scratch(), "release_prefill_scratch must clear scratch state");
+
+        void* m1 = nullptr; size_t mc1 = 0;
+        CHECK_OK(mpool.ensure_prefill_mask(64u * 1024u, &m1, &mc1));
+        REQUIRE(m1 != nullptr && mc1 == 4u * 1024u * 1024u, "initial mask cap should be 4 MiB");
+        REQUIRE(mpool.has_prefill_scratch(), "has_prefill_scratch must track mask-only allocation");
+
+        void* m2 = nullptr; size_t mc2 = 0;
+        CHECK_OK(mpool.ensure_prefill_mask(2u * 1024u * 1024u, &m2, &mc2));
+        REQUIRE(m2 == m1 && mc2 == mc1, "sub-capacity mask request must reuse buffer");
+
+        void* m3 = nullptr; size_t mc3 = 0;
+        CHECK_OK(mpool.ensure_prefill_mask(5u * 1024u * 1024u, &m3, &mc3));
+        REQUIRE(m3 != nullptr && mc3 == 8u * 1024u * 1024u, "mask growth should double to 8 MiB");
+
+        // Interleaved decode on slot 1 must NOT free prefill K/V/mask scratch needed by slot 0
+        void* kd_k = nullptr; void* kd_v = nullptr; int32_t kd_cap = 0;
+        CHECK_OK(mpool.ensure_prefill_scratch(512, &kd_k, &kd_v, &kd_cap));
+        const size_t tok_elems = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim;
+        float* d_tok = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_tok, tok_elems * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_tok, 0, tok_elems * sizeof(float)));
+        const int32_t dec_slot[1] = {1};
+        const int32_t dec_pos[1]  = {0};
+        CHECK_OK(mpool.decode_append_batch_f32(0, dec_slot, dec_pos, 1, d_tok, d_tok, nullptr, nullptr, nullptr, nullptr));
+        REQUIRE(mpool.has_prefill_scratch(), "decode_append_batch_f32 must not free prefill scratch");
+        void* kd_k2 = nullptr; void* kd_v2 = nullptr; int32_t kd_cap2 = 0;
+        void* m4 = nullptr; size_t mc4 = 0;
+        CHECK_OK(mpool.ensure_prefill_scratch(512, &kd_k2, &kd_v2, &kd_cap2));
+        CHECK_OK(mpool.ensure_prefill_mask(5u * 1024u * 1024u, &m4, &mc4));
+        REQUIRE(kd_k2 == kd_k && kd_v2 == kd_v && kd_cap2 == kd_cap, "decode invalidated prefill K/V scratch");
+        REQUIRE(m4 == m3 && mc4 == mc3, "decode invalidated prefill mask scratch");
+        CHECK_CUDA(cudaFree(d_tok));
+
+        mpool.release_prefill_scratch();
+        REQUIRE(!mpool.has_prefill_scratch(), "release_prefill_scratch must also free mask buffer");
+        mpool.destroy();
+    }
+
+    // Part B: bit-exact parity between vec16 (aligned dst) and scalar (unaligned dst) across F16/BF16 & D=128/256
+    for (int32_t D : {128, 256}) {
+        for (OasisGgmlDType dt : {OasisGgmlDType::F16, OasisGgmlDType::BF16}) {
+            OasisGgmlConfig cfg{};
+            cfg.n_full_layers = 1;
+            cfg.n_head_q = 4;
+            cfg.n_head_kv = 2;
+            cfg.head_dim = D;
+            cfg.block_size = 16;
+            cfg.sink_blocks = 1;
+            cfg.sparse_blocks = 4;
+            cfg.local_blocks = 3;
+            cfg.max_seq_len = 512;
+            cfg.transfer_cap_c = 2;
+            cfg.kv_dtype = dt;
+            cfg.host_quant = OasisHostQuantMode::INT8;
+            cfg.layout = OasisGgmlLayout::GGML_HND;
+            cfg.enable_mask = false;
+
+            OasisGgmlPool pool;
+            CHECK_OK(pool.init(cfg));
+
+            // Prefill 53 tokens (3 full cold blocks = 48 + 5 open-tail tokens), then materialize chunk of 19 tokens into total_kv_len = 256
+            const int32_t P0 = 53;
+            const int32_t N1 = 19;
+            const int32_t total_kv = 256;
+            const int32_t H = cfg.n_head_kv;
+            std::mt19937 rng(static_cast<uint32_t>(D * 13 + (dt == OasisGgmlDType::BF16 ? 7 : 3)));
+            std::uniform_real_distribution<float> dist(-3.5f, 3.5f);
+
+            std::vector<float> h_k0(static_cast<size_t>(P0) * H * D);
+            std::vector<float> h_v0(static_cast<size_t>(P0) * H * D);
+            std::vector<float> h_k1(static_cast<size_t>(N1) * H * D);
+            std::vector<float> h_v1(static_cast<size_t>(N1) * H * D);
+            for (float& x : h_k0) x = dist(rng);
+            for (float& x : h_v0) x = dist(rng);
+            for (float& x : h_k1) x = dist(rng);
+            for (float& x : h_v1) x = dist(rng);
+
+            float *d_k0 = nullptr, *d_v0 = nullptr, *d_k1 = nullptr, *d_v1 = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_k0, h_k0.size() * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_v0, h_v0.size() * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_k1, h_k1.size() * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_v1, h_v1.size() * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(d_k0, h_k0.data(), h_k0.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_v0, h_v0.data(), h_v0.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_k1, h_k1.data(), h_k1.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_v1, h_v1.data(), h_v1.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            CHECK_OK(pool.append_prefill_chunk_f32(0, d_k0, d_v0, 0, P0, OasisGgmlLayout::GGML_NHD));
+
+            const size_t out_bytes = static_cast<size_t>(H) * total_kv * D * 2u;
+            uint8_t *d_vec_k = nullptr, *d_vec_v = nullptr, *d_sca_k = nullptr, *d_sca_v = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_vec_k, out_bytes));
+            CHECK_CUDA(cudaMalloc(&d_vec_v, out_bytes));
+            // +16 bytes so +2 byte offset is in-bounds and forces scalar fallback (vec16_ok == false)
+            CHECK_CUDA(cudaMalloc(&d_sca_k, out_bytes + 16u));
+            CHECK_CUDA(cudaMalloc(&d_sca_v, out_bytes + 16u));
+
+            CHECK_OK(pool.prefill_materialize_layer_f32(
+                0, d_k1, d_v1, P0, N1, total_kv, OasisGgmlLayout::GGML_NHD, d_vec_k, d_vec_v));
+            CHECK_OK(pool.prefill_materialize_layer_f32(
+                0, d_k1, d_v1, P0, N1, total_kv, OasisGgmlLayout::GGML_NHD, d_sca_k + 2u, d_sca_v + 2u));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<uint8_t> h_vec_k(out_bytes), h_vec_v(out_bytes), h_sca_k(out_bytes), h_sca_v(out_bytes);
+            CHECK_CUDA(cudaMemcpy(h_vec_k.data(), d_vec_k, out_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_vec_v.data(), d_vec_v, out_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sca_k.data(), d_sca_k + 2u, out_bytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_sca_v.data(), d_sca_v + 2u, out_bytes, cudaMemcpyDeviceToHost));
+
+            REQUIRE(std::memcmp(h_vec_k.data(), h_sca_k.data(), out_bytes) == 0,
+                    "vec16 materialize K must be bit-identical to scalar");
+            REQUIRE(std::memcmp(h_vec_v.data(), h_sca_v.data(), out_bytes) == 0,
+                    "vec16 materialize V must be bit-identical to scalar");
+
+            CHECK_CUDA(cudaFree(d_k0));
+            CHECK_CUDA(cudaFree(d_v0));
+            CHECK_CUDA(cudaFree(d_k1));
+            CHECK_CUDA(cudaFree(d_v1));
+            CHECK_CUDA(cudaFree(d_vec_k));
+            CHECK_CUDA(cudaFree(d_vec_v));
+            CHECK_CUDA(cudaFree(d_sca_k));
+            CHECK_CUDA(cudaFree(d_sca_v));
+            pool.destroy();
+        }
+    }
+
+    std::printf("PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4673,6 +4846,7 @@ int main() {
     test_shared_kv_layers();
     test_multi_slot_parallel();
     test_sparse_verify_mtp();
+    test_prefill_pack_a_scratch_and_vec16();
 
     // Production model microbenchmarks (Quest INT8 + SphereIndex INT4 WHT)
     run_microbenchmark("Qwen3.6-35B-A3B", 10, 16, 2, 256, 64,  262144, 112, 4, OasisIndexMode::QUEST_INT8);

@@ -23,7 +23,7 @@ Long-context serving hits a memory wall because the KV cache grows linearly with
 
 | Goal | Engine | How it attaches | Starting preset | Guide |
 |---|---|---|---|---|
-| **Local long context (64K to 256K+)** on 24 GB to 80 GB GPUs (`-np 1..256`) | `llama.cpp` | Pinned wiring patch (`ca123ba76`) | `--oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8 --oasiskv-cap 8` | [`integrations/llamacpp/`](integrations/llamacpp/README.md) |
+| **Local long context (64K to 256K+)** on 24 GB to 80 GB GPUs (`-np 1..256`) | `llama.cpp` | Pinned wiring patch (`15dd330d5`) | `--oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8 --oasiskv-cap 8` | [`integrations/llamacpp/`](integrations/llamacpp/README.md) |
 | **Multi-user serving** at high concurrency, optional `NEXTN` MTP and cold sparse prefill | SGLang | Exact-anchor installer `apply_wiring.py` (`a3f0bff5`) | `"pcie_quant": "int8"`, `"index_quant": "int8"`, `"quest_alpha": 0.25`, `"transfer_cap_c": 16` | [`integrations/sglang/`](integrations/sglang/README.md) |
 | **RAM/NVMe prefix caching** on unmodified `vllm serve` | vLLM V1 | Out-of-tree `KVConnectorBase_V1` plugin (Mode 1) | `"cache_mode": "mixed"`, `"pcie_quant": "int8"` | [`integrations/vllm/`](integrations/vllm/README.md) |
 
@@ -49,7 +49,7 @@ Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)*
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
-git -C /tmp/llama.cpp checkout ca123ba76311290ec6ab041dd2058fed8d9f03d2
+git -C /tmp/llama.cpp checkout 15dd330d5529f7fbb158f2b0a9e93cec5fbcf548
 python3 integrations/llamacpp/apply_llamacpp_wiring.py /tmp/llama.cpp
 
 # CUDA architectures: 80 = A100, 86 = RTX 30xx, 89 = L4 / RTX 4090, 90 = H100, 120 = RTX 5090

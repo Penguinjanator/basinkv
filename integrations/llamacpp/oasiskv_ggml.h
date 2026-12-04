@@ -513,7 +513,7 @@ public:
 
     // Lazily allocate/grow a single reusable 1-layer GPU prefill scratch pair
     // `[H_kv, cap_tokens, D]` (in `cfg.kv_dtype`, GGML_HND) shared across all layers.
-    // `cap_tokens` is rounded up to a multiple of 256.
+    // `cap_tokens` grows geometrically (multiple of 256) with exact-size OOM fallback.
     OasisGgmlStatus ensure_prefill_scratch(
         int32_t min_tokens,
         void** out_k,
@@ -521,11 +521,21 @@ public:
         int32_t* out_cap_tokens = nullptr
     );
 
-    // Free the shared 1-layer GPU prefill scratch pair (e.g., on transition to decode or clear).
+    // Lazily allocate/grow a single reusable 1-layer GPU FP16 prefill causal mask buffer
+    // of at least `min_bytes` shared across all layers (grows geometrically with exact-size
+    // OOM fallback; freed by release_prefill_scratch). Eliminates per-chunk ggml_backend_sched
+    // graph reallocations when total_kv_len grows across prefill chunks.
+    OasisGgmlStatus ensure_prefill_mask(
+        size_t min_bytes,
+        void** out_mask,
+        size_t* out_cap_bytes = nullptr
+    );
+
+    // Free the shared 1-layer GPU prefill scratch pair and prefill mask (e.g., on transition to decode or clear).
     void release_prefill_scratch(cudaStream_t stream = nullptr);
 
     bool has_prefill_scratch() const noexcept {
-        return prefill_scratch_k_ != nullptr || prefill_scratch_v_ != nullptr;
+        return prefill_scratch_k_ != nullptr || prefill_scratch_v_ != nullptr || prefill_mask_f16_ != nullptr;
     }
 
     // Exact chunked-prefill materialization for `layer`:
@@ -802,6 +812,8 @@ private:
     void*   prefill_scratch_k_          = nullptr;  // Lazily allocated 1-layer shared prefill scratch K
     void*   prefill_scratch_v_          = nullptr;  // Lazily allocated 1-layer shared prefill scratch V
     int32_t prefill_scratch_cap_tokens_ = 0;        // Capacity in tokens (multiple of 256)
+    void*   prefill_mask_f16_           = nullptr;  // Lazily allocated 1-layer shared FP16 prefill mask
+    size_t  prefill_mask_cap_bytes_     = 0;        // Allocated byte capacity of prefill_mask_f16_
 
     static constexpr int32_t kNonUvaRingSlots = 2;
 
@@ -917,6 +929,11 @@ public:
         void** out_k,
         void** out_v,
         int32_t* out_cap_tokens = nullptr
+    );
+    OasisGgmlStatus ensure_prefill_mask(
+        size_t min_bytes,
+        void** out_mask,
+        size_t* out_cap_bytes = nullptr
     );
     void release_prefill_scratch(cudaStream_t stream = nullptr);
     bool has_prefill_scratch() const noexcept;

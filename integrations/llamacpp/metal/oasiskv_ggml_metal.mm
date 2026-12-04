@@ -960,8 +960,9 @@ struct OasisMetalPoolImpl {
     std::string err;
     bool initialized = false;
     std::vector<OasisMetalLayerState> layers;
-    MBuf scores, signs, scratch_k, scratch_v;
+    MBuf scores, signs, scratch_k, scratch_v, scratch_mask;
     int32_t scratch_cap = 0;
+    size_t scratch_mask_cap_bytes = 0;
 
     // ------------------------------------------------------------------ helpers
     OasisMetalStatus fail(OasisMetalStatus s, const std::string& msg) {
@@ -1388,7 +1389,9 @@ void OasisMetalPoolImpl::destroy() {
     release(signs);
     release(scratch_k);
     release(scratch_v);
+    release(scratch_mask);
     scratch_cap = 0;
+    scratch_mask_cap_bytes = 0;
     initialized = false;
 }
 
@@ -2458,8 +2461,25 @@ OasisMetalStatus OasisMetalPool::ensure_prefill_scratch(int32_t min_tokens, void
     if (min_tokens <= 0 || out_k == nullptr || out_v == nullptr) {
         return impl_->fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_prefill_scratch: invalid arguments");
     }
-    const int32_t cap = static_cast<int32_t>(round_up(static_cast<size_t>(min_tokens), 256));
-    if (cap > impl_->scratch_cap) {
+    const int64_t req64 = ((static_cast<int64_t>(min_tokens) + 255) / 256) * 256;
+    if (req64 <= 0 || req64 > INT32_MAX) {
+        return impl_->fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_prefill_scratch: min_tokens overflow");
+    }
+    const int32_t req = static_cast<int32_t>(req64);
+    if (req > impl_->scratch_cap || impl_->scratch_k.p == nullptr || impl_->scratch_v.p == nullptr) {
+        int64_t target64 = std::max<int64_t>(req64, 4096);
+        if (impl_->scratch_cap > 0) {
+            target64 = std::max<int64_t>(target64, static_cast<int64_t>(impl_->scratch_cap) * 2);
+        }
+        const int64_t max_pad64 = ((static_cast<int64_t>(impl_->cfg.max_seq_len) + 255) / 256) * 256;
+        if (max_pad64 > 0 && target64 > max_pad64) {
+            target64 = std::max<int64_t>(req64, max_pad64);
+        }
+        if (target64 > INT32_MAX) {
+            target64 = req64;
+        }
+        int32_t cap = static_cast<int32_t>(target64);
+
         OASIS_TRY(impl_->sync());
         impl_->release(impl_->scratch_k);
         impl_->release(impl_->scratch_v);
@@ -2468,7 +2488,17 @@ OasisMetalStatus OasisMetalPool::ensure_prefill_scratch(int32_t min_tokens, void
         if (!impl_->alloc(impl_->scratch_k, bytes) || !impl_->alloc(impl_->scratch_v, bytes)) {
             impl_->release(impl_->scratch_k);
             impl_->release(impl_->scratch_v);
-            return OasisMetalStatus::METAL_ERROR;
+            if (cap > req) {
+                cap = req;
+                const size_t exact_bytes = static_cast<size_t>(impl_->cfg.n_head_kv) * cap * impl_->cfg.head_dim * 2u;
+                if (!impl_->alloc(impl_->scratch_k, exact_bytes) || !impl_->alloc(impl_->scratch_v, exact_bytes)) {
+                    impl_->release(impl_->scratch_k);
+                    impl_->release(impl_->scratch_v);
+                    return OasisMetalStatus::METAL_ERROR;
+                }
+            } else {
+                return OasisMetalStatus::METAL_ERROR;
+            }
         }
         impl_->scratch_cap = cap;
     }
@@ -2477,12 +2507,51 @@ OasisMetalStatus OasisMetalPool::ensure_prefill_scratch(int32_t min_tokens, void
     if (out_cap) *out_cap = impl_->scratch_cap;
     return OasisMetalStatus::OK;
 }
+OasisMetalStatus OasisMetalPool::ensure_prefill_mask(size_t min_bytes, void** out_mask, size_t* out_cap_bytes) {
+    if (!impl_->initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (min_bytes == 0 || out_mask == nullptr) {
+        return impl_->fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_prefill_mask: invalid arguments");
+    }
+    if (min_bytes > SIZE_MAX - 4095u) {
+        return impl_->fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_prefill_mask: min_bytes overflow");
+    }
+    const size_t req_bytes = ((min_bytes + 4095u) / 4096u) * 4096u;
+    if (req_bytes > impl_->scratch_mask_cap_bytes || impl_->scratch_mask.p == nullptr) {
+        constexpr size_t kMinMaskBytes = 4u * 1024u * 1024u;
+        size_t alloc_bytes = std::max<size_t>(req_bytes, kMinMaskBytes);
+        if (impl_->scratch_mask_cap_bytes > 0 && impl_->scratch_mask_cap_bytes <= SIZE_MAX / 2u) {
+            alloc_bytes = std::max<size_t>(alloc_bytes, impl_->scratch_mask_cap_bytes * 2u);
+        }
+
+        OASIS_TRY(impl_->sync());
+        impl_->release(impl_->scratch_mask);
+        impl_->scratch_mask_cap_bytes = 0;
+        if (!impl_->alloc(impl_->scratch_mask, alloc_bytes)) {
+            impl_->release(impl_->scratch_mask);
+            if (alloc_bytes > req_bytes) {
+                alloc_bytes = req_bytes;
+                if (!impl_->alloc(impl_->scratch_mask, alloc_bytes)) {
+                    impl_->release(impl_->scratch_mask);
+                    return OasisMetalStatus::METAL_ERROR;
+                }
+            } else {
+                return OasisMetalStatus::METAL_ERROR;
+            }
+        }
+        impl_->scratch_mask_cap_bytes = alloc_bytes;
+    }
+    *out_mask = impl_->scratch_mask.p;
+    if (out_cap_bytes) *out_cap_bytes = impl_->scratch_mask_cap_bytes;
+    return OasisMetalStatus::OK;
+}
 void OasisMetalPool::release_prefill_scratch() {
     if (!impl_->initialized) return;
     (void)impl_->sync();
     impl_->release(impl_->scratch_k);
     impl_->release(impl_->scratch_v);
+    impl_->release(impl_->scratch_mask);
     impl_->scratch_cap = 0;
+    impl_->scratch_mask_cap_bytes = 0;
 }
 
 OasisMetalStatus OasisMetalPool::get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* v) const {
@@ -2866,6 +2935,12 @@ OasisMetalStatus OasisMetalMultiSlotPool::ensure_prefill_scratch(int32_t min_tok
     if (!impl_->initialized || !impl_->slots[0]) return OasisMetalStatus::NOT_INITIALIZED;
     auto* sp = impl_->slots[0].get();
     return impl_->from_slot(sp, sp->ensure_prefill_scratch(min_tokens, out_k, out_v, out_cap_tokens));
+}
+OasisMetalStatus OasisMetalMultiSlotPool::ensure_prefill_mask(size_t min_bytes, void** out_mask,
+                                                              size_t* out_cap_bytes) {
+    if (!impl_->initialized || !impl_->slots[0]) return OasisMetalStatus::NOT_INITIALIZED;
+    auto* sp = impl_->slots[0].get();
+    return impl_->from_slot(sp, sp->ensure_prefill_mask(min_bytes, out_mask, out_cap_bytes));
 }
 void OasisMetalMultiSlotPool::release_prefill_scratch() {
     if (!impl_->initialized || !impl_->slots[0]) return;

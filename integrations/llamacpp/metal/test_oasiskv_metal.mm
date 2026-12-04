@@ -2275,6 +2275,42 @@ void test18_sparse_verify() {
     }
 }
 
+void test19_prefill_scratch_and_mask() {
+    std::printf("[19] geometric prefill scratch & prefill mask buffer lifecycle\n");
+    OasisMetalConfig c = small_cfg();
+    c.n_full_layers = 1;
+    c.max_seq_len = 16384;
+    OasisMetalMultiSlotPool mp;
+    OK(mp.init(c, 2), mp);
+
+    void *k1 = nullptr, *v1 = nullptr, *k2 = nullptr, *v2 = nullptr, *k3 = nullptr, *v3 = nullptr;
+    int32_t cap1 = 0, cap2 = 0, cap3 = 0;
+    OK(mp.ensure_prefill_scratch(512, &k1, &v1, &cap1), mp);
+    CHECK(k1 != nullptr && v1 != nullptr && cap1 == 4096, "initial geometric scratch cap %d != 4096", cap1);
+    OK(mp.ensure_prefill_scratch(3072, &k2, &v2, &cap2), mp);
+    CHECK(k2 == k1 && v2 == v1 && cap2 == 4096, "sub-capacity scratch reallocated unexpectedly");
+    OK(mp.ensure_prefill_scratch(4352, &k3, &v3, &cap3), mp);
+    CHECK(cap3 == 8192, "doubled scratch cap %d != 8192", cap3);
+    CHECK(mp.ensure_prefill_scratch(INT32_MAX, &k3, &v3, &cap3) == OasisMetalStatus::INVALID_ARGUMENT,
+          "INT32_MAX scratch request must fail closed");
+
+    void *m1 = nullptr, *m2 = nullptr, *m3 = nullptr;
+    size_t mc1 = 0, mc2 = 0, mc3 = 0;
+    OK(mp.ensure_prefill_mask(64u * 1024u, &m1, &mc1), mp);
+    CHECK(m1 != nullptr && mc1 == 4u * 1024u * 1024u, "initial mask cap %zu != 4 MiB", mc1);
+    OK(mp.ensure_prefill_mask(2u * 1024u * 1024u, &m2, &mc2), mp);
+    CHECK(m2 == m1 && mc2 == mc1, "sub-capacity mask reallocated unexpectedly");
+    OK(mp.ensure_prefill_mask(5u * 1024u * 1024u, &m3, &mc3), mp);
+    CHECK(m3 != nullptr && mc3 == 8u * 1024u * 1024u, "doubled mask cap %zu != 8 MiB", mc3);
+
+    mp.release_prefill_scratch();
+    void* m4 = nullptr;
+    size_t mc4 = 0;
+    OK(mp.ensure_prefill_mask(1024u, &m4, &mc4), mp);
+    CHECK(m4 != nullptr && mc4 == 4u * 1024u * 1024u, "post-release mask cap %zu != 4 MiB", mc4);
+    mp.release_prefill_scratch();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2301,7 +2337,8 @@ int main(int argc, char** argv) {
                          test5_sphere,    test6_wht4,           test7_okvs1,          test8_shared,
                          test9_multislot, test10_buffers,       test11_cmdbuf,        test12_boundary,
                          test13_big_d,    test14_head_masks,    test15_alias_reset_truncate,
-                         test16_multislot_v7, test17_import_rollback, test18_sparse_verify, bench_128k};
+                         test16_multislot_v7, test17_import_rollback, test18_sparse_verify,
+                         test19_prefill_scratch_and_mask, bench_128k};
     const int n_tests = static_cast<int>(sizeof(tests) / sizeof(tests[0]));
     int only = 0;
     bool no_bench = false;
