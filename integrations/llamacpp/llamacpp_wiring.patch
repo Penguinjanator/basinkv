@@ -402,11 +402,44 @@ index 0000000..e5567d7
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 0007fa1..8444c87 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2301,6 +2301,18 @@ extern "C" {
+             struct ggml_tensor * table,
+             struct ggml_tensor * indices);
+ 
++    // Inline indexed bias: like ggml_flash_attn_ext_add_indexed_bias, but without mask or indices tensors.
++    // The causal mask (key > q_pos_base + query -> -inf) and clamped relative-distance bin
++    // min((q_pos_base + query) - key, n_relative_extent) are derived inside the GPU attention kernel.
++    // Single-sequence causal launches only (q->ne[3] == 1, mask == NULL, max_bias == 0).
++    GGML_API bool ggml_flash_attn_ext_has_inline_bias(const struct ggml_tensor * a);
++
++    GGML_API void ggml_flash_attn_ext_set_inline_bias(
++            struct ggml_tensor * a,
++            struct ggml_tensor * table,
++            int32_t              q_pos_base,
++            int32_t              n_relative_extent);
++
+     // TODO: needs to be adapted to ggml_flash_attn_ext
+     GGML_API struct ggml_tensor * ggml_flash_attn_back(
+             struct ggml_context * ctx,
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index ddb86ed..106336b 100644
+index ddb86ed..54fd401 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -490,6 +490,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -442,7 +442,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+ 
+     switch (op->op) {
+         case GGML_OP_FLASH_ATTN_EXT:
+-            return ggml_validate_flash_attn_ext_indexed_bias(op);
++            // inline indexed bias synthesizes the causal mask and bias indices in the GPU tile kernel
++            return !ggml_flash_attn_ext_has_inline_bias(op) && ggml_validate_flash_attn_ext_indexed_bias(op);
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
+             return
+@@ -490,6 +491,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
              return ggml_is_contiguous(op->src[0]);
          case GGML_OP_SSM_SCAN:
              return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
@@ -422,6 +455,109 @@ index ddb86ed..106336b 100644
          default:
              return true;
      }
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 61dfd22..30ff1af 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9723,6 +9723,7 @@ void ggml_compute_forward_flash_attn_ext(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+     GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(dst));
++    GGML_ASSERT(!ggml_flash_attn_ext_has_inline_bias(dst));
+     switch (ggml_prec_get_acc(dst)) {
+         case GGML_PREC_UNDEFINED:
+         case GGML_PREC_F32:
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index c9f212f..9b184c8 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -22,17 +22,31 @@
+ 
+ struct fattn_indexed_bias {
+     const float   * table;
+-    const int32_t * indices;
++    const int32_t * indices; // nullptr: derive causal mask and clamped relative-distance bin from q_pos_base
+     int64_t n_bins;
+     int64_t n_keys;
+     int64_t query_stride;
++    int32_t q_pos_base;      // inline mode only: sequence position of query 0
++    int32_t rel_extent;      // inline mode only: distance clamp matching materialized rel_pos
+ 
+     __device__ fattn_indexed_bias for_head(int64_t first_query, int head) const {
+-        return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride};
++        return {table + first_query*query_stride + head*n_bins,
++                indices ? indices + first_query*n_keys : nullptr,
++                n_bins, n_keys, query_stride, q_pos_base, rel_extent};
+     }
+ 
+     __device__ float add(float mask, int query, int key) const {
+-        const int bin = indices[query*n_keys + key];
++        if (indices == nullptr) {
++            // inline: mask is 0, causal visibility and clamped relative-distance bin come from q_pos_base
++            const int q_pos = q_pos_base + query;
++            if (key > q_pos) {
++                return -INFINITY;
++            }
++            const int dist = q_pos - key;
++            const int bin  = dist < rel_extent ? dist : rel_extent;
++            return bin < n_bins ? mask + table[query*query_stride + bin] : mask;
++        }
++        const int bin = indices[(int64_t) query*n_keys + key];
+         return bin >= 0 && bin < n_bins ? mask + table[query*query_stride + bin] : mask;
+     }
+ };
+@@ -1622,10 +1636,12 @@ void launch_fattn(
+         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+         fattn_indexed_bias{has_bias ? (const float   *) bias_table->data : nullptr,
+-                           has_bias ? (const int32_t *) bias_indices->data : nullptr,
++                           has_bias && bias_indices ? (const int32_t *) bias_indices->data : nullptr,
+                            has_bias ? bias_table->ne[0] : 0,
+-                           has_bias ? bias_indices->ne[0] : 0,
+-                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}
++                           has_bias && bias_indices ? bias_indices->ne[0] : 0,
++                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0,
++                           has_bias && !bias_indices ? ggml_get_op_params_i32(KQV, 6) : 0,
++                           has_bias && !bias_indices ? ggml_get_op_params_i32(KQV, 7) : 0}
+     );
+     CUDA_CHECK(cudaGetLastError());
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 2b96255..1a9a59c 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -537,7 +537,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+                 if (indexed_bias || ncols2 > 1 || mask) {
+                     const int k = k_VKQ_0 + i_KQ;
+                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
+-                    const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
++                    const float m = mask ? __half2float(mask[int64_t(j)*stride_mask + k]) : 0.0f;
+                     KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(indexed_bias ? bias.add(m, j, k) : m);
+                 }
+ 
+@@ -775,7 +775,7 @@ static __global__ void flash_attn_tile(
+     const T_K   * K_h2 = K + s13*sequence + s12*(head0 / gqa_ratio);
+     const T_V   * V_h2 = V + s23*sequence + s22*(head0 / gqa_ratio); // K and V have same shape
+ 
+-    const half * maskh = indexed_bias || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
++    const half * maskh = mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
+ 
+     const int stride_K2   = s11;
+     const int stride_V2   = s21;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 6e83727..9306a7d 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -697,7 +697,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
+             return BEST_FATTN_KERNEL_NONE;
+         }
+-        if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
++        if (!ggml_flash_attn_ext_has_inline_bias(dst) &&
++                logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
+                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+             return BEST_FATTN_KERNEL_VEC;
+         }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index f2b3740..babcac7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -3202,6 +3338,98 @@ index 0000000..fd82381
 +    };
 +    return &api;
 +}
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index b024254..a1e5eda 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -2818,7 +2818,9 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
+ 
+ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     GGML_UNUSED(dev);
+-    GGML_UNUSED(op);
++    if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_has_inline_bias(op)) {
++        return false;
++    }
+     //TODO: call the remote backend and cache the results
+     return true;
+ }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index ba1a648..997e336 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16875,6 +16875,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 if (op->src[5] != nullptr) {
+                     return false;
+                 }
++                if (ggml_flash_attn_ext_has_inline_bias(op)) {
++                    return false;
++                }
+                 if (ggml_flash_attn_ext_has_indexed_bias(op) &&
+                     ((uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
+                     return false;
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index e3d5819..1764baa 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5561,6 +5561,23 @@ bool ggml_validate_flash_attn_ext_indexed_bias(const struct ggml_tensor * a) {
+     const struct ggml_tensor * k    = a->src[1];
+     const struct ggml_tensor * mask = a->src[3];
+     const struct ggml_tensor * rows = a->src[5];
++
++    // Inline mode: no mask and no index matrix; both causal mask and clamped distance bin
++    // are derived from q_pos_base and n_relative_extent inside the GPU attention kernel.
++    if (indices == NULL) {
++        float max_bias = 0.0f;
++        memcpy(&max_bias, (const float *) a->op_params + 1, sizeof(float));
++        const int32_t q_pos_base = ggml_get_op_params_i32(a, 6);
++        const int32_t rel_extent = ggml_get_op_params_i32(a, 7);
++        return q && k && a->src[2] && mask == NULL && rows == NULL && table &&
++            max_bias == 0.0f &&
++            q->ne[3] == 1 &&
++            q_pos_base >= 0 && rel_extent >= 0 &&
++            (q->ne[1] == 0 || q->ne[1] - 1 <= INT32_MAX - q_pos_base) &&
++            table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[0] > 0 && table->ne[1] == q->ne[2] &&
++            table->ne[2] == q->ne[1] && table->ne[3] == 1;
++    }
++
+     return q && k && a->src[2] && mask && table && indices &&
+         mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
+         mask->ne[0] == (rows ? rows->ne[0] : k->ne[1]) && mask->ne[1] == q->ne[1] &&
+@@ -5577,9 +5594,34 @@ void ggml_flash_attn_ext_add_indexed_bias(
+         struct ggml_tensor * table,
+         struct ggml_tensor * indices) {
+     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    GGML_ASSERT((table == NULL) == (indices == NULL));
+     a->src[6] = table;
+     a->src[7] = indices;
+     ggml_set_op_params_i32(a, 5, table != NULL);
++    ggml_set_op_params_i32(a, 6, 0);
++    ggml_set_op_params_i32(a, 7, 0);
++    GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(a));
++}
++
++bool ggml_flash_attn_ext_has_inline_bias(const struct ggml_tensor * a) {
++    return ggml_flash_attn_ext_has_indexed_bias(a) && a->src[7] == NULL;
++}
++
++void ggml_flash_attn_ext_set_inline_bias(
++        struct ggml_tensor * a,
++        struct ggml_tensor * table,
++        int32_t              q_pos_base,
++        int32_t              n_relative_extent) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    GGML_ASSERT(table != NULL);
++    GGML_ASSERT(a->src[3] == NULL);
++    GGML_ASSERT(q_pos_base >= 0);
++    GGML_ASSERT(n_relative_extent >= 0);
++    a->src[6] = table;
++    a->src[7] = NULL;
++    ggml_set_op_params_i32(a, 5, 1);
++    ggml_set_op_params_i32(a, 6, q_pos_base);
++    ggml_set_op_params_i32(a, 7, n_relative_extent);
+     GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(a));
+ }
+ 
 diff --git a/include/llama.h b/include/llama.h
 index 9cc17a8..11ad074 100644
 --- a/include/llama.h
@@ -3239,6 +3467,19 @@ index 9cc17a8..11ad074 100644
      };
  
      struct llama_model_tensor_override {
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index 3391cb4..b762c4f 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -462,7 +462,7 @@ bool llama_batch_allocr::init(
+                 }
+             }
+ 
+-            if (seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
++            if ((int64_t) seq_pos_max(s) - (int64_t) seq_pos_min(s) + 1 > (int64_t) seq_pos[s].size()) {
+                 LLAMA_LOG_ERROR("%s: sequence %d positions are not continuous\n", __func__, s);
+                 return false;
+             }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index aa0b930..be7188b 100644
 --- a/src/llama-context.cpp
@@ -3361,10 +3602,20 @@ index c71582a..c2add8d 100644
 +    llama_oasiskv_params oasiskv;
  };
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a96577f..59d7a0e 100644
+index a96577f..9392c9d 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -704,7 +704,9 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
+@@ -18,7 +18,9 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <cassert>
++#include <climits>
+ #include <cmath>
++#include <cstdlib>
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
+@@ -704,7 +706,9 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
  }
  
  void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
@@ -3375,7 +3626,7 @@ index a96577f..59d7a0e 100644
      if (self_k_idxs && self_k_idxs->buffer) {
          mctx->set_input_k_idxs(self_k_idxs, ubatch);
      }
-@@ -713,7 +715,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+@@ -713,7 +717,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
      }
  
      // the mask is left unallocated when the graph only stores K/V without attending
@@ -3384,7 +3635,7 @@ index a96577f..59d7a0e 100644
      if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
          mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
      }
-@@ -724,6 +726,10 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -724,6 +728,10 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
  
      this->mctx = mctx;
  
@@ -3395,7 +3646,7 @@ index a96577f..59d7a0e 100644
      bool res = true;
  
      res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
-@@ -841,7 +847,9 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
+@@ -841,7 +849,9 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
  }
  
  void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
@@ -3406,7 +3657,7 @@ index a96577f..59d7a0e 100644
      if (self_k_idxs && self_k_idxs->buffer) {
          mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
          if (self_v_idxs) {
-@@ -850,7 +858,9 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+@@ -850,7 +860,9 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
      }
  
      // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
@@ -3417,7 +3668,7 @@ index a96577f..59d7a0e 100644
  
      // swa tensors may not be allocated if there are no SWA attention layers
      if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
-@@ -868,10 +878,14 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
+@@ -868,10 +880,14 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
  
      this->mctx = mctx;
  
@@ -3434,23 +3685,23 @@ index a96577f..59d7a0e 100644
          res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
        //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
      }
-@@ -1270,11 +1284,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+@@ -1270,11 +1286,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
  }
  
  void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 -    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
 -    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 +    mctx->get_attn()->set_oasis_step(ubatch, cparams.causal_attn);
- 
--    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
--    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
++
 +    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
 +        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
 +    }
 +    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
 +        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 +    }
-+
+ 
+-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
+-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 +    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA or OasisKV)
 +    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
 +        mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
@@ -3458,7 +3709,7 @@ index a96577f..59d7a0e 100644
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
-@@ -1296,6 +1318,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+@@ -1296,6 +1320,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
  
      this->mctx = mctx;
  
@@ -3469,7 +3720,7 @@ index a96577f..59d7a0e 100644
      bool res = true;
  
      res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
-@@ -1363,7 +1389,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+@@ -1363,7 +1391,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
  void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
      const auto * attn_ctx = mctx->get_attn();
  
@@ -3480,7 +3731,7 @@ index a96577f..59d7a0e 100644
      if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
          attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
          attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
-@@ -1403,12 +1431,16 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
+@@ -1403,12 +1433,16 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
  
      this->mctx = mctx;
  
@@ -3501,7 +3752,7 @@ index a96577f..59d7a0e 100644
          res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
        //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
      }
-@@ -1436,7 +1468,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
+@@ -1436,7 +1470,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
  void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
      const auto * attn_ctx = mctx->get_attn();
  
@@ -3512,7 +3763,7 @@ index a96577f..59d7a0e 100644
      if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
          attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
          attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
-@@ -1446,7 +1480,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+@@ -1446,7 +1482,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
          attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
      }
  
@@ -3521,7 +3772,7 @@ index a96577f..59d7a0e 100644
          attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
      }
  
-@@ -1460,7 +1494,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+@@ -1460,7 +1496,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
          attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
      }
  
@@ -3530,7 +3781,7 @@ index a96577f..59d7a0e 100644
          attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
      }
  
-@@ -1484,14 +1518,18 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+@@ -1484,14 +1520,18 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
  
      this->mctx = mctx;
  
@@ -3553,7 +3804,7 @@ index a96577f..59d7a0e 100644
          res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
      }
  
-@@ -3469,6 +3507,153 @@ static ggml_tensor * build_attn_scale_kv_output(
+@@ -3469,6 +3509,224 @@ static ggml_tensor * build_attn_scale_kv_output(
      return cur;
  }
  
@@ -3627,6 +3878,9 @@ index a96577f..59d7a0e 100644
 +    ggml_tensor * v_fa       = nullptr;
 +    ggml_tensor * mask_fa    = nullptr;
 +    ggml_tensor * rel_pos_fa = nullptr;
++    int64_t       start_pos       = 0;
++    int64_t       total_kv_len    = 0;
++    bool          try_inline_bias = false;
 +
 +    if (is_decode_batch) {
 +        // Single-slot or batched multi-slot decode path: wait + append + mask/rel_pos refresh in-place, zero-copy (or 1-layer gather) hot slab FA
@@ -3646,14 +3900,48 @@ index a96577f..59d7a0e 100644
 +        }
 +    } else {
 +        // Exact chunked prompt prefill path: materialize full prefix from host INT8/WHT-INT4 + open tail + cur_kv
-+        // into the pool's shared 1-layer GPU scratch, paired with a shared ne[2]=1 causal FP16 mask.
-+        const int64_t start_pos    = (ubatch.pos && ubatch.n_tokens > 0) ? ubatch.pos[0] : 0;
-+        const int64_t total_kv_len = GGML_PAD(start_pos + n_tokens, 256);
++        // into the pool's shared 1-layer GPU scratch, paired with a shared ne[2]=1 causal FP16 mask (or inline mask+bias).
++        start_pos = (ubatch.pos && ubatch.n_tokens > 0) ? (int64_t) ubatch.pos[0] : 0;
++        GGML_ASSERT(start_pos >= 0 && n_tokens > 0 && start_pos <= (int64_t) INT32_MAX - 255 - n_tokens);
++        total_kv_len = GGML_PAD(start_pos + n_tokens, 256);
 +
 +        mctx_cur->build_oasis_prefill_materialize(ctx0, il, q_cur, k_cur, v_cur, total_kv_len, &k_fa, &v_fa);
-+        mask_fa = mctx_cur->build_oasis_prefill_mask(ctx0, il, k_fa, n_tokens, total_kv_len);
-+        if (bias_table) {
-+            rel_pos_fa = mctx_cur->build_oasis_prefill_rel_pos(ctx0, il, k_fa, n_tokens, total_kv_len);
++
++        // Inline indexed bias derives both the causal mask and the clamped relative-distance bin inside
++        // the GPU FlashAttention tile kernel, dropping the two [total_kv_len, n_tokens] prefill transients.
++        // Defaults ON for eligible CUDA/ROCm launches; set OASISKV_INLINE_BIAS=0 to force the materialized I32 path.
++        static const bool oasis_inline_bias = [] {
++            const char * env = getenv("OASISKV_INLINE_BIAS");
++            return env == nullptr || atoi(env) != 0;
++        }();
++
++        bool pos_contiguous = true;
++        if (!mctx_cur->is_oasis_reserve()) {
++            if (ubatch.n_seqs_unq != 1 || !ubatch.pos) {
++                pos_contiguous = false;
++            } else {
++                for (int64_t r = 0; r < n_tokens; ++r) {
++                    if ((int64_t) ubatch.pos[r] != start_pos + r) {
++                        pos_contiguous = false;
++                        break;
++                    }
++                }
++            }
++        }
++
++        try_inline_bias = oasis_inline_bias &&
++                          bias_table != nullptr &&
++                          cparams.causal_attn &&
++                          hparams.f_max_alibi_bias == 0.0f &&
++                          hparams.n_relative_extent > 0 &&
++                          q_fa->ne[3] == 1 &&
++                          pos_contiguous;
++
++        if (!try_inline_bias) {
++            mask_fa = mctx_cur->build_oasis_prefill_mask(ctx0, il, k_fa, n_tokens, total_kv_len);
++            if (bias_table) {
++                rel_pos_fa = mctx_cur->build_oasis_prefill_rel_pos(ctx0, il, k_fa, n_tokens, total_kv_len);
++            }
 +        }
 +    }
 +
@@ -3661,7 +3949,6 @@ index a96577f..59d7a0e 100644
 +            ctx0, q_fa, k_fa, v_fa, mask_fa,
 +            kq_scale, hparams.f_max_alibi_bias,
 +            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-+    gctx.res->add_fused_node({ LLM_FUSED_OP_FLASH_ATTN, cur, il });
 +
 +    ggml_flash_attn_ext_add_sinks(cur, sinks);
 +    ggml_flash_attn_ext_set_n_kv_max(cur, 0);
@@ -3671,8 +3958,43 @@ index a96577f..59d7a0e 100644
 +        if (!ggml_is_contiguous(bias_table)) {
 +            bias_table = ggml_cont(ctx0, bias_table);
 +        }
-+        ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, rel_pos_fa);
++        if (try_inline_bias) {
++            ggml_flash_attn_ext_set_inline_bias(
++                    cur, bias_table,
++                    (int32_t) start_pos,
++                    (int32_t) hparams.n_relative_extent);
++
++            ggml_backend_dev_t layer_dev = gctx.model.dev_layer(il);
++            ggml_backend_t layer_backend = nullptr;
++            if (gctx.sched && layer_dev) {
++                const int n_backends = ggml_backend_sched_get_n_backends(gctx.sched);
++                for (int bi = 0; bi < n_backends; ++bi) {
++                    ggml_backend_t b = ggml_backend_sched_get_backend(gctx.sched, bi);
++                    if (b && ggml_backend_get_device(b) == layer_dev) {
++                        layer_backend = b;
++                        break;
++                    }
++                }
++            }
++
++            const bool inline_ok = layer_backend != nullptr &&
++                                   ggml_backend_dev_supports_op(layer_dev, cur);
++            if (inline_ok) {
++                ggml_backend_sched_set_tensor_backend(gctx.sched, cur, layer_backend);
++            } else {
++                // Backend does not support inline indexed bias (e.g., Metal, CPU, RPC, or unsupported D/softcap);
++                // fall back cleanly to the materialized FP16 mask + I32 rel_pos tensors before graph expansion.
++                mask_fa    = mctx_cur->build_oasis_prefill_mask(ctx0, il, k_fa, n_tokens, total_kv_len);
++                rel_pos_fa = mctx_cur->build_oasis_prefill_rel_pos(ctx0, il, k_fa, n_tokens, total_kv_len);
++                cur->src[3] = mask_fa;
++                ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, rel_pos_fa);
++            }
++        } else {
++            ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, rel_pos_fa);
++        }
 +    }
++
++    gctx.res->add_fused_node({ LLM_FUSED_OP_FLASH_ATTN, cur, il });
 +
 +    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
 +
@@ -3707,7 +4029,7 @@ index a96577f..59d7a0e 100644
  ggml_tensor * llm_graph_context::build_attn(
          llm_graph_input_attn_kv * inp,
          ggml_tensor * wo,
-@@ -3497,6 +3682,12 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3497,6 +3755,12 @@ ggml_tensor * llm_graph_context::build_attn(
  
      build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
  
@@ -3720,7 +4042,7 @@ index a96577f..59d7a0e 100644
      // these nodes are added to the graph together so that they are not reordered
      // by doing so, the number of splits in the graph is reduced
      // expand k later to enable rope fusion which directly writes into k-v cache
-@@ -3787,6 +3978,13 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -3787,6 +4051,13 @@ static ggml_tensor * build_attn_iswa_impl(
  
      build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
  
@@ -3749,7 +4071,7 @@ index 0aca733..0e36266 100644
  };
  
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 8ce8e01..8f44b3d 100644
+index 8ce8e01..caaa716 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
 @@ -6,6 +6,7 @@
@@ -3834,12 +4156,15 @@ index 8ce8e01..8f44b3d 100644
      kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
      kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
  }
-@@ -157,6 +188,29 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
+@@ -157,6 +188,32 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
  }
  
  llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
 +    if (kv_base && kv_base->is_oasis_enabled()) {
 +        kv_base->set_oasis_batch_allow_verify(!embd_all);
++        if (!kv_base->validate_oasis_batch(balloc.get_batch())) {
++            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
++        }
 +        if (kv_base->get_n_seq_max() > 1) {
 +            std::vector<llama_ubatch> ubatches;
 +            if (kv_base->split_oasis_ubatches(balloc, n_ubatch, ubatches, /*n_rs_tail =*/ 0, /*allow_verify =*/ !embd_all)) {
@@ -3864,7 +4189,7 @@ index 8ce8e01..8f44b3d 100644
      // first try simple split
      do {
          if (!unified) {
-@@ -254,14 +308,24 @@ bool llama_kv_cache_iswa::get_can_shift() const {
+@@ -254,14 +311,24 @@ bool llama_kv_cache_iswa::get_can_shift() const {
             kv_base->get_size() == kv_swa->get_size();
  }
  
@@ -3924,7 +4249,7 @@ index 65aba2a..63141be 100644
      void clear(bool data) override;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c744431..af868cd 100644
+index c744431..289eef1 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
@@ -4780,7 +5105,7 @@ index c744431..af868cd 100644
      auto ret = ctxs_bufs.memory_breakdown();
  
      for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
-@@ -740,22 +1535,35 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
+@@ -740,22 +1535,38 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
              uint32_t n_ubatch,
              bool embd_all) {
      do {
@@ -4788,6 +5113,9 @@ index c744431..af868cd 100644
 -
 +        if (oasis_enabled) {
 +            set_oasis_batch_allow_verify(!embd_all);
++            if (!validate_oasis_batch(balloc.get_batch())) {
++                break;
++            }
 +        }
          std::vector<llama_ubatch> ubatches;
 -        while (true) {
@@ -4796,13 +5124,13 @@ index c744431..af868cd 100644
 -            if (ubatch.n_tokens == 0) {
 +        if (oasis_enabled && n_seq_max > 1) {
 +            if (!split_oasis_ubatches(balloc, n_ubatch, ubatches, /*n_rs_tail =*/ 0, /*allow_verify =*/ !embd_all)) {
-+                break;
-+            }
+                 break;
+             }
 +        } else {
 +            if (oasis_enabled && is_oasis_slot_poisoned(0)) {
 +                LLAMA_LOG_ERROR("%s: OasisKV slot 0 is poisoned after an earlier backend failure; clear or reset the cache before reuse\n", __func__);
-                 break;
-             }
++                break;
++            }
 +            balloc.split_reset();
  
 -            ubatches.push_back(std::move(ubatch)); // NOLINT
@@ -4827,11 +5155,20 @@ index c744431..af868cd 100644
          }
  
          auto sinfos = prepare(ubatches);
-@@ -783,6 +1591,24 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
+@@ -783,6 +1594,60 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
  }
  
  llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
 +    if (oasis_enabled) {
++        int32_t max_seq_len = INT32_MAX - 255;
++        for (const auto & dp : oasis_pools) {
++            if (dp && dp->cfg.max_seq_len > 0) {
++                max_seq_len = std::min<int32_t>(max_seq_len, dp->cfg.max_seq_len);
++            }
++        }
++        const int32_t max_pos = std::min<int32_t>(max_seq_len - 1, INT32_MAX - 256);
++        std::vector<llama_pos> seq_next_pos(n_seq_max, -1);
++        std::vector<uint8_t>   seq_seen(n_seq_max, 0);
 +        for (const auto & ubatch : ubatches) {
 +            if (ubatch.n_seqs_unq > 0 && ubatch.seq_id_unq) {
 +                for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -4846,13 +5183,40 @@ index c744431..af868cd 100644
 +                LLAMA_LOG_ERROR("%s: OasisKV slot 0 is poisoned after an earlier backend failure; clear or reset the cache before reuse\n", __func__);
 +                return {};
 +            }
++            if (ubatch.n_tokens > 0) {
++                if (!ubatch.pos) {
++                    LLAMA_LOG_ERROR("%s: OasisKV ubatch missing token positions\n", __func__);
++                    return {};
++                }
++                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                    const llama_seq_id sid = (ubatch.seq_id && ubatch.seq_id[i] && ubatch.n_seq_id && ubatch.n_seq_id[i] > 0)
++                            ? ubatch.seq_id[i][0] : 0;
++                    if (sid < 0 || (uint32_t) sid >= n_seq_max) {
++                        LLAMA_LOG_ERROR("%s: OasisKV seq_id %d out of range [0, %u)\n", __func__, sid, n_seq_max);
++                        return {};
++                    }
++                    const llama_pos pos = ubatch.pos[i];
++                    if (pos < 0 || pos > max_pos) {
++                        LLAMA_LOG_ERROR("%s: OasisKV token %u position %d out of configured capacity [0, %d]\n",
++                                __func__, i, pos, max_pos);
++                        return {};
++                    }
++                    if (seq_seen[(uint32_t) sid] && pos != seq_next_pos[(uint32_t) sid]) {
++                        LLAMA_LOG_ERROR("%s: OasisKV requires strictly contiguous (+1) positions within a sequence batch (seq %d expected pos %d, got %d)\n",
++                                __func__, sid, seq_next_pos[(uint32_t) sid], pos);
++                        return {};
++                    }
++                    seq_seen[(uint32_t) sid]     = 1;
++                    seq_next_pos[(uint32_t) sid] = pos + 1;
++                }
++            }
 +        }
 +    }
 +
      llama_kv_cache::slot_info_vec_t res;
  
      struct state_t {
-@@ -1223,6 +2049,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1223,6 +2088,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -4862,7 +5226,7 @@ index c744431..af868cd 100644
      // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
      if (model.arch == LLM_ARCH_STEP35) {
          return false;
-@@ -1295,6 +2124,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+@@ -1295,6 +2163,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
  }
  
  uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -4873,7 +5237,7 @@ index c744431..af868cd 100644
      uint32_t result = 0;
  
      // pad the n_kv value so that the graph remains constant across batches and can be reused
-@@ -1374,6 +2207,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
+@@ -1374,6 +2246,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
  }
  
  uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -4883,7 +5247,7 @@ index c744431..af868cd 100644
      if (n_stream != 1) {
          return 0;
      }
-@@ -1510,64 +2346,918 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
+@@ -1510,64 +2385,960 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
          k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
      }
  
@@ -5013,28 +5377,23 @@ index c744431..af868cd 100644
 +    return true;
 +}
 +
-+bool llama_kv_cache::split_oasis_ubatches(
-+        llama_batch_allocr & balloc,
-+        uint32_t n_ubatch,
-+        std::vector<llama_ubatch> & out_ubatches,
-+        uint32_t n_rs_tail,
-+        bool allow_verify) const {
-+    const auto & batch = balloc.get_batch();
-+    if (batch.n_tokens <= 0 || n_ubatch == 0) {
++bool llama_kv_cache::validate_oasis_batch(const llama_batch & batch) const {
++    if (batch.n_tokens <= 0) {
 +        return false;
 +    }
-+    if (n_rs_tail > 0 && n_ubatch < n_rs_tail) {
-+        LLAMA_LOG_ERROR("%s: n_ubatch (%u) is smaller than required recurrent rollback tail (%u)\n",
-+                __func__, n_ubatch, n_rs_tail);
++    if (!batch.pos) {
++        LLAMA_LOG_ERROR("%s: OasisKV batch missing token positions\n", __func__);
 +        return false;
 +    }
-+
-+    // Validate all tokens have single seq_id in [0, n_seq_max), record sequence order & counts,
-+    // and detect pure 1-token decode vs equal-length multi-slot verify batches.
-+    std::vector<uint32_t> seq_counts(n_seq_max, 0);
-+    std::vector<uint32_t> seq_order;
-+    bool has_multi_tok_seq = false;
-+    bool all_output_and_pos_gt0 = (batch.logits != nullptr && batch.pos != nullptr);
++    int32_t max_seq_len = INT32_MAX - 255;
++    for (const auto & dp : oasis_pools) {
++        if (dp && dp->cfg.max_seq_len > 0) {
++            max_seq_len = std::min<int32_t>(max_seq_len, dp->cfg.max_seq_len);
++        }
++    }
++    const int32_t max_pos = std::min<int32_t>(max_seq_len - 1, INT32_MAX - 256);
++    std::vector<llama_pos> seq_next_pos(n_seq_max, -1);
++    std::vector<uint8_t>   seq_seen(n_seq_max, 0);
 +    for (int32_t i = 0; i < batch.n_tokens; ++i) {
 +        if (!batch.n_seq_id || batch.n_seq_id[i] != 1 || !batch.seq_id || !batch.seq_id[i]) {
 +            LLAMA_LOG_ERROR("%s: OasisKV does not support coupled multi-sequence tokens (token %d has n_seq_id=%d); use seq_cp to share prefixes across slots\n",
@@ -5051,6 +5410,49 @@ index c744431..af868cd 100644
 +                    __func__, sid);
 +            return false;
 +        }
++        const llama_pos pos = batch.pos[i];
++        if (pos < 0 || pos > max_pos) {
++            LLAMA_LOG_ERROR("%s: OasisKV token %d position %d out of configured capacity [0, %d]\n",
++                    __func__, i, pos, max_pos);
++            return false;
++        }
++        if (seq_seen[(uint32_t) sid] && pos != seq_next_pos[(uint32_t) sid]) {
++            LLAMA_LOG_ERROR("%s: OasisKV requires strictly contiguous (+1) positions within a multi-token sequence batch (seq %d expected pos %d, got %d)\n",
++                    __func__, sid, seq_next_pos[(uint32_t) sid], pos);
++            return false;
++        }
++        seq_seen[(uint32_t) sid]     = 1;
++        seq_next_pos[(uint32_t) sid] = pos + 1;
++    }
++    return true;
++}
++
++bool llama_kv_cache::split_oasis_ubatches(
++        llama_batch_allocr & balloc,
++        uint32_t n_ubatch,
++        std::vector<llama_ubatch> & out_ubatches,
++        uint32_t n_rs_tail,
++        bool allow_verify) const {
++    const auto & batch = balloc.get_batch();
++    if (batch.n_tokens <= 0 || n_ubatch == 0) {
++        return false;
++    }
++    if (n_rs_tail > 0 && n_ubatch < n_rs_tail) {
++        LLAMA_LOG_ERROR("%s: n_ubatch (%u) is smaller than required recurrent rollback tail (%u)\n",
++                __func__, n_ubatch, n_rs_tail);
++        return false;
++    }
++    if (!validate_oasis_batch(batch)) {
++        return false;
++    }
++
++    // Record sequence order & counts and detect pure 1-token decode vs equal-length multi-slot verify batches.
++    std::vector<uint32_t> seq_counts(n_seq_max, 0);
++    std::vector<uint32_t> seq_order;
++    bool has_multi_tok_seq = false;
++    bool all_output_and_pos_gt0 = (batch.logits != nullptr && batch.pos != nullptr);
++    for (int32_t i = 0; i < batch.n_tokens; ++i) {
++        const llama_seq_id sid = batch.seq_id[i][0];
 +        if (seq_counts[(uint32_t) sid] == 0u) {
 +            seq_order.push_back((uint32_t) sid);
 +        }
@@ -5720,6 +6122,10 @@ index c744431..af868cd 100644
 +        ggml_context * ctx, int32_t il,
 +        ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len,
 +        ggml_tensor ** out_k, ggml_tensor ** out_v) const {
++    if (total_kv_len <= 0 || total_kv_len > INT32_MAX) {
++        throw std::runtime_error(format("OasisKV build_oasis_prefill_materialize: total_kv_len %lld exceeds INT32_MAX",
++                (long long) total_kv_len));
++    }
 +    auto * info = oasis_layers.at(il).get();
 +    auto * dp   = info->dev_pool;
 +
@@ -5839,7 +6245,7 @@ index c744431..af868cd 100644
  }
  
  ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-@@ -2359,6 +4049,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2359,6 +4130,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          return;
      }
  
@@ -5851,7 +6257,7 @@ index c744431..af868cd 100644
      io.write(&n_stream, sizeof(n_stream));
  
      for (uint32_t s = 0; s < n_stream; ++s) {
-@@ -2417,7 +4112,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2417,7 +4193,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
          }
  
          state_write_meta(io, cr, seq_id);
@@ -5860,7 +6266,7 @@ index c744431..af868cd 100644
      }
  }
  
-@@ -2440,6 +4135,11 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2440,6 +4216,11 @@ const slot_info_vec_t *   sinfos_in) {
          return;
      }
  
@@ -5872,7 +6278,7 @@ index c744431..af868cd 100644
      // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
      GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
  
-@@ -2451,50 +4151,69 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2451,50 +4232,69 @@ const slot_info_vec_t *   sinfos_in) {
          throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
      }
  
@@ -5975,7 +6381,7 @@ index c744431..af868cd 100644
          }
      }
  }
-@@ -2532,7 +4251,101 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+@@ -2532,7 +4332,101 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
      }
  }
  
@@ -6078,7 +6484,7 @@ index c744431..af868cd 100644
      const auto & cells = v_cells[cr.strm];
  
      const uint32_t v_trans = this->v_trans ? 1 : 0;
-@@ -2644,7 +4457,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2644,7 +4538,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
              return false;
          }
  
@@ -6090,7 +6496,7 @@ index c744431..af868cd 100644
  
          llama_batch_allocr balloc(hparams.n_pos_per_embd());
  
-@@ -2670,6 +4486,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2670,6 +4567,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                  return false;
              }
  
@@ -6102,7 +6508,7 @@ index c744431..af868cd 100644
              if (has_cell_ext()) {
                  llama_kv_cell_ext ext;
                  io.read(&ext, sizeof(ext));
-@@ -2774,6 +4595,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2774,6 +4676,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
              io.read(&pos,      sizeof(pos));
              io.read(&n_seq_id, sizeof(n_seq_id));
  
@@ -6114,7 +6520,7 @@ index c744431..af868cd 100644
              cells.pos_set(i, pos);
  
              if (has_cell_ext()) {
-@@ -2811,7 +4637,115 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2811,7 +4718,115 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
      return true;
  }
  
@@ -6231,7 +6637,7 @@ index c744431..af868cd 100644
      auto & cells = v_cells[strm];
  
      // batch the scatter reads per contiguous run of destination indices
-@@ -3015,6 +4949,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3015,6 +5030,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
          clear(true);
          return;
      }
@@ -6243,11 +6649,13 @@ index c744431..af868cd 100644
  
      seq_rm(seq_id, -1, -1);
  
-@@ -3095,10 +5034,15 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
+@@ -3094,11 +5114,16 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
  
  llama_kv_cache_context::llama_kv_cache_context(
-         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
 -    n_kv = kv->get_size();
++        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), is_reserve(true) {
 +    if (kv->is_oasis_enabled()) {
 +        n_kv      = kv->get_oasis_hot_kv_len();
 +        n_kv_rows = 0;
@@ -6262,7 +6670,7 @@ index c744431..af868cd 100644
  
      const uint32_t n_stream = kv->get_n_stream();
  
-@@ -3208,6 +5152,94 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
+@@ -3208,6 +5233,94 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
      return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
  }
  
@@ -6358,7 +6766,7 @@ index c744431..af868cd 100644
      return kv->build_input_k_idxs(ctx, ubatch);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e..b11f52b 100644
+index acff46e..026578a 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -4,7 +4,9 @@
@@ -6385,7 +6793,7 @@ index acff46e..b11f52b 100644
  
      //
      // llama_memory_i
-@@ -214,6 +218,40 @@ public:
+@@ -214,6 +218,41 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
  
@@ -6395,6 +6803,7 @@ index acff46e..b11f52b 100644
 +    bool    is_oasis_layer(int32_t il) const;
 +    bool    is_oasis_shared_layer(int32_t il) const;
 +    int32_t get_oasis_hot_kv_len() const { return oasis_hot_kv_len; }
++    bool    validate_oasis_batch(const llama_batch & batch) const;
 +    bool    split_oasis_ubatches(llama_batch_allocr & balloc, uint32_t n_ubatch, std::vector<llama_ubatch> & out_ubatches, uint32_t n_rs_tail = 0, bool allow_verify = true) const;
 +    void    set_oasis_batch_allow_verify(bool allow) const { oasis_batch_allow_verify = allow; }
 +    bool    can_oasis_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
@@ -6426,7 +6835,7 @@ index acff46e..b11f52b 100644
      //
      // preparation API
      //
-@@ -351,6 +389,122 @@ private:
+@@ -351,6 +390,122 @@ private:
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
@@ -6549,7 +6958,7 @@ index acff46e..b11f52b 100644
      size_t total_size() const;
  
      size_t size_k_bytes() const;
-@@ -375,11 +529,11 @@ private:
+@@ -375,11 +530,11 @@ private:
      };
  
      void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
@@ -6563,7 +6972,7 @@ index acff46e..b11f52b 100644
  
      void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
  };
-@@ -448,6 +602,35 @@ public:
+@@ -448,6 +603,36 @@ public:
      ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
      ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
  
@@ -6574,6 +6983,7 @@ index acff46e..b11f52b 100644
 +    int32_t get_oasis_hot_kv_len() const;
 +    bool    is_oasis_decode_ubatch(const llama_ubatch & ubatch) const;
 +    bool    is_oasis_verify_ubatch(const llama_ubatch & ubatch) const;
++    bool    is_oasis_reserve() const { return is_reserve; }
 +    bool    can_reuse_oasis_graph(const llama_ubatch & ubatch) const;
 +    void    record_oasis_graph(const llama_ubatch & ubatch, bool is_decode) const;
 +    void    set_oasis_step(const llama_ubatch * ubatch, bool causal_attn) const;
@@ -6599,8 +7009,16 @@ index acff46e..b11f52b 100644
      // create destination indices for each head of the current batch for where it would be written in the KV cache
      // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but
      //   helps understand the implementation logic of cpy_k and cpy_v
+@@ -481,6 +666,7 @@ private:
+     //
+ 
+     bool do_shift = false;
++    bool is_reserve = false;
+ 
+     stream_copy_info sc_info;
+ 
 diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
-index 569a09e..0f32234 100644
+index 569a09e..cec8dbc 100644
 --- a/src/llama-memory-hybrid-iswa.cpp
 +++ b/src/llama-memory-hybrid-iswa.cpp
 @@ -29,7 +29,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
@@ -6623,7 +7041,7 @@ index 569a09e..0f32234 100644
      )),
      mem_recr(new llama_memory_recurrent(
          model,
-@@ -72,34 +74,48 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
+@@ -72,34 +74,51 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
          // follow the recurrent pattern for creating the ubatch splits
          std::vector<llama_ubatch> ubatches;
  
@@ -6631,6 +7049,9 @@ index 569a09e..0f32234 100644
 -            llama_ubatch ubatch;
 +        if (mem_attn && mem_attn->get_base() && mem_attn->get_base()->is_oasis_enabled()) {
 +            mem_attn->get_base()->set_oasis_batch_allow_verify(!embd_all);
++            if (!mem_attn->get_base()->validate_oasis_batch(balloc.get_batch())) {
++                break;
++            }
 +        }
 +        if (mem_attn && mem_attn->get_base() && mem_attn->get_base()->is_oasis_enabled() && mem_attn->get_base()->get_n_seq_max() > 1) {
 +            const uint32_t n_rs_tail = (mem_recr && mem_recr->n_rs_seq > 0) ? (mem_recr->n_rs_seq + 1) : 0;
@@ -6644,13 +7065,7 @@ index 569a09e..0f32234 100644
 +            }
 +            while (true) {
 +                llama_ubatch ubatch;
- 
--            if (embd_all) {
--                // if all tokens are output, split by sequence
--                ubatch = balloc.split_seq(n_ubatch);
--            } else {
--                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
--                const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
++
 +                if (embd_all) {
 +                    // if all tokens are output, split by sequence
 +                    ubatch = balloc.split_seq(n_ubatch);
@@ -6658,19 +7073,25 @@ index 569a09e..0f32234 100644
 +                    // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
 +                    const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
  
--                // [TAG_RECURRENT_ROLLBACK_SPLITS]
--                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
--                //   so that the rollback snapshots remain valid
--                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+-            if (embd_all) {
+-                // if all tokens are output, split by sequence
+-                ubatch = balloc.split_seq(n_ubatch);
+-            } else {
+-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+-                const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
 +                    // [TAG_RECURRENT_ROLLBACK_SPLITS]
 +                    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
 +                    //   so that the rollback snapshots remain valid
 +                    const uint32_t n_rs_seq = mem_recr->n_rs_seq;
  
--                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
+-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+-                //   so that the rollback snapshots remain valid
+-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 +                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
 +                }
-+
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
 +                if (ubatch.n_tokens == 0) {
 +                    break;
 +                }
@@ -6693,7 +7114,7 @@ index 569a09e..0f32234 100644
          }
  
          // prepare the recurrent batches first
-@@ -142,18 +158,36 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
+@@ -142,18 +161,36 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
      return mem_attn->get_can_shift();
  }
  
@@ -6731,7 +7152,7 @@ index 569a09e..0f32234 100644
  }
  
  void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-@@ -200,8 +234,19 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
+@@ -200,8 +237,19 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
  }
  
  void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -6776,7 +7197,7 @@ index 52c885a..a69e3a1 100644
      void clear(bool data) override;
  
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index a93e256..04bc427 100644
+index a93e256..0d8177f 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
 @@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
@@ -6801,7 +7222,7 @@ index a93e256..04bc427 100644
      )),
      mem_recr(new llama_memory_recurrent(
          model,
-@@ -74,34 +78,48 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+@@ -74,34 +78,51 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
          // follow the recurrent pattern for creating the ubatch splits
          std::vector<llama_ubatch> ubatches;
  
@@ -6809,6 +7230,9 @@ index a93e256..04bc427 100644
 -            llama_ubatch ubatch;
 +        if (mem_attn && mem_attn->is_oasis_enabled()) {
 +            mem_attn->set_oasis_batch_allow_verify(!embd_all);
++            if (!mem_attn->validate_oasis_batch(balloc.get_batch())) {
++                break;
++            }
 +        }
 +        if (mem_attn && mem_attn->is_oasis_enabled() && mem_attn->get_n_seq_max() > 1) {
 +            const uint32_t n_rs_tail = (mem_recr && mem_recr->n_rs_seq > 0) ? (mem_recr->n_rs_seq + 1) : 0;
@@ -6822,13 +7246,7 @@ index a93e256..04bc427 100644
 +            }
 +            while (true) {
 +                llama_ubatch ubatch;
- 
--            if (embd_all) {
--                // if all tokens are output, split by sequence
--                ubatch = balloc.split_seq(n_ubatch);
--            } else {
--                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
--                const bool unified = (mem_attn->get_n_stream() == 1);
++
 +                if (embd_all) {
 +                    // if all tokens are output, split by sequence
 +                    ubatch = balloc.split_seq(n_ubatch);
@@ -6836,19 +7254,25 @@ index a93e256..04bc427 100644
 +                    // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
 +                    const bool unified = (mem_attn->get_n_stream() == 1);
  
--                // [TAG_RECURRENT_ROLLBACK_SPLITS]
--                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
--                //   so that the rollback snapshots remain valid
--                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+-            if (embd_all) {
+-                // if all tokens are output, split by sequence
+-                ubatch = balloc.split_seq(n_ubatch);
+-            } else {
+-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+-                const bool unified = (mem_attn->get_n_stream() == 1);
 +                    // [TAG_RECURRENT_ROLLBACK_SPLITS]
 +                    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
 +                    //   so that the rollback snapshots remain valid
 +                    const uint32_t n_rs_seq = mem_recr->n_rs_seq;
  
--                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
+-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+-                //   so that the rollback snapshots remain valid
+-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 +                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
 +                }
-+
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
 +                if (ubatch.n_tokens == 0) {
 +                    break;
 +                }
@@ -6871,7 +7295,7 @@ index a93e256..04bc427 100644
          }
  
          // prepare the recurrent batches first
-@@ -144,12 +162,27 @@ void llama_memory_hybrid::clear(bool data) {
+@@ -144,12 +165,27 @@ void llama_memory_hybrid::clear(bool data) {
  }
  
  bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -6900,7 +7324,7 @@ index a93e256..04bc427 100644
  }
  
  void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-@@ -196,13 +229,17 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
+@@ -196,13 +232,17 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
  }
  
  void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -6920,7 +7344,7 @@ index a93e256..04bc427 100644
  
          throw;
      }
-@@ -212,6 +249,10 @@ llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
+@@ -212,6 +252,10 @@ llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
      return mem_attn.get();
  }
  

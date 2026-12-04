@@ -1105,3 +1105,21 @@ Standalone ablation harness: `benchmarks/oasiskv/bench_sparse_vs_offload_ablatio
 | 32K | 3.09 ms | 168.39 ms | 0.56 ms | 7.77 ms | 7.90 ms | +7.21 ms | +0.13 ms (+1.6%) | 21.3x |
 | 64K | 5.63 ms | 334.92 ms | 0.57 ms | 8.60 ms | 8.82 ms | +8.03 ms | +0.22 ms (+2.6%) | 38.0x |
 | 128K | 10.58 ms | 654.46 ms | 0.56 ms | 10.00 ms | 10.19 ms | +9.44 ms | +0.19 ms (+1.9%) | 64.2x |
+
+### 8.26 `llama.cpp` Inline Indexed-Bias Prefill (PR #3 Hardened & Folded into API v8, `2026-12-04`, Modal A100-SXM4-80GB)
+
+Rebased, hardened, and folded community PR #3 (`zellige-ai/basinkv#3`, `@Benzidrine`) directly into `integrations/llamacpp/llamacpp_wiring.patch` (Codex Sol `gpt-6.2-sol` Round 3 final verdict: **GO**):
+- **Design:** Computes both the causal mask (`key > q_pos_base + query -> -inf`) and clamped relative-distance bucket (`min(q_pos - key, n_relative_extent)`) inline inside CUDA/ROCm `flash_attn_tile` (`ggml_flash_attn_ext_set_inline_bias`, default **ON** unless `OASISKV_INLINE_BIAS=0`), eliminating the two `[total_kv_len, n_tokens]` prefill transients (~6.3 GB at 1M / `-ub 1024`) while keeping the portable `I32` fallback path intact for Metal, CPU, Vulkan, and RPC. Enforces scheduler backend binding (`ggml_backend_sched_set_tensor_backend`), explicit `BEST_FATTN_KERNEL_TILE` dispatch for inline bias (avoiding `fattn-vec` null-mask crashes on `n_tokens == 1`), reserve-graph inline support, and OasisKV batch position contiguity + pool-capacity validation across all 4 `init_batch` paths (single-slot and multi-slot).
+- **Direct GGML CUDA kernel parity (`test_inline_bias_cuda`, A100-SXM4-80GB, 9/9 PASS):**
+  - `0.00e+00` bit-exact parity vs materialized `F16 mask + I32 rel_pos` across all 7 tile cases (`D=128` partial Q + pad + far-past clamp, `D=64`, `sinks != nullptr`, `logit_softcap=30.0`, `sinks + softcap`, non-multiple-of-256 partial KV `n_kv=300`, and `262K` causal boundary `q_pos_base=262144, n_kv=262400`).
+  - `6.65e-5` to `7.06e-5` parity on `n_q=1` (`pos0=0` fully masked split-K and `pos0=1792` deep tail) comparing inline `fattn-tile` against tensor `fattn-vec`, 0 NaNs; inline-to-tensor fallback clears `op_params[6]/[7]` and restores CPU support.
+- **Live `llama-server` A/B on `Inkling-2-Mini-UD-Q4_K_M.gguf` (`-c 65536 -b 1024 -ub 1024 -fa on -np 1 --oasiskv`, A100-SXM4-80GB):**
+
+| Prompt / Arm | `OASISKV_INLINE_BIAS=0` (Materialized I32) | Default Inline Bias ON | Greedy Output SHA256 Parity |
+|---|---|---|---|
+| **16K Passkey** (`14,850` tok, `EMERALD-9042-INLINE`) | `1,528.9 t/s` pp, `35.5 t/s` tg, 15 graph reallocs, `CUDA0` buffer grew `317.2 -> 373.7 MiB` | **`1,605.0 t/s`** pp (**+5.0%**), `45.7 t/s` tg, **3 graph reallocs**, **0 buffer growth** | **PASS (`2da371779fcef956` == `2da371779fcef956`)** |
+| **Multi-turn cached follow-up** (`cache_n=14,945`, `prompt_n=27`) | Passkey recalled | Passkey recalled | **PASS (`05f3d3325e5f336d` == `05f3d3325e5f336d`)** |
+| **Exact `1 mod 1024` tail chunk** (`3,073` tok, `QUARTZ-1025-TAIL`) | Passkey recalled | Passkey recalled | **PASS (`feaa9c3eb7587267` == `feaa9c3eb7587267`)** |
+| **Inline ON + `--spec-type ngram-simple`** (`14,850` tok) | n/a | **`72.6 t/s`** tg (`100/176` accepted, 56.8%), passkey recalled | **PASS** |
+
+- **Batch position validation regressions (`test_oasis_batch_validation`, A100-SXM4-80GB, 24/24 PASS):** Verified clean rejection of `[0, 0]`, `[0, INT32_MAX]`, `[INT32_MAX-255, INT32_MAX-254]`, and `[INT32_MAX-257, INT32_MAX-256]` followed by intact contiguous prefill `[0,1,2,3]` and decode `[4]` on both `Inkling-2-Mini-UD-Q4_K_M` and `gemma-4-E4B-it-Q4_K_M`, in both `np=1` and `np=2` modes.
