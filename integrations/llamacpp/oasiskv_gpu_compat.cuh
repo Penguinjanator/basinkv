@@ -28,6 +28,16 @@
 #define OASIS_HIP 0
 #endif
 
+// CDNA matrix cores (wave64 v_mfma_f32_16x16x16_f16): gfx908 / gfx90a / gfx94x / gfx950.
+// Defined to 1 only in the HIP device pass for those targets. RDNA (gfx10/11/12), GCN and the host
+// pass see 0 and take the portable fallback body of the same kernel, so the host launch is uniform.
+#if OASIS_HIP && (defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || \
+                  defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__))
+#define OASIS_HIP_MFMA 1
+#else
+#define OASIS_HIP_MFMA 0
+#endif
+
 #include <cstdint>
 #include <cstring>
 
@@ -73,6 +83,9 @@ typedef __hip_bfloat162 oasis_bf162;
 #endif
 #ifndef cudaDevAttrCanMapHostMemory
 #define cudaDevAttrCanMapHostMemory hipDeviceAttributeCanMapHostMemory
+#endif
+#ifndef cudaDevAttrMultiProcessorCount
+#define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #endif
 #ifndef cudaMemcpyDeviceToDevice
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice

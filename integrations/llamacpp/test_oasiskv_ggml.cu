@@ -5579,12 +5579,12 @@ static void test_native_qsa_path2b() {
     std::printf("[Test 20] Native QSA-Guided BasinKV (Path 2b: Prefill, CLOCK Decode, Graphed MTP Verify, Rollback)... ");
     std::fflush(stdout);
 
-    auto run_qsa_suite = [](OasisHostQuantMode hq, const char* tag) {
+    auto run_qsa_suite = [](OasisHostQuantMode hq, const char* tag, int32_t head_dim) {
         OasisQsaConfig cfg{};
         cfg.n_full_layers   = 2;
         cfg.n_head_q        = 8;
         cfg.n_head_kv       = 2;
-        cfg.head_dim        = 64;   // supported by both INT8 and WHT-INT4
+        cfg.head_dim        = head_dim;  // 64 and 256 (Qwen4): supported by both INT8 and WHT-INT4
         cfg.max_seq_len     = 8192;
         cfg.kpool           = 4;
         cfg.n_head_idx      = 4;
@@ -5605,6 +5605,22 @@ static void test_native_qsa_path2b() {
         const int32_t D_idx   = cfg.head_dim_idx;
         const int32_t ntp     = cfg.n_top_pool();
         const int32_t n_planes = cfg.n_pos_per_embd;
+        // Host-tier page-match metric for one D-row (hot FP16 vs FP32 source): INT8 uses max |err|
+        // (<= scale/2 ~ 0.006 here, tol 0.04). WHT-INT4 per-element error has a heavy tail that grows
+        // with D, so it uses relative RMS error (correct round trip ~0.1-0.2, wrong token ~1.4).
+        const bool wht_host = (hq == OasisHostQuantMode::WHT_INT4);
+        const float kv_tol = wht_host ? 0.35f : 0.04f;
+        auto page_err = [wht_host, D](const __half* got, const float* ref) -> float {
+            float mx = 0.0f;
+            double se = 0.0, sx = 0.0;
+            for (int32_t d = 0; d < D; ++d) {
+                const float e = __half2float(got[d]) - ref[d];
+                mx = std::max(mx, std::fabs(e));
+                se += static_cast<double>(e) * e;
+                sx += static_cast<double>(ref[d]) * ref[d];
+            }
+            return wht_host ? static_cast<float>(std::sqrt(se / std::max(sx, 1e-12))) : mx;
+        };
 
         OasisQsaMultiSlotPool pool;
         CHECK_OK(pool.init(cfg, 2));
@@ -5762,6 +5778,50 @@ static void test_native_qsa_path2b() {
                             }
                             REQUIRE(got_sel == want_sel, "T20 Part A: prefill tile active token count mismatch");
                         }
+
+                        // Prefill scorer parity (HIP MFMA / half2 body, CUDA WMMA): this tile has m >= 16
+                        // queries, so it runs the matrix-core scorer. In direct-map mode prior pool p owns
+                        // columns [p*kpool, +kpool) and chunk pool p owns base_chunk + p*kpool - cur_pos
+                        // (same formula as qsa_prefill_tile_mask_kernel). The selected set must equal the
+                        // FP32 golden top-ntp on every row whose ntp-th / (ntp+1)-th golden gap exceeds a
+                        // 4x bound on the FP16-Q rounding error (2^-11 * sum |q*k| * scale).
+                        const int32_t prior_pools_pf = cur_pos / kpool;
+                        if (prior_pools_pf <= pf_p_cap) {
+                            const int32_t base_chunk_pf = prior_pools_pf * kpool + kpool;
+                            const float sc_scale = 1.0f / std::sqrt(static_cast<float>(D_idx));
+                            int32_t rows_checked = 0;
+                            for (int32_t r = 0; r < m; ++r) {
+                                const int32_t q_pos = cur_pos + t0 + r;
+                                const int32_t vis_p = (q_pos + 1) / kpool;
+                                if (vis_p <= ntp) continue;
+                                std::vector<std::pair<float, int32_t>> sc;
+                                float abs_max = 0.0f;
+                                for (int32_t p = 0; p < vis_p; ++p) {
+                                    sc.push_back({golden_score_pool(q_pos, p), p});
+                                    float abs_sum = 0.0f;
+                                    for (int32_t h = 0; h < H_idx; ++h) {
+                                        const float* qv = h_q_idx.data() + (static_cast<size_t>(q_pos) * H_idx + h) * D_idx;
+                                        const float* kv = golden_pooled.data() + static_cast<size_t>(p) * D_idx;
+                                        for (int32_t d = 0; d < D_idx; ++d) abs_sum += std::fabs(qv[d] * kv[d]);
+                                    }
+                                    abs_max = std::max(abs_max, abs_sum * sc_scale);
+                                }
+                                std::sort(sc.begin(), sc.end(), [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                                    return a.first > b.first || (a.first == b.first && a.second < b.second);
+                                });
+                                const float gap = sc[static_cast<size_t>(ntp) - 1].first - sc[static_cast<size_t>(ntp)].first;
+                                if (gap <= 4.0f * std::ldexp(abs_max, -11)) continue;
+                                ++rows_checked;
+                                for (int32_t i = 0; i < vis_p; ++i) {
+                                    const int32_t p = sc[static_cast<size_t>(i)].second;
+                                    const int32_t col0 = (p < prior_pools_pf) ? p * kpool : base_chunk_pf + (p * kpool - cur_pos);
+                                    const bool got = __half2float(hm[static_cast<size_t>(r) * pf_kv_len + col0]) == 0.0f;
+                                    REQUIRE(got == (i < ntp), "T20 Part A: prefill scorer top-K pool set != FP32 golden (MFMA/WMMA parity)");
+                                }
+                            }
+                            // Host replica of this data: 21 (seed 1337) / 22 (seed 4242) of 53 rows clear the bound.
+                            REQUIRE(rows_checked * 4 >= m, "T20 Part A: too few well-separated rows for scorer parity check");
+                        }
                     }
                 }
                 CHECK_OK(pool.prefill_commit_f32(0, l, cur_pos, nt, pf_kv_len, is_final, pf_k, pf_v, nullptr));
@@ -5841,19 +5901,15 @@ static void test_native_qsa_path2b() {
                 std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
                     return a.first > b.first;
                 });
-                const float tol = (hq == OasisHostQuantMode::WHT_INT4) ? 0.35f : 0.04f;
+                const float tol = kv_tol;
                 int32_t matched_golden = 0;
                 for (int32_t gi = 0; gi < std::min(vis_p, ntp); ++gi) {
                     const int32_t gp = scored[static_cast<size_t>(gi)].second;
                     bool found = false;
                     for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
                         if (__half2float(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
-                        float max_err = 0.0f;
-                        for (int32_t d = 0; d < D; ++d) {
-                            const float got = __half2float(hk[static_cast<size_t>(w * kpool) * D + d]);
-                            const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
-                            max_err = std::max(max_err, std::fabs(got - ref));
-                        }
+                        const float max_err = page_err(&hk[static_cast<size_t>(w * kpool) * D],
+                                                       &h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D]);
                         if (max_err < tol) {
                             found = true;
                             break;
@@ -5863,6 +5919,90 @@ static void test_native_qsa_path2b() {
                 }
                 REQUIRE(matched_golden == std::min(vis_p, ntp),
                         "T20 Part B: graphed decode CLOCK hot_k did not match exact CPU golden QSA top_k pools!");
+
+                // Host-tier round trip through the (vectorized) UVA miss-fill / prefill warm paths:
+                // every active CLOCK page must hold its source pool's K AND V for all kpool tokens and
+                // all H_kv heads. INT8 must be value-exact vs a CPU replica of the INT8 quantizer (or the
+                // exact FP16 input for tokens served from the recent-tail ring / chunk copy).
+                std::vector<__half> hv(static_cast<size_t>(H_kv) * hot_kv_len * D);
+                CHECK_CUDA(cudaMemcpy(hv.data(), view0.v_data, hv.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+                auto int8_golden = [&](const float* x, std::vector<float>& out) {
+                    float mx = 0.0f;
+                    for (int32_t d = 0; d < D; ++d) mx = std::max(mx, std::fabs(x[d]));
+                    const float sc  = std::max(mx / 127.0f, 1e-7f);
+                    const float inv = 1.0f / sc;
+                    out.resize(static_cast<size_t>(D));
+                    for (int32_t d = 0; d < D; ++d) {
+                        const float q = std::fmin(std::fmax(std::rint(x[d] * inv), -127.0f), 127.0f);
+                        out[static_cast<size_t>(d)] = __half2float(__float2half_rn(q * sc));
+                    }
+                };
+                int32_t n_active_pages = 0, n_host_tokens = 0;
+                std::vector<float> gk, gv;
+                for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                    if (__half2float(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                    ++n_active_pages;
+                    int32_t best_p = -1;
+                    float best_err = 1e30f;
+                    for (int32_t p = 0; p < vis_p; ++p) {
+                        const float e = page_err(&hk[static_cast<size_t>(w * kpool) * D],
+                                                 &h_k_kv[static_cast<size_t>(p * kpool) * H_kv * D]);
+                        if (e < best_err) { best_err = e; best_p = p; }
+                    }
+                    REQUIRE(best_p >= 0 && best_err < kv_tol, "T20 Part B: active CLOCK page matches no source pool");
+                    for (int32_t h = 0; h < H_kv; ++h) {
+                        for (int32_t c = 0; c < kpool; ++c) {
+                            const int32_t tok = best_p * kpool + c;
+                            const float* xk = h_k_kv.data() + (static_cast<size_t>(tok) * H_kv + h) * D;
+                            const float* xv = h_v_kv.data() + (static_cast<size_t>(tok) * H_kv + h) * D;
+                            const size_t row = (static_cast<size_t>(h) * hot_kv_len + static_cast<size_t>(w * kpool + c)) * D;
+                            if (hq == OasisHostQuantMode::INT8) {
+                                int8_golden(xk, gk);
+                                int8_golden(xv, gv);
+                                bool exact_fp16 = true, exact_int8 = true;
+                                for (int32_t d = 0; d < D; ++d) {
+                                    const float ok = __half2float(hk[row + d]);
+                                    const float ov = __half2float(hv[row + d]);
+                                    exact_fp16 = exact_fp16 && ok == __half2float(__float2half_rn(xk[d])) &&
+                                                               ov == __half2float(__float2half_rn(xv[d]));
+                                    exact_int8 = exact_int8 && ok == gk[static_cast<size_t>(d)] && ov == gv[static_cast<size_t>(d)];
+                                }
+                                REQUIRE(exact_fp16 || exact_int8,
+                                        "T20 Part B: INT8 host round trip not value-exact (K/V page token)");
+                                if (exact_int8 && !exact_fp16) ++n_host_tokens;
+                            } else {
+                                // Lossy WHT-INT4: per-element error has a heavy tail (baseline core: 0.45 at
+                                // max|x| = 1.48, D=64), so bound the per-token relative RMS error (a correct
+                                // round trip is ~0.1-0.2; a wrong token/head/scale is ~1.4) plus a loose max.
+                                double sek = 0.0, sev = 0.0, sxk = 0.0, sxv = 0.0;
+                                float ek = 0.0f, ev = 0.0f, mk = 0.0f, mv = 0.0f;
+                                for (int32_t d = 0; d < D; ++d) {
+                                    const float dk = __half2float(hk[row + d]) - xk[d];
+                                    const float dv = __half2float(hv[row + d]) - xv[d];
+                                    sek += static_cast<double>(dk) * dk;
+                                    sev += static_cast<double>(dv) * dv;
+                                    sxk += static_cast<double>(xk[d]) * xk[d];
+                                    sxv += static_cast<double>(xv[d]) * xv[d];
+                                    ek = std::max(ek, std::fabs(dk));
+                                    ev = std::max(ev, std::fabs(dv));
+                                    mk = std::max(mk, std::fabs(xk[d]));
+                                    mv = std::max(mv, std::fabs(xv[d]));
+                                }
+                                const double rk = std::sqrt(sek / std::max(sxk, 1e-12));
+                                const double rv = std::sqrt(sev / std::max(sxv, 1e-12));
+                                const bool ok = rk < 0.35 && rv < 0.35 && ek < 0.6f * mk + 1e-3f && ev < 0.6f * mv + 1e-3f;
+                                if (!ok) {
+                                    std::printf("\n  [%s D=%d] page w=%d pool=%d h=%d c=%d: relRMS K=%.3f V=%.3f, max|err| K=%.4f V=%.4f (max|x| K=%.3f V=%.3f)\n",
+                                                tag, D, w, best_p, h, c, rk, rv, ek, ev, mk, mv);
+                                }
+                                REQUIRE(ok, "T20 Part B: WHT-INT4 host round trip exceeded tolerance (K/V page token)");
+                            }
+                        }
+                    }
+                }
+                REQUIRE(n_active_pages == std::min(vis_p, ntp), "T20 Part B: active CLOCK page count mismatch");
+                REQUIRE(hq != OasisHostQuantMode::INT8 || n_host_tokens > 0,
+                        "T20 Part B: INT8 round trip never exercised a host-dequantized token");
             }
         }
         cur_pos = dec_start + 10;  // 268 (exact multiple of 4)
@@ -5990,18 +6130,14 @@ static void test_native_qsa_path2b() {
             std::vector<__half> hk(static_cast<size_t>(H_kv) * hot_kv_len * D);
             CHECK_CUDA(cudaMemcpy(hm.data(), view0.mask_f16_data, hm.size() * sizeof(__half), cudaMemcpyDeviceToHost));
             CHECK_CUDA(cudaMemcpy(hk.data(), view0.k_data, hk.size() * sizeof(__half), cudaMemcpyDeviceToHost));
-            const float tol = (hq == OasisHostQuantMode::WHT_INT4) ? 0.35f : 0.04f;
+            const float tol = kv_tol;
             int32_t matched_low = 0;
             for (int32_t gp = 0; gp < ntp; ++gp) {
                 bool found = false;
                 for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
                     if (__half2float(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
-                    float max_err = 0.0f;
-                    for (int32_t d = 0; d < D; ++d) {
-                        const float got = __half2float(hk[static_cast<size_t>(w * kpool) * D + d]);
-                        const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
-                        max_err = std::max(max_err, std::fabs(got - ref));
-                    }
+                    const float max_err = page_err(&hk[static_cast<size_t>(w * kpool) * D],
+                                                   &h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D]);
                     if (max_err < tol) { found = true; break; }
                 }
                 if (found) ++matched_low;
@@ -6079,15 +6215,12 @@ static void test_native_qsa_path2b() {
                 std::vector<__half> hk1(static_cast<size_t>(H_kv) * hot_kv_len * D);
                 CHECK_CUDA(cudaMemcpy(hm1.data(), static_cast<const uint8_t*>(view0.mask_f16_data) + view0.mask_nb[3], hm1.size() * sizeof(__half), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(hk1.data(), static_cast<const uint8_t*>(view0.k_data) + view0.nb[3], hk1.size() * sizeof(__half), cudaMemcpyDeviceToHost));
-                const float tol = (hq == OasisHostQuantMode::WHT_INT4) ? 0.35f : 0.04f;
+                const float tol = kv_tol;
                 bool found_true_p20 = false;
                 for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
                     if (__half2float(hm1[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
-                    float err_true = 0.0f;
-                    for (int32_t d = 0; d < D; ++d) {
-                        const float got = __half2float(hk1[static_cast<size_t>(w * kpool) * D + d]);
-                        err_true = std::max(err_true, std::fabs(got - h_k_kv[static_cast<size_t>(80) * H_kv * D + d]));
-                    }
+                    const float err_true = page_err(&hk1[static_cast<size_t>(w * kpool) * D],
+                                                    &h_k_kv[static_cast<size_t>(80) * H_kv * D]);
                     if (err_true < tol) { found_true_p20 = true; break; }
                 }
                 REQUIRE(found_true_p20, "T20 Part D2: stale-ring leak after fast rollback! Pool 20 (tok 80) did not match archived KV");
@@ -6409,6 +6542,151 @@ static void test_native_qsa_path2b() {
             p_src.destroy();
         }
 
+        // --- Part F: Two-Phase Chunk-Wide Top-K + Future-Aware Belady Eviction + Compact Per-8-Query kv_rows Parity ---
+        {
+            OasisQsaConfig fcfg = cfg;
+            fcfg.top_k_tokens = 16;            // ntp_f = 4 -> qt=8 satisfies 8*4=32 <= P_cap=32 in CLOCK mode!
+            fcfg.prefill_p_cap_override = 32;  // Force CLOCK / Future-Aware eviction when prior_pools > 32!
+            const int32_t ntp_f = fcfg.n_top_pool();
+            OasisQsaMultiSlotPool p_f;
+            CHECK_OK(p_f.init(fcfg, 1));
+
+            void *fk = nullptr, *fv = nullptr, *fm = nullptr;
+            size_t fk_b = 0, fm_b = 0;
+            int32_t f_kv_len = 0, f_p_cap = 0;
+            CHECK_OK(p_f.ensure_prefill_scratch(128, 16, &fk, &fv, &fm, &fk_b, &fm_b, &f_kv_len, &f_p_cap));
+
+            void *f_kvr = nullptr;
+            size_t f_kvr_b = 0;
+            int32_t f_kvr_cols = 0;
+            CHECK_OK(p_f.ensure_prefill_kv_rows(16, &f_kvr, &f_kvr_b, &f_kvr_cols));
+            REQUIRE(f_kvr != nullptr && f_kvr_cols > 0 && (f_kvr_cols % 256) == 0,
+                    "T20 Part F: ensure_prefill_kv_rows returned invalid buffer or alignment");
+
+            void *f_raw = nullptr, *f_pos = nullptr;
+            size_t f_raw_b = 0, f_pos_b = 0;
+            int32_t f_cap_new = 0;
+            CHECK_OK(p_f.ensure_pool_io_scratch(64, &f_raw, &f_pos, &f_raw_b, &f_pos_b, &f_cap_new));
+
+            // Prefill 160 tokens (40 pools > P_cap=32!), then a 64-token CLOCK chunk [160..223] with q_tile=8 (8 tiles!)
+            auto run_chunk_f = [&](int32_t c_start, int32_t c_len, int32_t qt, bool is_final, bool verify_kv_rows) {
+                const int32_t n_new = (c_len + kpool - 1) / kpool;
+                const auto h_ip = pack_inp_pos(c_start, c_len);
+                CHECK_CUDA(cudaMemcpy(d_k_raw, h_k_raw.data() + static_cast<size_t>(c_start) * D_idx,
+                                      static_cast<size_t>(c_len) * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_q_idx, h_q_idx.data() + static_cast<size_t>(c_start) * H_idx * D_idx,
+                                      static_cast<size_t>(c_len) * H_idx * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(c_start) * H_kv * D,
+                                      static_cast<size_t>(c_len) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(c_start) * H_kv * D,
+                                      static_cast<size_t>(c_len) * H_kv * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+                const int32_t sid = 0;
+                CHECK_OK(p_f.pool_raw_mean_f32(0, &sid, &c_start, 1, c_len, n_new, false,
+                    d_k_raw, d_inp_pos, static_cast<float*>(f_raw), static_cast<int32_t*>(f_pos), gs));
+
+                // Pass chunk-wide q_idx into prefill_setup_f32 (Phase-1 batched score + Top-K + Belady future stats)
+                CHECK_OK(p_f.prefill_setup_f32(0, 0, c_start, c_len, n_new, f_kv_len,
+                    static_cast<const float*>(f_raw), d_k_kv, d_v_kv, fk, fv, gs, d_q_idx, qt));
+
+                const int32_t n_tiles = (c_len + qt - 1) / qt;
+                for (int32_t ti = 0; ti < n_tiles; ++ti) {
+                    const int32_t t0 = ti * qt;
+                    const int32_t m  = std::min<int32_t>(qt, c_len - t0);
+                    const bool last_t = (ti + 1 == n_tiles);
+                    const bool use_kvr = verify_kv_rows && ((m % 8) == 0);
+                    CHECK_OK(p_f.prefill_tile_prepare_f32(
+                        0, 0, c_start, c_len, t0, m, f_kv_len, last_t, is_final,
+                        d_q_idx + static_cast<size_t>(t0) * H_idx * D_idx,
+                        fk, fv, fm, gs,
+                        use_kvr ? static_cast<int32_t*>(f_kvr) : nullptr,
+                        use_kvr ? f_kvr_cols : 0,
+                        ti));
+
+                    if (use_kvr) {
+                        CHECK_CUDA(cudaStreamSynchronize(gs));
+                        const int32_t n_slices = m / 8;
+                        std::vector<int32_t> h_kvr(static_cast<size_t>(n_slices) * f_kvr_cols);
+                        std::vector<__half>  h_msk(static_cast<size_t>(n_slices) * 8 * f_kvr_cols);
+                        std::vector<__half>  h_pfk(static_cast<size_t>(H_kv) * f_kv_len * D);
+                        CHECK_CUDA(cudaMemcpy(h_kvr.data(), f_kvr, h_kvr.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                        CHECK_CUDA(cudaMemcpy(h_msk.data(), fm,    h_msk.size() * sizeof(__half),  cudaMemcpyDeviceToHost));
+                        CHECK_CUDA(cudaMemcpy(h_pfk.data(), fk,    h_pfk.size() * sizeof(__half),  cudaMemcpyDeviceToHost));
+
+                        const float tol = kv_tol;
+                        for (int32_t s = 0; s < n_slices; ++s) {
+                            const int32_t* kvr_s = h_kvr.data() + static_cast<size_t>(s) * f_kvr_cols;
+                            for (int32_t col = 0; col < f_kvr_cols; ++col) {
+                                const int32_t row_id = kvr_s[col];
+                                REQUIRE(row_id == -1 || (row_id >= 0 && row_id < f_kv_len),
+                                        "T20 Part F: kv_rows index out of bounds");
+                                if (row_id < 0) {
+                                    for (int32_t ql = 0; ql < 8; ++ql) {
+                                        const float mv = __half2float(h_msk[(static_cast<size_t>(s) * 8 + ql) * f_kvr_cols + col]);
+                                        REQUIRE(std::isinf(mv) && mv < 0.0f,
+                                                "T20 Part F: padding kv_rows=-1 must have -inf mask");
+                                    }
+                                }
+                            }
+                            for (int32_t ql = 0; ql < 8; ++ql) {
+                                const int32_t q_pos = c_start + t0 + s * 8 + ql;
+                                const int32_t vis_p = (q_pos + 1) / kpool;
+                                const int32_t n_tail = (q_pos + 1) % kpool;
+                                const int32_t want_sel = std::min(vis_p, ntp_f) * kpool + n_tail;
+                                int32_t got_sel = 0;
+                                const __half* mrow = h_msk.data() + (static_cast<size_t>(s) * 8 + ql) * f_kvr_cols;
+                                for (int32_t col = 0; col < f_kvr_cols; ++col) {
+                                    if (__half2float(mrow[col]) == 0.0f) {
+                                        REQUIRE(kvr_s[col] >= 0 && kvr_s[col] < f_kv_len,
+                                                "T20 Part F: active mask entry points to invalid kv_rows");
+                                        ++got_sel;
+                                    }
+                                }
+                                REQUIRE(got_sel == want_sel, "T20 Part F: kv_rows active token count mismatch");
+
+                                // Spot-check last query of each slice against exact CPU golden top_k pools
+                                if (ql == 7) {
+                                    std::vector<std::pair<float, int32_t>> scored;
+                                    scored.reserve(static_cast<size_t>(vis_p));
+                                    for (int32_t p = 0; p < vis_p; ++p) {
+                                        scored.emplace_back(golden_score_pool(q_pos, p), p);
+                                    }
+                                    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                                        if (a.first != b.first) return a.first > b.first;
+                                        return a.second < b.second;
+                                    });
+                                    int32_t matched = 0;
+                                    for (int32_t gi = 0; gi < std::min(vis_p, ntp_f); ++gi) {
+                                        const int32_t gp = scored[static_cast<size_t>(gi)].second;
+                                        bool found = false;
+                                        for (int32_t col = 0; col < f_kvr_cols; ++col) {
+                                            if (__half2float(mrow[col]) != 0.0f) continue;
+                                            const int32_t rid = kvr_s[col];
+                                            const float max_err = page_err(&h_pfk[static_cast<size_t>(rid) * D],
+                                                                           &h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D]);
+                                            if (max_err < tol) { found = true; break; }
+                                        }
+                                        if (found) ++matched;
+                                    }
+                                    REQUIRE(matched == std::min(vis_p, ntp_f),
+                                            "T20 Part F: kv_rows K/V rows did not match exact CPU golden QSA top_k pools!");
+                                }
+                            }
+                        }
+                    }
+                }
+                CHECK_OK(p_f.prefill_commit_f32(0, 0, c_start, c_len, f_kv_len, is_final, fk, fv, gs));
+                CHECK_CUDA(cudaStreamSynchronize(gs));
+            };
+
+            run_chunk_f(0,   128, 16, false, false);
+            run_chunk_f(128,  32, 16, false, true);  // direct_map=1 (prior_pools=32 == P_cap=32) + kv_rows (2 slices)
+            run_chunk_f(160,  64,  8, true,  true);  // CLOCK / Future-Aware Belady (prior_pools=40 > P_cap=32, 8 tiles) + kv_rows
+            REQUIRE(p_f.logical_seq_len(0, 0) == 224, "T20 Part F: final seq_len mismatch");
+            p_f.destroy();
+        }
+
         // Verify golden_score_pool unused warning silenced cleanly
         (void) golden_score_pool(260, 0);
         (void) tag;
@@ -6424,8 +6702,11 @@ static void test_native_qsa_path2b() {
         pool.destroy();
     };
 
-    run_qsa_suite(OasisHostQuantMode::INT8,     "INT8");
-    run_qsa_suite(OasisHostQuantMode::WHT_INT4, "WHT_INT4");
+    run_qsa_suite(OasisHostQuantMode::INT8,     "INT8",     64);
+    run_qsa_suite(OasisHostQuantMode::WHT_INT4, "WHT_INT4", 64);
+    // D = 256 (Qwen4 head_dim): 16 x 16 B vector chunks per INT8 token row, 4-lane-group WHT
+    run_qsa_suite(OasisHostQuantMode::INT8,     "INT8",     256);
+    run_qsa_suite(OasisHostQuantMode::WHT_INT4, "WHT_INT4", 256);
     std::printf("PASS\n");
 }
 

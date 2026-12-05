@@ -1,0 +1,396 @@
+{
+  "suite": "qwen4_mi300x_v12_paired",
+  "timestamp_utc": "2026-12-05T09:29:01Z",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "host": {
+    "hostname": "basinkv-mi300x-v12",
+    "nproc": 20,
+    "rocm_version": "HIP version: 7.15.26333-0000000",
+    "gpu_name": "INTEL(R) XEON(R) PLATINUM 8568Y+",
+    "gfx_arch": "gfx942"
+  },
+  "standalone_hip_tests": {
+    "passed": true,
+    "returncode": 0,
+    "duration_s": 9.98,
+    "tail": [
+      "[BENCH Quest INT8] Qwen3.6-35B-A3B (L_full=10, H_q=16, H_kv=2, D=256, rope=64, ctx=256K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 5.00 GiB | OasisKV Total = 204.2 MiB (Hot=40.0 MiB, Quest INT8 Idx=162.5 MiB, Meta=1.7 MiB) -> 25.1x reduction",
+      "  Host: Pinned INT8 KV = 2.54 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.251 ms/layer (2.51 ms across 10 full layers, admitted=880 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 11.0 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3.6-35B-A3B (L_full=10, H_q=16, H_kv=2, D=256, rope=64, ctx=256K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 5.00 GiB | OasisKV Total = 84.1 MiB (Hot=40.0 MiB, Sphere INT4 Idx=42.5 MiB, Meta=1.6 MiB) -> 60.9x reduction",
+      "  Host: Pinned INT8 KV = 2.54 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.246 ms/layer (2.46 ms across 10 full layers, admitted=880 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 9.4 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3-8B (L_full=36, H_q=32, H_kv=8, D=128, rope=128, ctx=128K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 18.00 GiB | OasisKV Total = 460.7 MiB (Hot=288.0 MiB, Sphere INT4 Idx=162.0 MiB, Meta=10.7 MiB) -> 40.0x reduction",
+      "  Host: Pinned INT8 KV = 9.28 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.181 ms/layer (6.50 ms across 36 full layers, admitted=3520 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 10.7 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3.8-27B (L_full=16, H_q=24, H_kv=4, D=256, rope=64, ctx=128K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 8.00 GiB | OasisKV Total = 198.7 MiB (Hot=128.0 MiB, Sphere INT4 Idx=68.0 MiB, Meta=2.7 MiB) -> 41.2x reduction",
+      "  Host: Pinned INT8 KV = 4.06 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.175 ms/layer (2.80 ms across 16 full layers, admitted=1760 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 10.5 us/layer/tok",
+      "",
+      "ALL TESTS PASSED."
+    ]
+  },
+  "test_backend_ops_fattn": {
+    "passed": false,
+    "returncode": 1,
+    "duration_s": 114.58,
+    "tail": [
+      "  FLASH_ATTN_EXT(hsk=64,hsv=64,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=f16,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=8,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=64,hsv=64,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=q8_0,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=8,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=128,hsv=128,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=f16,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=2,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=128,hsv=128,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=q8_0,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=2,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=128,hsv=128,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=f16,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=8,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=128,hsv=128,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=q8_0,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=8,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=256,hsv=256,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=f16,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=2,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=256,hsv=256,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=q8_0,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=2,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=256,hsv=256,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=f16,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=8,mask_padded=0)",
+      "  FLASH_ATTN_EXT(hsk=256,hsv=256,nh=2,nr23=[4,2],kv=512,nb=1,mask=1,sinks=1,max_bias=0.000000,logit_softcap=0.000000,prec=f32,type_K=f16,type_V=q8_0,permute=[0,2,1,3],kv_view=1,v_is_view_of_k=0,n_kv_max=0,q_head_padding=0,mask_heads=8,mask_padded=0)",
+      "  Backend ROCm0: \u001b[1;31mFAIL\u001b[0m",
+      "Backend 2/2: CPU",
+      "  Skipping CPU backend",
+      "1/2 backends passed",
+      "\u001b[1;31mFAIL\u001b[0m"
+    ]
+  },
+  "arms": {
+    "stock_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 3.37,
+        "idle_vram_mib": 31894.5
+      },
+      "probes": {
+        "32k": {
+          "ok": true,
+          "wall_ms": 5998.38,
+          "peak_vram_mib": 32195.3,
+          "prompt_n": 31490,
+          "prompt_ms": 4728.2,
+          "prompt_per_second": 6660.04,
+          "predicted_n": 128,
+          "predicted_ms": 1261.07,
+          "predicted_per_second": 100.71,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: HELIOS-3210-ALPHA.\n\nThe sensor archive demonstrates exceptional thermal stability and electrical consistency across all recorded telemetry samples. Throughout the log, the Rack-B4 thermal sensor consistently reports an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a stable thermal delta with no observable drift or anomalies. The cooling system maintains a steady coolant flow of 4.12 L/min, while the 12V power rail remains highly regulated at 12.01V. Fan speeds are locked at 2410 RPM",
+          "exact_needle": true
+        },
+        "128k": {
+          "ok": true,
+          "wall_ms": 17432.59,
+          "peak_vram_mib": 32225.7,
+          "prompt_n": 128024,
+          "prompt_ms": 15745.14,
+          "prompt_per_second": 8131.02,
+          "predicted_n": 128,
+          "predicted_ms": 1420.99,
+          "predicted_per_second": 89.37,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: LYRA-1280-GAMMA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and consistent power delivery across all recorded samples. Throughout the entire log sequence, the inlet temperature remained constant at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. This zero-variance thermal profile indicates highly effective and stable cooling management. Furthermore, the coolant flow rate was perfectly maintained at 4.12 L/min, and the 12V power rail voltage exhibited negligible fluctuation, staying consistently at 12.01V.",
+          "exact_needle": true
+        },
+        "256k": {
+          "ok": true,
+          "wall_ms": 36048.67,
+          "peak_vram_mib": 32225.7,
+          "prompt_n": 248011,
+          "prompt_ms": 33616.85,
+          "prompt_per_second": 7377.58,
+          "predicted_n": 128,
+          "predicted_ms": 1622.57,
+          "predicted_per_second": 78.27,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VEGA-2560-DELTA\n\nThe synthetic sensor archive demonstrates exceptional thermal and electrical stability across all recorded telemetry samples. Throughout the entire log sequence, the Rack-B4 thermal sensor consistently reports an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a perfectly stable thermal delta of 13.4\u00b0C. The coolant flow remains constant at 4.12 L/min, and the 12V power rail voltage is steady at 12.01V, showing no signs of voltage droop or electrical noise.",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 3.76,
+        "idle_vram_mib": 24545.9
+      },
+      "probes": {
+        "32k": {
+          "ok": true,
+          "wall_ms": 6004.99,
+          "peak_vram_mib": 24858.6,
+          "prompt_n": 31490,
+          "prompt_ms": 4811.68,
+          "prompt_per_second": 6544.49,
+          "predicted_n": 128,
+          "predicted_ms": 1184.13,
+          "predicted_per_second": 107.25,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: HELIOS-3210-ALPHA.\n\nThe sensor archive demonstrates exceptional thermal stability and electrical consistency across all 362 logged telemetry samples. Throughout the entire recording period, the Rack-B4 thermal sensor maintained perfectly static parameters, with inlet temperatures fixed at 21.4\u00b0C and exhaust temperatures at 34.8\u00b0C. This zero-drift behavior is corroborated by the calibration record, which notes a negligible ambient drift of merely +0.02\u00b0C/hr. Furthermore, the 12V power rail exhibited flawless voltage regulation, consistently holding at 12.0",
+          "exact_needle": true
+        },
+        "128k": {
+          "ok": true,
+          "wall_ms": 23231.29,
+          "peak_vram_mib": 25087.9,
+          "prompt_n": 128024,
+          "prompt_ms": 21221.89,
+          "prompt_per_second": 6032.64,
+          "predicted_n": 128,
+          "predicted_ms": 1287.95,
+          "predicted_per_second": 98.61,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: LYRA-1280-GAMMA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and consistent power delivery across all recorded samples. Throughout the entire log sequence, the inlet temperature remained constant at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. This zero-variance thermal profile indicates highly effective and stable cooling operations. Furthermore, the coolant flow maintained a constant rate of 4.12L/min, and the fan speed remained steady at 2410 RPM. The 12V power rail voltage was perfectly stable",
+          "exact_needle": true
+        },
+        "256k": {
+          "ok": true,
+          "wall_ms": 52183.75,
+          "peak_vram_mib": 25087.6,
+          "prompt_n": 248011,
+          "prompt_ms": 48002.96,
+          "prompt_per_second": 5166.58,
+          "predicted_n": 128,
+          "predicted_ms": 1414.86,
+          "predicted_per_second": 89.76,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nVEGA-2560-DELTA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all monitored parameters. Throughout the entire log sequence, the thermal profile remains completely static, with inlet temperatures consistently at 21.4\u00b0C and exhaust at 34.8\u00b0C. This zero-variance thermal trend indicates highly effective and constant cooling management. Furthermore, the coolant flow is perfectly steady at 4.12 L/min, and the 12V power rail maintains a precise 12.01V, confirming excellent power supply regulation. Fan speeds are uniformly held at 24",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_wht4_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "wht4"
+      ],
+      "env": {},
+      "boot": {
+        "ok": false,
+        "returncode": 1,
+        "log_tail": "error while handling argument \"--oasiskv-kv-quant\": invalid value for --oasiskv-kv-quant: 'wht4' (expected 'int8' or 'wht_int4')\n\nusage:\n--oasiskv-kv-quant {int8,wht_int4}      OasisKV host pinned KV compression mode: 'int8' (default) or\n                                        'wht_int4' (2x smaller host RAM, requires head_dim in\n                                        {64,128,192,256,320,512})\n                                        (env: LLAMA_ARG_OASISKV_KV_QUANT)\n\n\nto show complete usage, run with -h\n"
+      },
+      "probes": {}
+    },
+    "basinkv_int8_no_sparse_fa_d256": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "env": {
+        "GGML_HIP_NO_SPARSE_FA_D256": "1"
+      },
+      "boot": {
+        "ok": true,
+        "boot_s": 3.76,
+        "idle_vram_mib": 24545.9
+      },
+      "probes": {
+        "256k": {
+          "ok": true,
+          "wall_ms": 51145.25,
+          "peak_vram_mib": 24858.2,
+          "prompt_n": 248011,
+          "prompt_ms": 49675.64,
+          "prompt_per_second": 4992.61,
+          "predicted_n": 128,
+          "predicted_ms": 1406.46,
+          "predicted_per_second": 90.3,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VEGA-2560-DELTA.\n\nThe provided sensor archive demonstrates exceptional thermal and electrical stability across the monitored Rack-B4 telemetry stream. Throughout the entire log sequence, the thermal parameters remain strictly constant, with the inlet temperature fixed at 21.4C and the exhaust temperature at 34.8C. This zero-variance thermal profile indicates highly effective cooling management, supported by a steady coolant flow rate of 4.12L/min and consistent fan operation at 2410 RPM. Furthermore, the 12V power rail voltage is perfectly stable at ",
+          "exact_needle": true
+        }
+      }
+    },
+    "stock_nomtp_64k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 2.75,
+        "idle_vram_mib": 31894.5
+      },
+      "probes": {
+        "64k": {
+          "ok": true,
+          "wall_ms": 10073.0,
+          "peak_vram_mib": 32225.7,
+          "prompt_n": 63443,
+          "prompt_ms": 8369.5,
+          "prompt_per_second": 7580.26,
+          "predicted_n": 160,
+          "predicted_ms": 1685.0,
+          "predicted_per_second": 94.36,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": " Primary calibration batch identifier: ORION-6420-BETA.\n\nThe synthetic sensor archive demonstrates exceptional thermal and electrical stability across all recorded telemetry samples. Throughout the entire log sequence, the Rack-B4 thermal sensor consistently reports an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a steady-state thermal gradient with zero deviation. The coolant flow remains constant at 4.12 L/min, and the 12V rail voltage holds perfectly at 12.01V, confirming robust power regulation. Fan speed is stable at 2410 RPM. Every entry is marked with a NOMINAL status and routine periodic sampling notes. The calibration record confirms minimal ambient drift at +0.02\u00b0C/hr. No",
+          "exact_needle": true
+        }
+      }
+    },
+    "stock_mtp3_64k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "3"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 3.59,
+        "idle_vram_mib": 35211.1
+      },
+      "probes": {
+        "64k": {
+          "ok": true,
+          "wall_ms": 11088.13,
+          "peak_vram_mib": 37263.1,
+          "prompt_n": 63443,
+          "prompt_ms": 9590.61,
+          "prompt_per_second": 6615.12,
+          "predicted_n": 160,
+          "predicted_ms": 1481.38,
+          "predicted_per_second": 107.33,
+          "cache_n": 0,
+          "draft_n": 211,
+          "draft_n_accepted": 88,
+          "content": " Primary calibration batch identifier: ORION-6420-BETA.\n\nThe synthetic sensor archive demonstrates exceptional thermal stability and electrical consistency across all recorded telemetry samples. Throughout the entire log sequence, the Rack-B4 thermal sensor telemetry maintains a constant inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C. This zero-variance thermal profile indicates a highly controlled environment with no observed thermal drift or cooling anomalies. Similarly, the coolant flow remains steady at 4.12L/min, and the fan speed is locked at 2410 RPM. The 12V power rail voltage is perfectly stable at 12.01V, confirming robust power delivery. All sensors consistently report a NOMINAL status, validating the system's operational integrity",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_nomtp_64k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 3.84,
+        "idle_vram_mib": 24545.8
+      },
+      "probes": {
+        "64k": {
+          "ok": true,
+          "wall_ms": 10781.65,
+          "peak_vram_mib": 24888.6,
+          "prompt_n": 63443,
+          "prompt_ms": 9235.54,
+          "prompt_per_second": 6869.44,
+          "predicted_n": 160,
+          "predicted_ms": 1519.03,
+          "predicted_per_second": 104.67,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: ORION-6420-BETA\n\nThermal stability and rail voltage summary:\nThe sensor archive demonstrates exceptional thermal stability and consistent power delivery across all recorded telemetry samples. The inlet temperature remains perfectly constant at 21.4\u00b0C, while the exhaust temperature holds steady at 34.8\u00b0C. This consistent thermal profile is supported by a stable coolant flow rate of 4.12 L/min and a steady fan speed of 2410 RPM. Throughout the entire log, the 12V power rail voltage is maintained at exactly 12.01V, indicating highly reliable power regulation. All sensors consistently report a NOMINAL status, confirming that the system operates well within specified parameters without any thermal drift or voltage anomalies.",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_mtp3_64k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "3"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 4.09,
+        "idle_vram_mib": 27805.1
+      },
+      "probes": {
+        "64k": {
+          "ok": true,
+          "wall_ms": 11656.05,
+          "peak_vram_mib": 28227.1,
+          "prompt_n": 63443,
+          "prompt_ms": 10169.14,
+          "prompt_per_second": 6238.78,
+          "predicted_n": 160,
+          "predicted_ms": 1469.76,
+          "predicted_per_second": 108.18,
+          "cache_n": 0,
+          "draft_n": 214,
+          "draft_n_accepted": 87,
+          "content": "\nPrimary calibration batch identifier: ORION-6420-BETA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional system stability across all recorded samples. Throughout the entire log sequence, the thermal parameters remained completely static, with inlet temperatures consistently at 21.4\u00b0C and exhaust temperatures at 34.8\u00b0C. This zero-variance thermal profile is supported by a steady coolant flow rate of 4.12 L/min and a constant fan speed of 2410 RPM. Furthermore, the 12V power rail voltage exhibited perfect regulation, holding steady at 12.01V without any fluctuations. Every single log entry reports a status of NOMINAL, confirming that the cooling infrastructure and power delivery systems are operating flawlessly within their specified parameters,",
+          "exact_needle": true
+        }
+      }
+    }
+  }
+}

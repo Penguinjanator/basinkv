@@ -1,0 +1,586 @@
+{
+  "suite": "qwen4_a100_v12_paired",
+  "timestamp_utc": "2026-12-05T09:25:23Z",
+  "pinned_llama_commit": "15dd330d5529f7fbb158f2b0a9e93cec5fbcf548",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "host": {
+    "hostname": "modal",
+    "cpu_model": "unknown",
+    "nproc": 17,
+    "gpu": {
+      "gpu_name": "NVIDIA A100-SXM4-80GB",
+      "mem_total_mib": 81920.0,
+      "mem_used_mib": 4.0,
+      "mem_free_mib": 81177.0,
+      "gfx_clock_mhz": 285.0,
+      "mem_clock_mhz": 1593.0,
+      "temp_c": 36.81,
+      "power_w": 66.4,
+      "ecc_mode": "Enabled"
+    }
+  },
+  "standalone_tests_1_to_20": {
+    "passed": true,
+    "duration_s": 129.42,
+    "tail": [
+      "[Test 17] Sparse MTP / speculative target-verify (F16/BF16, multi-slot, Shared-KV, rel_pos, block-boundary rollback)... PASS",
+      "[Test 18] Prefill Pack A (geometric scratch/mask growth + vec16 bit-exact parity)... PASS",
+      "[Test 19] MTP CUDA-graphed verify + zero-sync async 1-block fast rollback (F16/BF16, INT8/WHT-INT4, Shared-KV, 2-group)... PASS",
+      "[Test 20] Native QSA-Guided BasinKV (Path 2b: Prefill, CLOCK Decode, Graphed MTP Verify, Rollback)... PASS",
+      "",
+      "[BENCH Quest INT8] Qwen3.6-35B-A3B (L_full=10, H_q=16, H_kv=2, D=256, rope=64, ctx=256K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 5.00 GiB | OasisKV Total = 204.2 MiB (Hot=40.0 MiB, Quest INT8 Idx=162.5 MiB, Meta=1.7 MiB) -> 25.1x reduction",
+      "  Host: Pinned INT8 KV = 2.54 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.312 ms/layer (3.12 ms across 10 full layers, admitted=880 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 10.7 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3.6-35B-A3B (L_full=10, H_q=16, H_kv=2, D=256, rope=64, ctx=256K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 5.00 GiB | OasisKV Total = 84.1 MiB (Hot=40.0 MiB, Sphere INT4 Idx=42.5 MiB, Meta=1.6 MiB) -> 60.9x reduction",
+      "  Host: Pinned INT8 KV = 2.54 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.257 ms/layer (2.57 ms across 10 full layers, admitted=880 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 11.7 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3-8B (L_full=36, H_q=32, H_kv=8, D=128, rope=128, ctx=128K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 18.00 GiB | OasisKV Total = 460.7 MiB (Hot=288.0 MiB, Sphere INT4 Idx=162.0 MiB, Meta=10.7 MiB) -> 40.0x reduction",
+      "  Host: Pinned INT8 KV = 9.28 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.151 ms/layer (5.42 ms across 36 full layers, admitted=3520 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 10.6 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3.8-27B (L_full=16, H_q=24, H_kv=4, D=256, rope=64, ctx=128K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 8.00 GiB | OasisKV Total = 198.7 MiB (Hot=128.0 MiB, Sphere INT4 Idx=68.0 MiB, Meta=2.7 MiB) -> 41.2x reduction",
+      "  Host: Pinned INT8 KV = 4.06 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.153 ms/layer (2.45 ms across 16 full layers, admitted=1760 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 11.6 us/layer/tok",
+      "",
+      "ALL TESTS PASSED."
+    ]
+  },
+  "src_hash": "e0ab0bec9b18",
+  "greedy_256k_exact_match": false,
+  "arms": {
+    "stock_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 7.14,
+        "idle_vram_mib": 30669.0
+      },
+      "probes": {
+        "128k": {
+          "ok": true,
+          "wall_s": 32.793,
+          "peak_vram_mib": 30849.0,
+          "prompt_n": 130021,
+          "prompt_ms": 31135.7,
+          "prompt_per_second": 4175.95,
+          "predicted_n": 128,
+          "predicted_ms": 1594.12,
+          "predicted_per_second": 79.67,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: COBALT-3821-OMEGA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and power rail consistency across all 1500 logged entries. Throughout the entire sequence, the inlet temperature remained constant at 21.4\u00b0C, and the exhaust temperature held steady at 34.8\u00b0C, indicating a highly stable thermal environment with no significant drift or anomalies. The coolant flow rate was consistently maintained at 4.12 L/min, ensuring effective heat dissipation. Additionally, the 12V rail voltage exhibited minimal fluctuation, staying at ",
+          "exact_needle": true
+        },
+        "256k": {
+          "ok": true,
+          "wall_s": 61.804,
+          "peak_vram_mib": 30855.0,
+          "prompt_n": 258059,
+          "prompt_ms": 59231.47,
+          "prompt_per_second": 4356.79,
+          "predicted_n": 128,
+          "predicted_ms": 1888.99,
+          "predicted_per_second": 67.23,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VERIDIAN-7419-DELTA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all monitored parameters. Throughout the entire log sequence, the inlet temperature remained constant at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. The coolant flow rate was consistently maintained at 4.12L/min, and the 12V rail voltage showed no fluctuation, staying precisely at 12.01V. Fan speed was stable at 2410 RPM. Every entry reports a status of NOMINAL",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 7.43,
+        "idle_vram_mib": 23291.0
+      },
+      "probes": {
+        "128k": {
+          "ok": true,
+          "wall_s": 33.982,
+          "peak_vram_mib": 23487.0,
+          "prompt_n": 130021,
+          "prompt_ms": 32321.54,
+          "prompt_per_second": 4022.74,
+          "predicted_n": 128,
+          "predicted_ms": 1595.84,
+          "predicted_per_second": 79.58,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: COBALT-3821-OMEGA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and power consistency across all 1500 logged entries. Throughout the entire sequence, the inlet temperature remained constant at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. This zero-variance thermal profile indicates highly effective cooling management, supported by a consistent coolant flow rate of 4.12 L/min and stable fan speeds at 2410 RPM. Furthermore, the 12V power rail exhibited perfect voltage regulation,",
+          "exact_needle": true
+        },
+        "256k": {
+          "ok": true,
+          "wall_s": 74.259,
+          "peak_vram_mib": 23505.0,
+          "prompt_n": 258059,
+          "prompt_ms": 71053.75,
+          "prompt_per_second": 3631.88,
+          "predicted_n": 128,
+          "predicted_ms": 1647.15,
+          "predicted_per_second": 77.1,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VERIDIAN-7419-DELTA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal and electrical stability across the entire recorded sequence. Throughout the log, the inlet temperature remains consistently at 21.4C, while the exhaust temperature holds steady at 34.8C. This indicates a constant thermal load and highly effective cooling management, as evidenced by the unwavering coolant flow rate of 4.12L/min and fan speed of 2410 RPM. Furthermore, the 12V power rail voltage is perfectly stable at 12.",
+          "exact_needle": true
+        }
+      },
+      "ruler_256k": {
+        "passed": 6,
+        "total": 6,
+        "items": [
+          {
+            "task": "niah_single_3",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256023,
+            "prompt_per_second": 3235.51,
+            "predicted_per_second": 76.43,
+            "peak_vram_mib": 23505.0,
+            "expected": {
+              "uuid": "ee437492-0224-4904-b84b-99badb2c3d76",
+              "key": "wharf-ramen"
+            },
+            "content_preview": "ee437492-0224-4904-b84b-99badb2c3d76"
+          },
+          {
+            "task": "niah_multikey_3",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256019,
+            "prompt_per_second": 3258.51,
+            "predicted_per_second": 75.93,
+            "peak_vram_mib": 23505.0,
+            "expected": {
+              "key_uuid": "0d80a981-04b8-4f80-a4e5-e5f8c8b34c4c",
+              "value_uuid": "2a5a2668-db8e-4b1e-8ff7-00178cdd8723"
+            },
+            "content_preview": "2a5a2668-db8e-4b1e-8ff7-00178cdd8723"
+          },
+          {
+            "task": "niah_multivalue",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256023,
+            "prompt_per_second": 3282.84,
+            "predicted_per_second": 78.65,
+            "peak_vram_mib": 23505.0,
+            "expected": {
+              "key": "sound-tacky",
+              "values": [
+                "8427776",
+                "2330049",
+                "7595073",
+                "9068375"
+              ]
+            },
+            "content_preview": "8427776, 2330049, 7595073, 9068375"
+          },
+          {
+            "task": "vt",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256021,
+            "prompt_per_second": 3308.3,
+            "predicted_per_second": 78.27,
+            "peak_vram_mib": 23505.0,
+            "expected": {
+              "value": "18627",
+              "variables": [
+                "VAR_TVT68",
+                "VAR_JSR74",
+                "VAR_UDS39",
+                "VAR_YWE59",
+                "VAR_KLS41"
+              ]
+            },
+            "content_preview": "VAR_TVT68, VAR_JSR74, VAR_UDS39, VAR_YWE59, VAR_KLS41"
+          },
+          {
+            "task": "fwe",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 248972,
+            "prompt_per_second": 3294.52,
+            "predicted_per_second": 66.81,
+            "peak_vram_mib": 23505.0,
+            "expected": {
+              "words": [
+                "buvoz",
+                "tobef",
+                "vogeb"
+              ],
+              "k": 3
+            },
+            "content_preview": "buvoz, tobef, vogeb"
+          },
+          {
+            "task": "qa_2",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256022,
+            "prompt_per_second": 3232.56,
+            "predicted_per_second": 51.48,
+            "peak_vram_mib": 23505.0,
+            "expected": {
+              "answers": [
+                "Coimbra"
+              ],
+              "bridge": "Niels Vargas",
+              "question": "In which city did the author of the Survey Shown-461 calibration protocol establish the permanent metrology archive?"
+            },
+            "content_preview": "Coimbra"
+          }
+        ]
+      }
+    },
+    "basinkv_wht4_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "wht4"
+      ],
+      "boot": {
+        "ok": false,
+        "returncode": 1,
+        "oom": false,
+        "log_tail": "error while handling argument \"--oasiskv-kv-quant\": invalid value for --oasiskv-kv-quant: 'wht4' (expected 'int8' or 'wht_int4')\n\nusage:\n--oasiskv-kv-quant {int8,wht_int4}      OasisKV host pinned KV compression mode: 'int8' (default) or\n                                        'wht_int4' (2x smaller host RAM, requires head_dim in\n                                        {64,128,192,256,320,512})\n                                        (env: LLAMA_ARG_OASISKV_KV_QUANT)\n\n\nto show complete usage, run with -h\n"
+      },
+      "probes": {}
+    },
+    "basinkv_int8_ub512": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "512",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 10.97,
+        "idle_vram_mib": 22827.0
+      },
+      "probes": {
+        "256k": {
+          "ok": true,
+          "wall_s": 96.315,
+          "peak_vram_mib": 22905.0,
+          "prompt_n": 258059,
+          "prompt_ms": 94541.04,
+          "prompt_per_second": 2729.6,
+          "predicted_n": 128,
+          "predicted_ms": 1657.94,
+          "predicted_per_second": 76.6,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VERIDIAN-7419-DELTA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all monitored parameters. Throughout the entire log sequence, the inlet temperature remained constant at 21.4\u00b0C, and the exhaust temperature held steady at 34.8\u00b0C, indicating a highly consistent thermal load and effective heat dissipation. The coolant flow rate was perfectly stable at 4.12 L/min, ensuring optimal thermal transfer. Furthermore, the 12V power rail voltage exhibited negligible fluctuation, maintaining a steady 12.01V, which",
+          "exact_needle": true
+        }
+      }
+    },
+    "stock_b4096": {
+      "args": [
+        "-b",
+        "4096",
+        "-ub",
+        "4096"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 6.48,
+        "idle_vram_mib": 32681.0
+      },
+      "probes": {
+        "256k": {
+          "ok": true,
+          "wall_s": 57.746,
+          "peak_vram_mib": 33021.0,
+          "prompt_n": 258059,
+          "prompt_ms": 55902.56,
+          "prompt_per_second": 4616.23,
+          "predicted_n": 128,
+          "predicted_ms": 1728.24,
+          "predicted_per_second": 73.49,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VERIDIAN-7419-DELTA\n\nThe provided sensor archive demonstrates exceptional thermal and electrical stability across the monitored Rack-B4 telemetry stream. Throughout the entire log sequence, the thermal parameters remain strictly constant, with the inlet temperature consistently recorded at 21.4C and the exhaust temperature at 34.8C. This zero-variance thermal profile indicates a highly controlled environment with no ambient drift or thermal throttling events. Furthermore, the cooling system maintains a steady coolant flow of 4.12L/min, and the chassis fans operate at a fixed 2410",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_b4096": {
+      "args": [
+        "-b",
+        "4096",
+        "-ub",
+        "4096",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 6.87,
+        "idle_vram_mib": 23907.0
+      },
+      "probes": {
+        "256k": {
+          "ok": true,
+          "wall_s": 70.388,
+          "peak_vram_mib": 24265.0,
+          "prompt_n": 258059,
+          "prompt_ms": 68429.54,
+          "prompt_per_second": 3771.16,
+          "predicted_n": 128,
+          "predicted_ms": 1842.61,
+          "predicted_per_second": 68.92,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VERIDIAN-7419-DELTA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and electrical consistency across the entire recorded sequence. Throughout the log, the inlet temperature remains constant at 21.4\u00b0C, while the exhaust temperature is stable at 34.8\u00b0C. The coolant flow is consistently maintained at 4.12 L/min, and the 12V rail voltage holds steady at 12.01V. Fan RPM is fixed at 2410, with all entries reporting a NOMINAL status. The CRC values follow",
+          "exact_needle": true
+        }
+      }
+    },
+    "stock_nomtp_27k_54k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 6.38,
+        "idle_vram_mib": 30669.0
+      },
+      "probes": {
+        "27k": {
+          "ok": true,
+          "wall_s": 8.258,
+          "peak_vram_mib": 30849.0,
+          "prompt_n": 26991,
+          "prompt_ms": 6210.31,
+          "prompt_per_second": 4346.16,
+          "predicted_n": 160,
+          "predicted_ms": 2030.53,
+          "predicted_per_second": 78.3,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: TITAN-5512-KAPPA.\n\nThe provided sensor archive demonstrates exceptional thermal stability and power integrity across all recorded telemetry samples. Throughout the log, the Rack-B4 thermal sensor consistently reports an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a stable thermal delta with no signs of overheating or environmental drift. The cooling system maintains a steady coolant flow of 4.12L/min, while the fan speed remains constant at 2410 RPM, ensuring efficient heat dissipation. Furthermore, the 12V power rail voltage is perfectly stable at 12.01V, confirming robust electrical performance. All entries are marked with a status of NOMINAL,",
+          "exact_needle": true
+        },
+        "54k": {
+          "ok": true,
+          "wall_s": 13.096,
+          "peak_vram_mib": 30849.0,
+          "prompt_n": 54001,
+          "prompt_ms": 10978.92,
+          "prompt_per_second": 4918.61,
+          "predicted_n": 160,
+          "predicted_ms": 1949.93,
+          "predicted_per_second": 81.54,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: AMBER-9104-SIGMA.\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all recorded samples. Throughout the entire log sequence, the thermal parameters remained strictly constant, with inlet temperatures consistently at 21.4\u00b0C and exhaust temperatures at 34.8\u00b0C. This zero-variance thermal profile indicates highly effective and steady-state cooling management. Furthermore, the coolant flow maintained a stable rate of 4.12L/min, and the fan speed remained steady at 2410 RPM. The 12V power rail voltage exhibited excellent regulation, holding firmly at 12.01V without any noticeable fluctuations or drops. All sensors continuously reported a NOMINAL status, confirming that the system operated",
+          "exact_needle": true
+        }
+      }
+    },
+    "stock_mtp3_27k_54k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "3"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 8.59,
+        "idle_vram_mib": 33971.0
+      },
+      "probes": {
+        "27k": {
+          "ok": true,
+          "wall_s": 8.068,
+          "peak_vram_mib": 34263.0,
+          "prompt_n": 26991,
+          "prompt_ms": 6334.94,
+          "prompt_per_second": 4260.66,
+          "predicted_n": 160,
+          "predicted_ms": 1713.97,
+          "predicted_per_second": 92.77,
+          "cache_n": 0,
+          "draft_n": 207,
+          "draft_n_accepted": 89,
+          "content": "\n**Primary calibration batch identifier:** TITAN-5512-KAPPA\n\n**Technical Summary:**\nThe sensor archive demonstrates exceptional thermal and electrical stability across all 310 logged telemetry samples. The Rack-B4 thermal sensor consistently recorded an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a steady thermal delta of 13.4\u00b0C. Cooling efficiency remained optimal, with coolant flow maintained at 4.12 L/min and fan speeds at 2410 RPM. The 12V power rail exhibited negligible fluctuation, holding steady at 12.01V throughout the entire sequence. All 310 entries reported a status of NOMINAL, confirming zero thermal throttling or",
+          "exact_needle": true
+        },
+        "54k": {
+          "ok": true,
+          "wall_s": 13.865,
+          "peak_vram_mib": 34263.0,
+          "prompt_n": 54001,
+          "prompt_ms": 11911.08,
+          "prompt_per_second": 4533.68,
+          "predicted_n": 160,
+          "predicted_ms": 1739.92,
+          "predicted_per_second": 91.38,
+          "cache_n": 0,
+          "draft_n": 216,
+          "draft_n_accepted": 86,
+          "content": "\nPrimary calibration batch identifier: AMBER-9104-SIGMA.\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all recorded samples. Throughout the entire log sequence, the thermal parameters remained strictly constant, with inlet temperatures consistently at 21.4\u00b0C and exhaust temperatures at 34.8\u00b0C. This zero-variance thermal profile indicates highly effective and steady-state cooling management. Furthermore, the coolant flow rate held steady at 4.12 L/min, and the fan speed remained locked at 2410 RPM. The 12V power rail voltage exhibited minimal fluctuation, maintaining a stable 12.01V. All status flags are reported as NOMINAL, confirming that the system is operating perfectly within its specified environmental",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_nomtp_27k_54k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 9.01,
+        "idle_vram_mib": 23291.0
+      },
+      "probes": {
+        "27k": {
+          "ok": true,
+          "wall_s": 7.975,
+          "peak_vram_mib": 23487.0,
+          "prompt_n": 26991,
+          "prompt_ms": 6135.71,
+          "prompt_per_second": 4399.0,
+          "predicted_n": 160,
+          "predicted_ms": 1821.79,
+          "predicted_per_second": 87.28,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: TITAN-5512-KAPPA.\n\nThe sensor archive demonstrates exceptional thermal stability and power integrity across all recorded telemetry samples. Throughout the log, the Rack-B4 thermal sensor consistently reports an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a stable thermal gradient with no signs of overheating or environmental fluctuation. The cooling system remains highly efficient, maintaining a steady coolant flow of 4.12 L/min and fan speeds at 2410 RPM. Furthermore, the 12V power rail exhibits excellent voltage regulation, holding constant at 12.01V. Every single log entry is marked with a \"NOMINAL\" status, confirming that the system",
+          "exact_needle": true
+        },
+        "54k": {
+          "ok": true,
+          "wall_s": 13.948,
+          "peak_vram_mib": 23505.0,
+          "prompt_n": 54001,
+          "prompt_ms": 11784.22,
+          "prompt_per_second": 4582.48,
+          "predicted_n": 160,
+          "predicted_ms": 1821.58,
+          "predicted_per_second": 87.29,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: AMBER-9104-SIGMA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and consistent power delivery across all recorded samples. Throughout the entire log sequence, the inlet temperature remained steady at 21.4\u00b0C, while the exhaust temperature held constant at 34.8\u00b0C. This indicates a highly stable thermal environment with no significant drift or anomalies. Additionally, the coolant flow was consistently maintained at 4.12 L/min, and the 12V rail voltage stayed perfectly stable at 12.01V. Fan RPM also remained unchanged at 2410. All sensors reported a NOMINAL status, confirming that the system operated within optimal parameters without any deviations. The data reflects a well-m",
+          "exact_needle": true
+        }
+      }
+    },
+    "basinkv_int8_mtp3_27k_54k": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "int8",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "3"
+      ],
+      "boot": {
+        "ok": true,
+        "boot_s": 7.81,
+        "idle_vram_mib": 26549.0
+      },
+      "probes": {
+        "27k": {
+          "ok": true,
+          "wall_s": 8.367,
+          "peak_vram_mib": 26829.0,
+          "prompt_n": 26991,
+          "prompt_ms": 6576.4,
+          "prompt_per_second": 4104.22,
+          "predicted_n": 160,
+          "predicted_ms": 1772.73,
+          "predicted_per_second": 89.69,
+          "cache_n": 0,
+          "draft_n": 215,
+          "draft_n_accepted": 87,
+          "content": "\nPrimary calibration batch identifier: TITAN-5512-KAPPA.\n\nThe sensor archive demonstrates exceptional thermal stability and consistent power delivery across all recorded telemetry samples. Throughout the log, the inlet temperature remains steady at 21.4\u00b0C, while the exhaust temperature holds constant at 34.8\u00b0C. This indicates a stable thermal load with no significant drift or cooling anomalies. The coolant flow is consistently maintained at 4.12 L/min, and the 12V rail voltage is stable at 12.01V, confirming reliable power regulation. Fan speeds are steady at 2410 RPM, further supporting consistent thermal management. All entries report a status of NOMINAL, and the calibration record confirms an ambient drift of only +0.",
+          "exact_needle": true
+        },
+        "54k": {
+          "ok": true,
+          "wall_s": 14.769,
+          "peak_vram_mib": 26875.0,
+          "prompt_n": 54001,
+          "prompt_ms": 12702.17,
+          "prompt_per_second": 4251.32,
+          "predicted_n": 160,
+          "predicted_ms": 1695.39,
+          "predicted_per_second": 93.78,
+          "cache_n": 0,
+          "draft_n": 202,
+          "draft_n_accepted": 91,
+          "content": "\nPrimary calibration batch identifier: AMBER-9104-SIGMA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all monitored parameters. Throughout the recorded sequence, the inlet temperature remained constant at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. Coolant flow was consistently maintained at 4.12L/min, and the 12V rail voltage exhibited negligible fluctuation, staying at 12.01V. Fan speed was stable at 2410 RPM. All entries reported a status of NOMINAL with routine periodic sampling notes. The ambient drift recorded in the calibration metadata was minimal at +0.02\u00b0C/hr. This data indicates that the thermal management system is functioning within",
+          "exact_needle": true
+        }
+      }
+    }
+  }
+}

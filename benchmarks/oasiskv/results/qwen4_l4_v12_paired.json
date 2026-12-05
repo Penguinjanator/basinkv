@@ -1,0 +1,243 @@
+{
+  "suite": "qwen4_l4_v12_paired",
+  "timestamp_utc": "2026-12-05T09:24:39Z",
+  "pinned_llama_commit": "15dd330d5529f7fbb158f2b0a9e93cec5fbcf548",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "host": {
+    "hostname": "modal",
+    "cpu_model": "unknown",
+    "nproc": 17,
+    "gpu": {
+      "gpu_name": "NVIDIA L4",
+      "mem_total_mib": 23034.0,
+      "mem_used_mib": 3.0,
+      "mem_free_mib": 22612.0,
+      "gfx_clock_mhz": 210.0,
+      "mem_clock_mhz": 405.0,
+      "temp_c": 64.03,
+      "power_w": 18.51,
+      "ecc_mode": "Enabled"
+    }
+  },
+  "src_hash": "e0ab0bec9b18",
+  "arms": {
+    "basinkv_int8_ngl99": {
+      "boot": {
+        "ok": true,
+        "boot_s": 9.51,
+        "idle_vram_mib": 22568.0
+      },
+      "1k": {
+        "ok": false,
+        "error": "Remote end closed connection without response",
+        "peak_vram_mib": 22610.0,
+        "oom": true,
+        "log_tail": "649 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0\n/tmp/llama_v12_build/ggml/src/ggml-cuda/ggml-cuda.cu:118: CUDA error\n0.11.091.319 E CUDA error: out of memory\n0.11.091.336 E   current device: 0, in function alloc at /tmp/llama_v12_build/ggml/src/ggml-cuda/ggml-cuda.cu:739\n0.11.091.337 E   cuMemCreate(&handle, reserve_size, &prop, 0)\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f4338b)[0x561c819d138b]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f4397f)[0x561c819d197f]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f43b4e)[0x561c819d1b4e]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc51e36)[0x561c806dfe36]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc6d1ed)[0x561c806fb1ed]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc5eab2)[0x561c806ecab2]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc61287)[0x561c806ef287]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc6817e)[0x561c806f617e]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f6d8b4)[0x561c819fb8b4]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x8eb46b)[0x561c8037946b]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x8eff2e)[0x561c8037df2e]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x8fbb6a)[0x561c80389b6a]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2d880c)[0x561c7fd6680c]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x27b34b)[0x561c7fd0934b]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2ef46f)[0x561c7fd7d46f]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2f3886)[0x561c7fd81886]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x27bfc6)[0x561c7fd09fc6]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x205fca)[0x561c7fc93fca]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2065f9)[0x561c7fc945f9]\n/usr/lib/x86_64-linux-gnu/libc.so.6(+0x29d90)[0x2afa1564fd90]\n/usr/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x80)[0x2afa1564fe40]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f7d25)[0x561c7fc85d25]\n",
+        "exact_needle": false
+      }
+    },
+    "stock_1k": {
+      "boot": {
+        "ok": true,
+        "boot_s": 8.06,
+        "idle_vram_mib": 21974.0
+      },
+      "probe": {
+        "ok": true,
+        "wall_s": 5.408,
+        "peak_vram_mib": 22032.0,
+        "prompt_n": 934,
+        "prompt_ms": 1129.48,
+        "prompt_per_second": 826.93,
+        "predicted_n": 197,
+        "predicted_ms": 4274.44,
+        "predicted_per_second": 45.85,
+        "cache_n": 0,
+        "draft_n": null,
+        "draft_n_accepted": null,
+        "content": "\nPrimary calibration batch identifier: NEEDLE-1K-ALPHA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all recorded samples. The inlet temperature remains consistently at 21.4\u00b0C, while the exhaust temperature holds steady at 34.8\u00b0C, indicating a stable thermal delta without significant drift. Coolant flow is maintained at a constant 4.12 L/min, ensuring efficient heat dissipation. The 12V power rail voltage is stable at 12.01V, reflecting a healthy power supply with negligible ripple or load variance. Fan RPM is steady at 2410, providing consistent active cooling. All entries report a status of NOMINAL with routine periodic sampling within specifications. The inclusion of Calibration Record #0042 confirms ambient drift is minimal at +0.02\u00b0C/hr. Overall, the system exhibits no anomalies, maintaining optimal thermal and electrical parameters throughout the log sequence.\n",
+        "exact_needle": true
+      }
+    },
+    "stock_16k": {
+      "boot": {
+        "ok": true,
+        "boot_s": 8.07,
+        "idle_vram_mib": 22174.0
+      },
+      "probe": {
+        "ok": true,
+        "wall_s": 13.49,
+        "peak_vram_mib": 22232.0,
+        "prompt_n": 15391,
+        "prompt_ms": 9394.65,
+        "prompt_per_second": 1638.27,
+        "predicted_n": 189,
+        "predicted_ms": 4082.74,
+        "predicted_per_second": 46.05,
+        "cache_n": 0,
+        "draft_n": null,
+        "draft_n_accepted": null,
+        "content": "\nPrimary calibration batch identifier: NEEDLE-16K-BETA.\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all recorded samples. Throughout the entire log sequence, the inlet temperature remained constant at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. This consistent thermal profile indicates highly effective heat dissipation and a stable ambient environment. Furthermore, the coolant flow rate was uniformly maintained at 4.12L/min, ensuring continuous thermal regulation. The 12V power rail voltage exhibited negligible fluctuation, staying precisely at 12.01V, which confirms reliable power delivery to the sensor array. Fan speeds were consistently recorded at 2410 RPM, supporting optimal airflow. Every entry reported a NOMINAL status with routine periodic sampling within specifications, confirming that the system operated without thermal anomalies or voltage irregularities during the monitored period.\n",
+        "exact_needle": true
+      }
+    },
+    "stock_32k": {
+      "boot": {
+        "ok": true,
+        "boot_s": 8.07,
+        "idle_vram_mib": 22582.0
+      },
+      "probe": {
+        "ok": false,
+        "error": "Remote end closed connection without response",
+        "peak_vram_mib": 22608.0,
+        "oom": true,
+        "log_tail": "329 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0\n/tmp/llama_v12_build/ggml/src/ggml-cuda/ggml-cuda.cu:118: CUDA error\n0.08.425.221 E CUDA error: out of memory\n0.08.425.237 E   current device: 0, in function alloc at /tmp/llama_v12_build/ggml/src/ggml-cuda/ggml-cuda.cu:739\n0.08.425.238 E   cuMemCreate(&handle, reserve_size, &prop, 0)\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f4338b)[0x55b666db738b]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f4397f)[0x55b666db797f]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f43b4e)[0x55b666db7b4e]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc51e36)[0x55b665ac5e36]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc6d1ed)[0x55b665ae11ed]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc5eab2)[0x55b665ad2ab2]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc61287)[0x55b665ad5287]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0xc6817e)[0x55b665adc17e]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f6d8b4)[0x55b666de18b4]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x8eb46b)[0x55b66575f46b]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x8eff2e)[0x55b665763f2e]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x8fbb6a)[0x55b66576fb6a]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2d880c)[0x55b66514c80c]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x27b34b)[0x55b6650ef34b]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2ef46f)[0x55b66516346f]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2f3886)[0x55b665167886]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x27bfc6)[0x55b6650effc6]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x205fca)[0x55b665079fca]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x2065f9)[0x55b66507a5f9]\n/usr/lib/x86_64-linux-gnu/libc.so.6(+0x29d90)[0x2b122144fd90]\n/usr/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x80)[0x2b122144fe40]\n/build/qwen4-v12-sm89-e0ab0bec9b18/llama-server(+0x1f7d25)[0x55b66506bd25]\n",
+        "exact_needle": false
+      }
+    },
+    "basinkv_int8_ncpumoe1_256k": {
+      "boot": {
+        "ok": true,
+        "boot_s": 9.07,
+        "idle_vram_mib": 22228.0
+      },
+      "probes": {
+        "1k": {
+          "ok": true,
+          "wall_s": 5.317,
+          "peak_vram_mib": 22304.0,
+          "prompt_n": 934,
+          "prompt_ms": 1093.64,
+          "prompt_per_second": 854.03,
+          "predicted_n": 197,
+          "predicted_ms": 4220.8,
+          "predicted_per_second": 46.44,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: NEEDLE-1K-ALPHA\n\nThe Rack-B4 thermal sensor telemetry demonstrates exceptional stability across the recorded sequence. Inlet temperatures remained constant at 21.4\u00b0C, while exhaust temperatures held steady at 34.8\u00b0C. Coolant flow was consistent at 4.12L/min, and the 12V rail voltage maintained a precise 12.01V throughout all samples. Fan RPM was stable at 2410, indicating consistent active cooling performance. All entries reported a NOMINAL status with routine periodic sampling within specification. The ambient drift noted in the calibration record was minimal at +0.02\u00b0C/hr. No anomalies, deviations, or fault conditions were detected in the thermal or electrical parameters. The system operated within expected operational boundaries for the entire duration of the archived log sequence. Verification checksums confirmed data integrity for the calibration record. All sensors performed nominally without intervention.\n",
+          "exact_needle": true
+        },
+        "16k": {
+          "ok": true,
+          "wall_s": 14.031,
+          "peak_vram_mib": 22324.0,
+          "prompt_n": 15391,
+          "prompt_ms": 8806.76,
+          "prompt_per_second": 1747.63,
+          "predicted_n": 200,
+          "predicted_ms": 5167.68,
+          "predicted_per_second": 38.51,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: NEEDLE-16K-BETA\n\nThermal stability and rail voltage summary:\nThe Rack-B4 thermal sensor telemetry demonstrates exceptional stability across the entire archive. Inlet temperatures remained constant at 21.4\u00b0C, while exhaust temperatures held steady at 34.8\u00b0C, indicating consistent thermal load and effective heat dissipation. Coolant flow was stable at 4.12 L/min, and fan RPM remained at 2410, confirming reliable active cooling. The 12V rail voltage was consistently maintained at 12.01V, well within nominal tolerance, ensuring stable power delivery to sensors. All 176 log entries report a status of NOMINAL with no anomalies, drift, or excursions. The only notable event is Calibration Record #0042, which confirms ambient drift of +0.02\u00b0C/hr\u2014negligible and within specification. Overall, the system exhibits highly stable thermal",
+          "exact_needle": true
+        },
+        "32k": {
+          "ok": true,
+          "wall_s": 29.009,
+          "peak_vram_mib": 22324.0,
+          "prompt_n": 31489,
+          "prompt_ms": 19273.9,
+          "prompt_per_second": 1633.76,
+          "predicted_n": 200,
+          "predicted_ms": 9409.28,
+          "predicted_per_second": 21.15,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: NEEDLE-32K-GAMMA.\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and electrical consistency across all 362 recorded samples. Throughout the entire log sequence, the inlet temperature remained constant at 21.4\u00b0C, and the exhaust temperature held steady at 34.8\u00b0C. The cooling system maintained a consistent coolant flow of 4.12L/min, while the fan speed remained stable at 2410 RPM. Crucially, the 12V power rail voltage was perfectly regulated at 12.01V for every single entry. All 362 entries reported a status of NOMINAL with no deviations, spikes, or anomalies in thermal or electrical parameters. The ambient drift noted in the calibration record was a negligible +0.02\u00b0C/hr. The system operated entirely within specification, indicating highly reliable thermal management and power delivery with zero variance across the complete dataset.",
+          "exact_needle": true
+        },
+        "64k": {
+          "ok": true,
+          "wall_s": 43.714,
+          "peak_vram_mib": 22326.0,
+          "prompt_n": 63443,
+          "prompt_ms": 38629.35,
+          "prompt_per_second": 1642.35,
+          "predicted_n": 200,
+          "predicted_ms": 4439.12,
+          "predicted_per_second": 44.83,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: NEEDLE-64K-DELTA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional operational stability across all recorded samples. Throughout the entire log sequence, the thermal parameters remained strictly constant, with inlet temperatures consistently at 21.4C and exhaust temperatures at 34.8C. This zero-variance thermal profile is supported by steady coolant flow at 4.12L/min and consistent fan speeds of 2410 RPM. Furthermore, the 12V power rail voltage exhibited perfect regulation, maintaining a steady 12.01V without any fluctuations or drops. Every single entry reports a status of NOMINAL, confirming that the system operated entirely within its specified thermal and electrical tolerances. The data indicates a highly controlled environment with no signs of thermal drift, hardware degradation, or power anomalies during the monitored period.\n\nPrimary calibration batch identifier: NEEDLE-64K-DELTA\n\nThe Rack",
+          "exact_needle": true
+        },
+        "128k": {
+          "ok": true,
+          "wall_s": 88.405,
+          "peak_vram_mib": 22326.0,
+          "prompt_n": 128024,
+          "prompt_ms": 82861.76,
+          "prompt_per_second": 1545.03,
+          "predicted_n": 185,
+          "predicted_ms": 4317.53,
+          "predicted_per_second": 42.62,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: NEEDLE-128K-EPSILON\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and consistent power delivery across all recorded samples. Throughout the entire log sequence, the inlet temperature remained constant at 21.4C, while the exhaust temperature held steady at 34.8C. This indicates a highly stable thermal environment with no significant drift or anomalies. Additionally, the coolant flow was consistently maintained at 4.12L/min, and the 12V rail voltage was stable at 12.01V, confirming reliable power regulation. The fan speed remained constant at 2410 RPM, further supporting the stable thermal management. All sensors reported a status of NOMINAL, and the notes indicate routine periodic sampling within specifications. The data reflects a well-functioning and stable system with no deviations from expected operational parameters.\n",
+          "exact_needle": true
+        },
+        "256k": {
+          "ok": true,
+          "wall_s": 184.952,
+          "peak_vram_mib": 22326.0,
+          "prompt_n": 255978,
+          "prompt_ms": 178627.32,
+          "prompt_per_second": 1433.03,
+          "predicted_n": 170,
+          "predicted_ms": 3879.93,
+          "predicted_per_second": 43.56,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": " Primary calibration batch identifier: NEEDLE-256K-ZETA.\n\nTechnical Summary:\nThe archive demonstrates exceptional thermal and electrical stability across the Rack-B4 telemetry stream. All recorded sensor metrics remained strictly constant, indicating a highly controlled environment with zero thermal drift or electrical noise. Specifically, the inlet temperature held steady at 21.4C and exhaust at 34.8C, while coolant flow remained at 4.12L/min. The 12V rail voltage was perfectly stable at 12.01V, and fan RPM stayed at 2410. Every log entry reported a NOMINAL status. Although the CRC checksums incremented sequentially, the underlying physical parameters showed no variance, confirming that the system operated flawlessly within its specified operational tolerances throughout the entire logging period.\n",
+          "exact_needle": true
+        }
+      },
+      "ruler_256k": {
+        "passed": 2,
+        "total": 2,
+        "items": [
+          {
+            "task": "niah_multikey_3",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256019,
+            "prompt_per_second": 1320.86,
+            "predicted_per_second": 42.73,
+            "peak_vram_mib": 22326.0,
+            "expected": {
+              "key_uuid": "0d80a981-04b8-4f80-a4e5-e5f8c8b34c4c",
+              "value_uuid": "2a5a2668-db8e-4b1e-8ff7-00178cdd8723"
+            },
+            "content_preview": "2a5a2668-db8e-4b1e-8ff7-00178cdd8723"
+          },
+          {
+            "task": "qa_2",
+            "ok": true,
+            "score": 1.0,
+            "prompt_n": 256022,
+            "prompt_per_second": 1331.13,
+            "predicted_per_second": 24.87,
+            "peak_vram_mib": 22326.0,
+            "expected": {
+              "answers": [
+                "Coimbra"
+              ],
+              "bridge": "Niels Vargas",
+              "question": "In which city did the author of the Survey Shown-461 calibration protocol establish the permanent metrology archive?"
+            },
+            "content_preview": "Coimbra"
+          }
+        ]
+      }
+    }
+  }
+}

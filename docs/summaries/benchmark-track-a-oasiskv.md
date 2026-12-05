@@ -1170,3 +1170,52 @@ Implemented native QSA-guided KV offloading (`OasisQsaMultiSlotPool` / `OasisMet
 #### D. Apple Silicon Metal QSA (`metal/`, API v11)
 - Added all **27 MSL 2.4 QSA kernels** (`<= 24,576 B` threadgroup memory across all 48 Metal kernels <= `32 KiB` limit), `OasisMetalQsaMultiSlotPool`, `OKQ1` v1 (identical wire format to CUDA/HIP), and wired `ggml-metal/oasiskv.mm` (`GGML_OASISKV_CAP_QSA`, `g++ -Wall -Wextra -Werror` clean).
 - CPU MSL emulator suite passes **20/20 tests (`6,178+ checks, 0 failures`)** including Test 20 Parts A-F (chunked tiled prefill, CLOCK decode, MTP verify union, monotonic stale-ring rollback, `OKQ1` round-trip/CRC32/corruption rejection, and injected dispatch-failure fail-closed recovery + poisoned caller-`cmd_buf` slot guard). Bare-metal macOS QSA hardware execution pending macOS Apple7+ hardware access.
+
+---
+
+### 8.28 API v12 QSA Performance & Consolidated Paired Benchmarks (A100, L4 24 GB & AMD MI300X) (`2026-12-05`)
+
+Merged all four QSA performance and ablation tracks into `GGML_OASISKV_API_VERSION = 12u` (`8dde65d`):
+1. **Prefill & Decode Kernel Path:** 128-bit `uint4` flat-item UVA miss fills, 2-warp append/copy kernels, warp-aggregated deterministic radix Top-K, deterministic 512-thread 2-sweep CLOCK allocation for decode + MTP verify, right-sized `mask_q = q_tile` & `work_q = max(q_tile, 128)`, `ggml_set_2d_inplace` tile concatenation chain, and stream/device-fenced lazy `release_prefill_scratch` before decode (freeing `scratch_kv_rows_buf` too).
+2. **Compact `kv_rows` + Future-Aware Belady Prefill:** Chunk-wide batched QSA scoring, Future-Aware Belady victim selection across chunk tiles, and compact `kv_rows` FlashAttention gather via `ggml_flash_attn_ext_rows` (`OASISKV_QSA_KV_ROWS=0` escape hatch).
+3. **AMD CDNA/RDNA Path:** Native CDNA MFMA (`__builtin_amdgcn_mfma_f32_16x16x16f16`, `gfx90a`/`gfx942`) + RDNA conflict-free `half2` QSA scorer wired into both `prefill_setup_f32` and `prefill_tile_prepare_f32`, CDNA `D=256` sparse FA unlock (`GGML_HIP_NO_SPARSE_FA_D256=1` escape hatch), and opt-in HIP coalesced event fence (`coalesce_fence = true` in `ggml-cuda/oasiskv.cu`).
+4. **WHT-INT4 vs INT8 Root-Cause Forensic Ablation:** Verified `0/40,960` kernel mismatches on `D=64` & `D=256` WHT-INT4; `Qwen4-35B-A3B` applies `attn_k_norm` to `K` while leaving `V` unnormalized with `6.1x` outlier vectors (`pos0_norm = 129.1` vs `8.8` bulk), giving `INT8` `8.9x` lower attention L2 error than `WHT-INT4` at identical GPU VRAM.
+
+Cross-vendor read-only review passed (Codex Sol 0 P0 / 4 P1 / 1 P2 all fixed; Step 5 GO / 2 P2 all fixed); compile-verified on host, Metal emulator (`434` QSA checks, 0 failures), CPU `llama-server`, and ROCm 6.4.1 (`gfx942` + `gfx1100`, 0 warnings, 0 QSA register spills).
+
+#### A. NVIDIA A100-SXM4-80GB Paired v12 (`benchmarks/oasiskv/results/qwen4_a100_v12_paired.json`, `-c 262144`)
+- **Standalone CUDA Tests 1-20 (`sm_80`, `D=64` & `D=256`, INT8 & WHT-INT4 + Part F `kv_rows`/Belady):** **PASS** (`129.4 s`).
+
+| Workload (A100-80GB, `-c 262144`) | Stock QSA (FP16) | **BasinKV API v12 `INT8`** | Delta vs Stock |
+|---|---:|---:|---|
+| **128K (`130,021` tok, `-b 2048 -ub 2048`)** | `4,176.0` pp / `79.67` tg (`30,849 MiB`) | **`4,022.7` pp / `79.58` tg (`23,487 MiB`)** | `96.3%` pp / `99.9%` tg, **`-7.19 GiB`** |
+| **256K (`258,059` tok, `-b 2048 -ub 2048`)** | `4,356.8` pp / `67.23` tg (`30,855 MiB`) | **`3,631.9` pp / `77.10` tg (`23,505 MiB`)** | `83.4%` pp (`6.7x` vs v1), **`+14.7%` decode**, **`-7.18 GiB`** |
+| **256K (`-b 2048 -ub 512`)** | — | **`2,729.6` pp / `76.60` tg (`22,905 MiB`)** | **`+13.9%` decode vs stock**, **`-7.76 GiB`** |
+| **256K (`-b 4096 -ub 4096`)** | `4,616.2` pp / `73.49` tg (`33,021 MiB`) | **`3,771.2` pp / `68.92` tg (`24,265 MiB`)** | `81.7%` pp / `93.8%` tg, **`-8.55 GiB`** |
+| **256K RULER (6 paired tasks)** | `6/6` (`100%`) | **`6/6` (`100%`)** (`3,233-3,308` pp, `75.9-78.7` tg, `23,505 MiB`) | Exact match (matches full 12/12 v11.2 parity) |
+| **Paired MTP 27K (`draft-mtp -n 3`)** | `78.30 -> 92.77 t/s` (`34,263 MiB`) | **`87.28 -> 89.69 t/s` (`26,829 MiB`)** | **`-7.26 GiB`** |
+| **Paired MTP 54K (`draft-mtp -n 3`)** | `81.54 -> 91.38 t/s` (`34,263 MiB`) | **`87.29 -> 93.78 t/s` (`26,875 MiB`)** | **Faster than stock+MTP**, **`-7.21 GiB`** |
+
+#### B. NVIDIA L4 24 GB Single-Container Paired v12 (`benchmarks/oasiskv/results/qwen4_l4_v12_paired.json`, `--n-cpu-moe 1`, `-c 262144 -b 2048 -ub 512`)
+- **Stock QSA (`--n-cpu-moe 1`):** 1K `45.85 t/s` (`22,032 MiB`), 16K `46.05 t/s` (`22,232 MiB`), **CUDA OOM at 32K (`22,608 MiB`)**.
+- **BasinKV API v12 `INT8` (`--n-cpu-moe 1`):** locks VRAM flat at **`22,304-22,326 MiB` (`21.80 GiB`)** across `1K -> 256K`:
+  - Depth sweep (`1K / 16K / 32K* / 64K / 128K / 256K`): **`46.4 / 38.5 / 21.2* / 44.8 / 42.6 / 43.56 t/s`** decode (`*` transient shared cloud vCPU spike on 32K), **`1,433.0 t/s`** 256K prefill, **6/6 exact needles**.
+  - 256K RULER (`2/2` exact): `niah_multikey_3` @ **`42.73 t/s`** (`1,341 t/s` pp), 2-hop `qa_2` @ **`24.87 t/s`** (`1,379 t/s` pp).
+
+#### C. Real AMD Instinct MI300X Paired v12 (`benchmarks/oasiskv/results/qwen4_mi300x_v12_paired.json`, `qwen4_mi300x_wht4_v12.json`, `qwen4_mi300x_okq1_v12_paired.json`, `-c 262144 -b 2048 -ub 2048`)
+- **Standalone HIP Tests 1-20 (`gfx942`, ROCm 7.15, incl. Part A MFMA parity & Part F `kv_rows`/Belady):** **PASS** (`9.98 s`).
+
+| Mode (MI300X `gfx942`, `-b 2048 -ub 2048`) | 32K (`31,490` tok) pp / tg | 128K (`128,024` tok) pp / tg | 256K (`248,011` tok) pp / tg | 256K Peak VRAM | Recall |
+|---|---:|---:|---:|---:|---|
+| **Stock QSA (FP16)** | `6,660.0` / `100.71 t/s` | `8,131.0` / `89.37 t/s` | `7,377.6` / `78.27 t/s` | `32,226 MiB` (`31.47 GiB`) | Exact |
+| **BasinKV v12 `INT8`** | `6,544.5` / **`107.25 t/s` (`+6.5%`)** | `6,032.6` / **`98.61 t/s` (`+10.3%`)** | **`5,166.6`** / **`89.76 t/s` (`+14.7%`)** | **`25,088 MiB` (`-7.0 GiB`)** | Exact |
+| **BasinKV v12 `WHT-INT4`** | `6,432.4` / **`107.60 t/s` (`+6.8%`)** | `6,102.6` / **`99.40 t/s` (`+11.2%`)** | **`5,277.8`** / **`90.25 t/s` (`+15.3%`)** | `25,088 MiB` (`-7.0 GiB`) | Exact |
+
+- **Sparse FA `D=256` ablation on MI300X (256K `INT8`):** `5,166.6 t/s` enabled vs `4,992.6 t/s` with `GGML_HIP_NO_SPARSE_FA_D256=1` (`+3.5%` gain).
+- **Paired 64K MTP (`63,443` tok, `draft-mtp -n 3`):** Stock `94.36 -> 107.33 t/s` (`37,263 MiB`) vs BasinKV `INT8` **`104.67 -> 108.18 t/s`** (`28,227 MiB`, **`-8.8 GiB`**).
+- **Same-Prompt Paired `OKQ1` v1 Prompt Cache (`15,976` tok, 5/5 `exact=True`):**
+  - Cold prefill: **`2,795.5 ms`** (`3,386.4 ms` wall).
+  - Warm RAM prefix hit (`15,972` cached): **`114.0 ms`** (**`24.5x`** faster TTFT).
+  - Explicit `/slots` NVMe save (`461.4 MiB`, `487.2 ms`) + restore: **`570.3 ms` total wall TTFT** (`515.0 ms` disk load + `55.3 ms` prompt eval = **`4.9x`** true wall speedup).
+  - Automatic NVMe spill reload (`--oasiskv-cache-mode nvme`, `15,972` cached): **`684.9 ms` total wall TTFT** (`583.0 ms` disk load + `101.9 ms` prompt eval = **`4.0x`** true wall speedup).
+  - Cross-restart fresh server NVMe restore: **`1,318.3 ms` total wall TTFT** (`449.6 ms` disk load + `868.7 ms` warmup = **`2.1x`**).

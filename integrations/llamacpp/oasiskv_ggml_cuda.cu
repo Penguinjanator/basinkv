@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11943,6 +11944,115 @@ OasisGgmlStatus OasisGgmlMultiSlotPool::get_hot_kv_ptrs(
 namespace {
 
 // ----------------------------------------------------------------------------
+// QSA Vector Helpers: 16-element chunks = one 16 B INT8 UVA load + two 16 B FP16/BF16 stores
+// ----------------------------------------------------------------------------
+// Callers guarantee 16 B alignment: host INT8 rows are D bytes with D % 16 == 0 on a pinned
+// (page-aligned) base, and FP16/BF16 rows are 2 * D bytes on cudaMalloc'd bases.
+// The dequant math (float(q) * scale -> from_f32) is identical to the scalar path, so results
+// stay bit-exact.
+template <typename HOT_T>
+__device__ __forceinline__ void qsa_dequant_i8x16(const int8_t* __restrict__ src, float s, HOT_T* __restrict__ dst) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(src);
+    int8_t q[16];
+    memcpy(q, &raw, sizeof(q));
+    uint16_t o[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const HOT_T v = from_f32<HOT_T>(static_cast<float>(q[i]) * s);
+        memcpy(&o[i], &v, sizeof(uint16_t));
+    }
+    uint4 w0, w1;
+    memcpy(&w0, o, sizeof(w0));
+    memcpy(&w1, o + 8, sizeof(w1));
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    d4[0] = w0;
+    d4[1] = w1;
+}
+
+template <typename HOT_T>
+__device__ __forceinline__ void qsa_copy_x16(const HOT_T* __restrict__ src, HOT_T* __restrict__ dst) {
+    static_assert(sizeof(HOT_T) == 2, "QSA hot slab dtype must be 16-bit");
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    const uint4 a = s4[0];
+    const uint4 b = s4[1];
+    d4[0] = a;
+    d4[1] = b;
+}
+
+// 1 logical warp dequantizes one INT8 host token (K and V) into FP16/BF16.
+template <typename HOT_T>
+__device__ __forceinline__ void qsa_dequant_token_int8_warp(
+    const int8_t* __restrict__ hk, const int8_t* __restrict__ hv, float sk, float sv,
+    HOT_T* __restrict__ dk, HOT_T* __restrict__ dv, int32_t D, int lane
+) {
+    if ((D & 15) == 0) {
+        const int32_t n16 = D >> 4;
+        for (int32_t c = lane; c < n16; c += 32) {
+            qsa_dequant_i8x16<HOT_T>(hk + c * 16, sk, dk + c * 16);
+            qsa_dequant_i8x16<HOT_T>(hv + c * 16, sv, dv + c * 16);
+        }
+    } else {
+        for (int32_t d = lane; d < D; d += 32) {
+            dk[d] = from_f32<HOT_T>(static_cast<float>(hk[d]) * sk);
+            dv[d] = from_f32<HOT_T>(static_cast<float>(hv[d]) * sv);
+        }
+    }
+}
+
+// 1 logical warp copies one FP16/BF16 token (K and V).
+template <typename HOT_T>
+__device__ __forceinline__ void qsa_copy_token_warp(
+    const HOT_T* __restrict__ sk, const HOT_T* __restrict__ sv,
+    HOT_T* __restrict__ dk, HOT_T* __restrict__ dv, int32_t D, int lane
+) {
+    if ((D & 7) == 0) {
+        const int32_t d8_end = D >> 3;
+        for (int32_t d8 = lane; d8 < d8_end; d8 += 32) {
+            uint4 vk, vv;
+            memcpy(&vk, sk + d8 * 8, sizeof(vk));
+            memcpy(&vv, sv + d8 * 8, sizeof(vv));
+            memcpy(dk + d8 * 8, &vk, sizeof(vk));
+            memcpy(dv + d8 * 8, &vv, sizeof(vv));
+        }
+    } else {
+        for (int32_t d = lane; d < D; d += 32) {
+            dk[d] = sk[d];
+            dv[d] = sv[d];
+        }
+    }
+}
+
+// Block-wide exclusive rank of `flag` in thread order (deterministic stream compaction).
+// Every thread of the block must call it with blockDim.x a multiple of 32 and <= 1024.
+// s_warp needs >= 33 entries. Returns this thread's rank among flagged threads and sets
+// `total`; the trailing barrier makes s_warp reusable by the next call.
+__device__ __forceinline__ uint32_t qsa_block_rank(bool flag, uint32_t* s_warp, uint32_t& total) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n_warps = static_cast<int>(blockDim.x >> 5);
+    const uint32_t mask = oasis_ballot_32(flag);
+    const uint32_t lt   = (lane == 0) ? 0u : (0xFFFFFFFFu >> (32 - lane));
+    if (lane == 0) s_warp[warp] = static_cast<uint32_t>(__popc(mask));
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        for (int w = 0; w < n_warps; ++w) {
+            const uint32_t c = s_warp[w];
+            s_warp[w] = acc;
+            acc += c;
+        }
+        s_warp[32] = acc;
+    }
+    __syncthreads();
+    const uint32_t r = s_warp[warp] + static_cast<uint32_t>(__popc(mask & lt));
+    total = s_warp[32];
+    __syncthreads();
+    return r;
+}
+
+// ----------------------------------------------------------------------------
 // QSA Kernel 1: Raw Indexer Key Append + Pool Mean + Member-0 M-RoPE Position
 // ----------------------------------------------------------------------------
 // Grid: (b_seq, max(k_per_seq, m_per_slot)) -> split cleanly into two lightweight
@@ -12123,7 +12233,8 @@ __global__ void qsa_scatter_pooled_keys_kernel(
 // QSA Kernel 3: Append K/V Tokens to GPU Tail Ring (HOT_T) + Host Archive
 // ----------------------------------------------------------------------------
 // Input k_cur/v_cur: F32 GGML_NHD [b_seq * k_per_seq, H_kv, D]
-// Grid: (k_per_seq, H_kv), Block: 32 (1 warp per (token, kv_head))
+// Grid: ceil(k_per_seq * H_kv / 2), Block: 64 = 2 logical warps, 1 warp per (token, kv_head) item
+// (both halves of the 64-thread block do work on CUDA and on wave64 HIP).
 template <typename HOT_T, bool USE_WHT4, int D_CONST>
 __global__ void qsa_append_kv_tokens_kernel(
     const float* __restrict__ k_cur,
@@ -12147,11 +12258,11 @@ __global__ void qsa_append_kv_tokens_kernel(
     int32_t max_seq_len,
     int32_t R_raw
 ) {
-    if (threadIdx.x >= 32u) return;
-    const int32_t t = static_cast<int32_t>(blockIdx.x);
-    const int32_t h = static_cast<int32_t>(blockIdx.y);
+    const int64_t item = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (item >= static_cast<int64_t>(k_per_seq) * H_kv) return;
+    const int32_t t = static_cast<int32_t>(item / H_kv);
+    const int32_t h = static_cast<int32_t>(item - static_cast<int64_t>(t) * H_kv);
     const int lane  = static_cast<int>(threadIdx.x & 31u);
-    if (t >= k_per_seq || h >= H_kv) return;
 
     const int32_t seq_len = (read_d_seq_len && d_seq_len_ptr != nullptr) ? *d_seq_len_ptr : eager_start_pos;
     const int32_t pos = seq_len + t;
@@ -12484,7 +12595,8 @@ __global__ void qsa_score_pools_tile_kernel(
 // ----------------------------------------------------------------------------
 // QSA Kernel 4c: Tensor Core (WMMA FP16->FP32) Causal Lightning-Indexer Scorer
 // ----------------------------------------------------------------------------
-// Grid: (ceil(max_vis / 64), ceil(n_q / 32)), Block: 256 (8 warps = 2x4 grid of 16x16 WMMA tiles)
+// Grid: (ceil(n_q / 32), ceil(max_vis / 64)), Block: 256 (8 warps = 2x4 grid of 16x16 WMMA tiles)
+// Ordering blockIdx.x = q_block keeps all q_blocks for a 64-key tile resident together in L2!
 // Requires D_idx <= 128 and D_idx % 16 == 0 (e.g. Qwen4 D_idx == 128).
 // Total shared memory <= 42.5 KiB (fits inside default 48 KiB on SM >= 70 with zero opt-in).
 __global__ void qsa_score_pools_tile_wmma_kernel(
@@ -12503,8 +12615,8 @@ __global__ void qsa_score_pools_tile_wmma_kernel(
     constexpr int kKTile = 64;
     constexpr int kQTile = 32;
 
-    const int32_t p0    = static_cast<int32_t>(blockIdx.x) * kKTile;
-    const int32_t q0    = static_cast<int32_t>(blockIdx.y) * kQTile;
+    const int32_t q0    = static_cast<int32_t>(blockIdx.x) * kQTile;
+    const int32_t p0    = static_cast<int32_t>(blockIdx.y) * kKTile;
     const int32_t q_cnt = (n_q - q0 < kQTile) ? (n_q - q0) : kQTile;
     if (q_cnt <= 0) return;
 
@@ -12527,14 +12639,20 @@ __global__ void qsa_score_pools_tile_wmma_kernel(
     float*  s_acc = reinterpret_cast<float*>(smem_raw + off_f);                                        // [32, 64]
     float*  s_tmp = s_acc + static_cast<size_t>(kQTile) * kKTile;                                      // [8, 256]
 
-    // 1. Load 64 pooled keys ONCE (reused across all H_idx heads!)
-    const int32_t k_elems = kKTile * D_idx;
-    for (int32_t i = tid; i < k_elems; i += 256) {
-        const int32_t kp = i / D_idx;
-        const int32_t d  = i % D_idx;
+    // 1. Load 64 pooled keys ONCE via 128-bit vectorized loads (reused across all H_idx heads!)
+    const int32_t d_v8 = D_idx >> 3;
+    const int32_t k_v8 = kKTile * d_v8;
+    const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int32_t i = tid; i < k_v8; i += 256) {
+        const int32_t kp = i / d_v8;
+        const int32_t c8 = i - kp * d_v8;
         const int32_t p  = p0 + kp;
-        s_k[static_cast<int64_t>(kp) * ld + d] =
-            (p < max_vis) ? d_idx_pooled[static_cast<int64_t>(p) * D_idx + d] : __float2half(0.0f);
+        uint4* dst = reinterpret_cast<uint4*>(s_k + static_cast<int64_t>(kp) * ld + (c8 << 3));
+        if (p < max_vis) {
+            *dst = reinterpret_cast<const uint4*>(d_idx_pooled + static_cast<int64_t>(p) * D_idx + (c8 << 3))[0];
+        } else {
+            *dst = zero_u4;
+        }
     }
     // Zero accumulator [32, 64]
     for (int32_t i = tid; i < kQTile * kKTile; i += 256) {
@@ -12544,14 +12662,33 @@ __global__ void qsa_score_pools_tile_wmma_kernel(
     float* warp_tmp = s_tmp + static_cast<size_t>(warp) * 256u;
 
     // 2. For each indexer query head, run FP16 WMMA Q_h @ K^T -> FP32, ReLU, accumulate into s_acc
-    const int32_t q_elems = kQTile * D_idx;
+    const int32_t d_v4 = D_idx >> 2;
+    const int32_t q_v4 = kQTile * d_v4;
+    const uint2 zero_u2 = make_uint2(0u, 0u);
+    const bool q_aligned4 = ((reinterpret_cast<uintptr_t>(q_idx) & 15u) == 0u);
     for (int32_t h = 0; h < H_idx; ++h) {
         __syncthreads();
-        for (int32_t i = tid; i < q_elems; i += 256) {
-            const int32_t ql = i / D_idx;
-            const int32_t d  = i % D_idx;
-            const float val  = (ql < q_cnt) ? q_idx[(static_cast<int64_t>(q0 + ql) * H_idx + h) * D_idx + d] : 0.0f;
-            s_q[static_cast<int64_t>(ql) * ld + d] = __float2half_rn(val);
+        for (int32_t i = tid; i < q_v4; i += 256) {
+            const int32_t ql = i / d_v4;
+            const int32_t c4 = i - ql * d_v4;
+            uint2* dst = reinterpret_cast<uint2*>(s_q + static_cast<int64_t>(ql) * ld + (c4 << 2));
+            if (ql < q_cnt) {
+                const float* src = q_idx + (static_cast<int64_t>(q0 + ql) * H_idx + h) * D_idx + (c4 << 2);
+                float4 qv;
+                if (q_aligned4) {
+                    qv = *reinterpret_cast<const float4*>(src);
+                } else {
+                    qv = make_float4(src[0], src[1], src[2], src[3]);
+                }
+                __half2 h01 = __float22half2_rn(make_float2(qv.x, qv.y));
+                __half2 h23 = __float22half2_rn(make_float2(qv.z, qv.w));
+                uint2 packed;
+                memcpy(&packed.x, &h01, sizeof(uint32_t));
+                memcpy(&packed.y, &h23, sizeof(uint32_t));
+                *dst = packed;
+            } else {
+                *dst = zero_u2;
+            }
         }
         __syncthreads();
 
@@ -12593,8 +12730,8 @@ __global__ void qsa_score_pools_tile_wmma_kernel(
     // Safe fallback if a pre-SM70 PTX-only image is JIT'd onto an SM >= 70 GPU: compute exact causal scores!
     constexpr int kKTile = 64;
     constexpr int kQTile = 32;
-    const int32_t p0    = static_cast<int32_t>(blockIdx.x) * kKTile;
-    const int32_t q0    = static_cast<int32_t>(blockIdx.y) * kQTile;
+    const int32_t q0    = static_cast<int32_t>(blockIdx.x) * kQTile;
+    const int32_t p0    = static_cast<int32_t>(blockIdx.y) * kKTile;
     const int32_t q_cnt = (n_q - q0 < kQTile) ? (n_q - q0) : kQTile;
     if (q_cnt <= 0) return;
     const int32_t max_vis = (tile_start_pos + q0 + q_cnt) / kpool;
@@ -12623,6 +12760,190 @@ __global__ void qsa_score_pools_tile_wmma_kernel(
 #endif
 }
 #endif  // !OASIS_HIP
+
+#if OASIS_HIP
+// ----------------------------------------------------------------------------
+// QSA Kernel 4d: HIP Causal Lightning-Indexer Scorer (CDNA MFMA, portable half2 fallback)
+// ----------------------------------------------------------------------------
+// Same contract, grid and math as qsa_score_pools_tile_wmma_kernel: Q rounded FP32 -> FP16 (RN),
+// FP16 pooled keys, FP32 accumulation, ReLU per indexer head, sum over heads, * 1/sqrt(D_idx),
+// causal pool mask. Grid: (ceil(max_vis / 64), ceil(n_q / 32)), Block: 256.
+// Requires D_idx <= 128 and D_idx % 16 == 0. Every thread keeps its own output scores in
+// registers across all H_idx heads, so there is no shared accumulator and no extra barrier.
+//
+//   CDNA (OASIS_HIP_MFMA): 4 wave64s. Wave w owns keys [16w, 16w + 16) x all 32 queries as two
+//     v_mfma_f32_16x16x16_f16 tiles that share one B (key) fragment. Row stride D_idx + 4 halves
+//     keeps every 8-byte fragment read 8-byte aligned and puts the 16 rows of one LDS phase on
+//     16 distinct bank pairs.
+//   Every other HIP target (RDNA wave32, GCN): thread t owns key (t & 63) x queries
+//     8 * (t >> 6) .. +7. Row stride D_idx + 2 halves is an odd number of dwords, so the per-lane
+//     half2 key reads hit distinct banks; query reads are wave-uniform broadcasts. FP16 x FP16
+//     products are exact in FP32, so this differs from MFMA / WMMA only in FP32 summation order.
+constexpr int kQsaHipScoreKTile = 64;
+constexpr int kQsaHipScoreQTile = 32;
+constexpr int kQsaHipScoreLdPad = 8;  // host LDS sizing: >= the row pad of either device path
+
+__global__ void __launch_bounds__(256) qsa_score_pools_tile_mfma_kernel(
+    const float* __restrict__ q_idx,            // [n_q, H_idx, D_idx]
+    const __half* __restrict__ d_idx_pooled,    // [max_pools, D_idx]
+    float* __restrict__ scores_out,             // [n_q, max_pools]
+    int32_t tile_start_pos,
+    int32_t n_q,
+    int32_t kpool,
+    int32_t H_idx,
+    int32_t D_idx,
+    int32_t max_pools
+) {
+    constexpr int kKTile = kQsaHipScoreKTile;
+    constexpr int kQTile = kQsaHipScoreQTile;
+
+    const int32_t p0    = static_cast<int32_t>(blockIdx.x) * kKTile;
+    const int32_t q0    = static_cast<int32_t>(blockIdx.y) * kQTile;
+    const int32_t q_cnt = (n_q - q0 < kQTile) ? (n_q - q0) : kQTile;
+    if (q_cnt <= 0) return;
+
+    const int32_t max_vis = (tile_start_pos + q0 + q_cnt) / kpool;
+    if (p0 >= max_vis) return;
+
+    const int   tid   = static_cast<int>(threadIdx.x);
+    const float scale = rsqrtf(static_cast<float>(D_idx));
+#if OASIS_HIP_MFMA
+    const int32_t ld = D_idx + 4;
+#else
+    const int32_t ld = D_idx + 2;
+#endif
+    static_assert(kQsaHipScoreLdPad >= 4, "host LDS sizing must cover the widest row pad");
+
+    extern __shared__ char smem_raw[];
+    __half* s_k = reinterpret_cast<__half*>(smem_raw);           // [64, ld]
+    __half* s_q = s_k + static_cast<size_t>(kKTile) * ld;        // [32, ld]
+
+    // 1. Stage 64 pooled keys ONCE (reused across all H_idx heads), 4 halves per 8-byte global load.
+    //    Stored as two dwords because the fallback row stride is only 4-byte aligned.
+    const int32_t d4 = D_idx >> 2;
+    for (int32_t i = tid; i < kKTile * d4; i += 256) {
+        const int32_t kp = i / d4;
+        const int32_t c  = (i - kp * d4) << 2;
+        const int32_t p  = p0 + kp;
+        uint2 v = make_uint2(0u, 0u);
+        if (p < max_vis) {
+            v = *reinterpret_cast<const uint2*>(d_idx_pooled + static_cast<int64_t>(p) * D_idx + c);
+        }
+        uint32_t* dst = reinterpret_cast<uint32_t*>(s_k + static_cast<int64_t>(kp) * ld + c);
+        dst[0] = v.x;
+        dst[1] = v.y;
+    }
+
+    // Q head slice -> FP16 (round-to-nearest, identical to the WMMA kernel's __float2half_rn).
+    const int32_t d2 = D_idx >> 1;
+    auto stage_q_head = [&](int32_t h) {
+        for (int32_t i = tid; i < kQTile * d2; i += 256) {
+            const int32_t ql = i / d2;
+            const int32_t d  = (i - ql * d2) << 1;
+            float x = 0.0f, y = 0.0f;
+            if (ql < q_cnt) {
+                const float* src = q_idx + (static_cast<int64_t>(q0 + ql) * H_idx + h) * D_idx + d;
+                x = src[0];
+                y = src[1];
+            }
+            *reinterpret_cast<__half2*>(s_q + static_cast<int64_t>(ql) * ld + d) = __floats2half2_rn(x, y);
+        }
+    };
+    auto store_score = [&](int32_t ql, int32_t p, float acc) {
+        if (ql < q_cnt) {
+            const int32_t vis_q = (tile_start_pos + q0 + ql + 1) / kpool;
+            if (p < vis_q) {
+                scores_out[static_cast<int64_t>(q0 + ql) * max_pools + p] = acc * scale;
+            }
+        }
+    };
+
+#if OASIS_HIP_MFMA
+    typedef _Float16 oasis_f16x4 __attribute__((ext_vector_type(4)));
+    typedef float    oasis_f32x4 __attribute__((ext_vector_type(4)));
+
+    // v_mfma_f32_16x16x16_f16 operand layout (wave64), lane l:
+    //   A[m][k]: m = l % 16, k = 4 * (l / 16) + i     B[k][n]: n = l % 16, k = 4 * (l / 16) + i
+    //   D[m][n]: m = 4 * (l / 16) + i, n = l % 16     (i = 0..3 is the vector element)
+    // With A = Q (query rows) and B = K^T (key columns) both operands read 4 contiguous halves of
+    // one smem row, and each lane ends up owning one key x 4 queries per tile.
+    const int wave = tid >> 6;               // key strip [16 * wave, 16 * wave + 16)
+    const int lane = tid & 63;
+    const int row  = lane & 15;
+    const int kgrp = (lane >> 4) << 2;       // A/B k offset and D query-row base: 0, 4, 8, 12
+    const __half* k_frag  = s_k + static_cast<int64_t>(wave * 16 + row) * ld + kgrp;
+    const __half* q_frag0 = s_q + static_cast<int64_t>(row) * ld + kgrp;
+    const __half* q_frag1 = s_q + static_cast<int64_t>(16 + row) * ld + kgrp;
+
+    oasis_f32x4 acc0 = {0.0f, 0.0f, 0.0f, 0.0f};
+    oasis_f32x4 acc1 = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int32_t h = 0; h < H_idx; ++h) {
+        __syncthreads();
+        stage_q_head(h);
+        __syncthreads();
+
+        oasis_f32x4 d0 = {0.0f, 0.0f, 0.0f, 0.0f};
+        oasis_f32x4 d1 = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int32_t k0 = 0; k0 < D_idx; k0 += 16) {
+            const oasis_f16x4 b  = *reinterpret_cast<const oasis_f16x4*>(k_frag + k0);
+            const oasis_f16x4 a0 = *reinterpret_cast<const oasis_f16x4*>(q_frag0 + k0);
+            const oasis_f16x4 a1 = *reinterpret_cast<const oasis_f16x4*>(q_frag1 + k0);
+            d0 = __builtin_amdgcn_mfma_f32_16x16x16f16(a0, b, d0, 0, 0, 0);
+            d1 = __builtin_amdgcn_mfma_f32_16x16x16f16(a1, b, d1, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc0[i] += fmaxf(d0[i], 0.0f);
+            acc1[i] += fmaxf(d1[i], 0.0f);
+        }
+    }
+
+    const int32_t p = p0 + wave * 16 + row;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        store_score(kgrp + i, p, acc0[i]);
+        store_score(16 + kgrp + i, p, acc1[i]);
+    }
+#else
+    constexpr int kQPerThread = kQTile / (256 / kKTile);  // 8
+    const int kl = tid & (kKTile - 1);
+    const int qb = (tid / kKTile) * kQPerThread;
+    const __half2* k_row = reinterpret_cast<const __half2*>(s_k + static_cast<int64_t>(kl) * ld);
+
+    float acc[kQPerThread];
+    #pragma unroll
+    for (int j = 0; j < kQPerThread; ++j) acc[j] = 0.0f;
+
+    for (int32_t h = 0; h < H_idx; ++h) {
+        __syncthreads();
+        stage_q_head(h);
+        __syncthreads();
+
+        float dot[kQPerThread];
+        #pragma unroll
+        for (int j = 0; j < kQPerThread; ++j) dot[j] = 0.0f;
+        for (int32_t d = 0; d < d2; ++d) {
+            const float2 kv = __half22float2(k_row[d]);
+            #pragma unroll
+            for (int j = 0; j < kQPerThread; ++j) {
+                const float2 qv = __half22float2(
+                    reinterpret_cast<const __half2*>(s_q + static_cast<int64_t>(qb + j) * ld)[d]);
+                dot[j] = fmaf(kv.x, qv.x, dot[j]);
+                dot[j] = fmaf(kv.y, qv.y, dot[j]);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < kQPerThread; ++j) acc[j] += fmaxf(dot[j], 0.0f);
+    }
+
+    const int32_t p = p0 + kl;
+    #pragma unroll
+    for (int j = 0; j < kQPerThread; ++j) {
+        store_score(qb + j, p, acc[j]);
+    }
+#endif
+}
+#endif  // OASIS_HIP
 
 // ----------------------------------------------------------------------------
 // QSA Kernel 5: Exact 3-Pass Radix Top-K (1 CTA of 512 threads per query)
@@ -12680,7 +13001,6 @@ __global__ void qsa_radix_topk_kernel(
     __shared__ uint32_t s_rem;
     __shared__ uint32_t s_strict_cnt;
     __shared__ uint32_t s_tie_quota;
-    __shared__ uint32_t s_gt_cnt;
 
     if (tid == 0) {
         s_prefix = 0u;
@@ -12706,10 +13026,34 @@ __global__ void qsa_radix_topk_kernel(
         }
         __syncthreads();
 
-        for (int32_t p = tid; p < vis_pools; p += static_cast<int>(blockDim.x)) {
-            const uint32_t u = qsa_score_to_u32(score_row[p]);
-            if ((u & pm) == pref) {
-                atomicAdd(&s_hist[(u >> sh) & bm], 1u);
+        // Warp-aggregated histogram: every non-positive / NaN / -Inf score maps to u == 0 and lands in
+        // bin 0 (and stays in bin 0 on later passes while the prefix is 0), so ReLU-sparse rows used to
+        // serialize up to 512 shared atomics on one address per iteration. One ballot + popc per
+        // logical warp replaces them; other bins are spread and keep plain atomics. The loop bound is
+        // block-uniform so every lane of each 32-lane warp reaches the ballot.
+        // 4 independent loads per thread per iteration hide global-load latency (1 CTA per query).
+        constexpr int kHU = 4;
+        const int32_t bstride = static_cast<int32_t>(blockDim.x);
+        for (int32_t base = 0; base < vis_pools; base += kHU * bstride) {
+            uint32_t uu[kHU];
+            bool     vv[kHU];
+#pragma unroll
+            for (int k = 0; k < kHU; ++k) {
+                const int32_t p = base + k * bstride + tid;
+                vv[k] = (p < vis_pools);
+                uu[k] = vv[k] ? qsa_score_to_u32(score_row[p]) : 0u;
+            }
+#pragma unroll
+            for (int k = 0; k < kHU; ++k) {
+                const bool match = vv[k] && ((uu[k] & pm) == pref);
+                const uint32_t bin = (uu[k] >> sh) & bm;
+                const uint32_t zmask = oasis_ballot_32(match && bin == 0u);
+                if (zmask != 0u && (tid & 31) == (__ffs(static_cast<int>(zmask)) - 1)) {
+                    atomicAdd(&s_hist[0], static_cast<uint32_t>(__popc(zmask)));
+                }
+                if (match && bin != 0u) {
+                    atomicAdd(&s_hist[bin], 1u);
+                }
             }
         }
         __syncthreads();
@@ -12756,7 +13100,6 @@ __global__ void qsa_radix_topk_kernel(
         const uint32_t tie_q = s_rem;
         s_tie_quota  = tie_q;
         s_strict_cnt = static_cast<uint32_t>(n_top_pool) - tie_q;
-        s_gt_cnt     = 0u;
     }
     __syncthreads();
 
@@ -12764,60 +13107,238 @@ __global__ void qsa_radix_topk_kernel(
     const uint32_t strict_cnt = s_strict_cnt;
     const uint32_t tie_quota  = s_tie_quota;
 
-    // Emit all strictly greater entries in parallel
-    for (int32_t p = tid; p < vis_pools; p += static_cast<int>(blockDim.x)) {
-        const uint32_t u = qsa_score_to_u32(score_row[p]);
-        if (u > thresh) {
-            const uint32_t pos = atomicAdd(&s_gt_cnt, 1u);
-            if (pos < strict_cnt) {
-                out_row[pos] = p;
+    // Deterministic emission in ascending pool-index order (identical output across runs):
+    //   strictly-greater entries fill out_row[0 .. strict_cnt), cutoff ties fill
+    //   out_row[strict_cnt ..) lowest pool index first (matches stock top-k.cu tie-breaking).
+    // Each logical warp owns one contiguous 32-aligned span; a count pass + a 16-entry block scan
+    // + a write pass replace the old per-element atomics and per-512 tie barriers.
+    {
+        __shared__ uint32_t s_wgt[33];
+        __shared__ uint32_t s_weq[33];
+        const int warp    = tid >> 5;
+        const int lane    = tid & 31;
+        const int n_warps = static_cast<int>(blockDim.x >> 5);
+        const uint32_t lt = (lane == 0) ? 0u : (0xFFFFFFFFu >> (32 - lane));
+        const int32_t per_warp = (((vis_pools + n_warps - 1) / n_warps) + 31) & ~31;
+        const int32_t w_lo = warp * per_warp;
+        const int32_t w_hi = (w_lo + per_warp < vis_pools) ? (w_lo + per_warp) : vis_pools;
+
+        // Both passes batch kEU independent 32-wide loads per iteration (latency hiding); the inner
+        // loop still visits the span in ascending order, so the emission order is unchanged.
+        constexpr int kEU = 4;
+        uint32_t n_gt = 0u, n_eq = 0u;
+        for (int32_t b = w_lo; b < w_hi; b += 32 * kEU) {
+            uint32_t uu[kEU];
+            bool     vv[kEU];
+#pragma unroll
+            for (int k = 0; k < kEU; ++k) {
+                const int32_t p = b + 32 * k + lane;
+                vv[k] = (p < w_hi);
+                uu[k] = vv[k] ? qsa_score_to_u32(score_row[p]) : 0u;
+            }
+#pragma unroll
+            for (int k = 0; k < kEU; ++k) {
+                n_gt += static_cast<uint32_t>(__popc(oasis_ballot_32(vv[k] && uu[k] > thresh)));
+                n_eq += static_cast<uint32_t>(__popc(oasis_ballot_32(vv[k] && uu[k] == thresh)));
             }
         }
-    }
-
-    // Deterministic lowest-pool-index tie-breaking for cutoff ties (matches stock top-k.cu)
-    if (tie_quota > 0u) {
-        __shared__ uint32_t s_warp_cnt[16];
-        __shared__ uint32_t s_eq_base;
-        if (tid == 0) s_eq_base = 0u;
+        if (lane == 0) {
+            s_wgt[warp] = n_gt;
+            s_weq[warp] = n_eq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ag = 0u, ae = 0u;
+            for (int w = 0; w < n_warps; ++w) {
+                const uint32_t cg = s_wgt[w];
+                const uint32_t ce = s_weq[w];
+                s_wgt[w] = ag;
+                s_weq[w] = ae;
+                ag += cg;
+                ae += ce;
+            }
+        }
         __syncthreads();
 
-        const int warp = tid >> 5;
-        const int lane = tid & 31;
-        for (int32_t base = 0; base < vis_pools; base += 512) {
-            const uint32_t already = s_eq_base;
-            if (already >= tie_quota) break;
-            const int32_t p = base + tid;
-            const bool is_eq = (p < vis_pools) && (qsa_score_to_u32(score_row[p]) == thresh);
-            const uint32_t mask = oasis_ballot_32(is_eq);
-            if (lane == 0) {
-                s_warp_cnt[warp] = static_cast<uint32_t>(__popc(mask));
+        uint32_t gt_off = s_wgt[warp];
+        uint32_t eq_off = s_weq[warp];
+        for (int32_t b = w_lo; b < w_hi; b += 32 * kEU) {
+            if (gt_off >= strict_cnt && eq_off >= tie_quota) break;  // warp-uniform
+            uint32_t uu[kEU];
+            bool     vv[kEU];
+#pragma unroll
+            for (int k = 0; k < kEU; ++k) {
+                const int32_t p = b + 32 * k + lane;
+                vv[k] = (p < w_hi);
+                uu[k] = vv[k] ? qsa_score_to_u32(score_row[p]) : 0u;
             }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t acc = 0u;
-                for (int w = 0; w < 16; ++w) {
-                    const uint32_t c = s_warp_cnt[w];
-                    s_warp_cnt[w] = acc;
-                    acc += c;
+#pragma unroll
+            for (int k = 0; k < kEU; ++k) {
+                const int32_t p = b + 32 * k + lane;
+                const bool is_gt = vv[k] && (uu[k] > thresh);
+                const bool is_eq = vv[k] && (uu[k] == thresh);
+                const uint32_t gm = oasis_ballot_32(is_gt);
+                const uint32_t em = oasis_ballot_32(is_eq);
+                if (is_gt) {
+                    const uint32_t pos = gt_off + static_cast<uint32_t>(__popc(gm & lt));
+                    if (pos < strict_cnt) out_row[pos] = p;
+                } else if (is_eq) {
+                    const uint32_t r = eq_off + static_cast<uint32_t>(__popc(em & lt));
+                    if (r < tie_quota) out_row[strict_cnt + r] = p;
                 }
-                s_eq_base = already + acc;
+                gt_off += static_cast<uint32_t>(__popc(gm));
+                eq_off += static_cast<uint32_t>(__popc(em));
             }
-            __syncthreads();
-            if (is_eq) {
-                const uint32_t low_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
-                const uint32_t eq_rank = already + s_warp_cnt[warp] + static_cast<uint32_t>(__popc(mask & low_mask));
-                if (eq_rank < tie_quota) {
-                    out_row[strict_cnt + eq_rank] = p;
-                }
-            }
-            __syncthreads();
         }
     }
 }
 
 // ----------------------------------------------------------------------------
-// QSA Kernel 6: Decode CLOCK Hit/Miss Planner (1 CTA of 512 threads, deadlock-free)
+// QSA CLOCK helpers (block-uniform: every thread of the CTA must call them)
+// ----------------------------------------------------------------------------
+// Pass 1 of a CLOCK step: hit-check and pin topk[0..n_top_pool), then compact the misses into
+// miss_pools in topk-index order (deterministic; the radix Top-K emits ascending pool order).
+// Returns the miss count; *n_hit_out gets the hit count. Pinned hits carry slot_epoch == ep.
+__device__ uint32_t qsa_clock_pin_hits_compact_misses_block(
+    const int32_t* __restrict__ topk,
+    int32_t n_top_pool,
+    int32_t valid_pool_end,                     // pools p >= valid_pool_end are ignored
+    const int32_t* __restrict__ slot_to_pool,
+    const int32_t* __restrict__ pool_to_slot,
+    uint8_t* __restrict__ slot_ref,
+    uint32_t* __restrict__ slot_epoch,
+    uint32_t ep,
+    int32_t W_pages,
+    int32_t* __restrict__ miss_pools,
+    uint32_t* s_warp,                           // >= 33 shared entries
+    uint32_t* n_hit_out
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    uint32_t n_miss = 0u, n_hit = 0u;
+    for (int32_t base = 0; base < n_top_pool; base += static_cast<int32_t>(blockDim.x)) {
+        const int32_t i = base + tid;
+        const int32_t p = (i < n_top_pool) ? topk[i] : -1;
+        const bool valid = (p >= 0 && p < valid_pool_end);
+        bool hit = false;
+        if (valid) {
+            const int32_t w = pool_to_slot[p];
+            if (w >= 0 && w < W_pages && slot_to_pool[w] == p) {
+                hit = true;
+                slot_ref[w]   = 1u;
+                slot_epoch[w] = ep;
+            }
+        }
+        const bool miss = valid && !hit;
+        uint32_t tot_miss = 0u, tot_hit = 0u;
+        const uint32_t r = qsa_block_rank(miss, s_warp, tot_miss);
+        if (miss) miss_pools[n_miss + r] = p;
+        (void) qsa_block_rank(hit, s_warp, tot_hit);
+        n_miss += tot_miss;
+        n_hit  += tot_hit;
+    }
+    *n_hit_out = n_hit;
+    return n_miss;
+}
+
+// Pass 2 of a CLOCK step: deterministic parallel victim allocation, equivalent to the serial
+// hand scan (skip pinned/claimed, take empty or ref==0, clear ref==1 on the way, second sweep
+// takes any unpinned slot), done 1 chunk of blockDim slots at a time with block ranks.
+// Then evicts old owners and binds miss_pools[m] -> miss_slots[m] in parallel.
+// Victims are guaranteed (no -1) whenever pinned hits + n_miss <= W_pages (n_top_pool <= W_pages).
+__device__ void qsa_clock_alloc_victims_block(
+    const int32_t* __restrict__ miss_pools,
+    int32_t* __restrict__ miss_slots,
+    uint32_t n_miss,
+    int32_t* __restrict__ slot_to_pool,
+    int32_t* __restrict__ pool_to_slot,
+    uint8_t* __restrict__ slot_ref,
+    uint32_t* __restrict__ slot_epoch,
+    int32_t* __restrict__ d_clock_hand,
+    uint32_t ep,
+    int32_t W_pages,
+    int32_t max_pools,
+    uint32_t* s_warp,                           // >= 33 shared entries
+    int32_t* s_misc                             // >= 2 shared entries
+) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int32_t nthr = static_cast<int32_t>(blockDim.x);
+    if (tid == 0) {
+        int32_t h0 = *d_clock_hand;
+        if (h0 < 0 || h0 >= W_pages) h0 = 0;
+        s_misc[0] = h0;
+        s_misc[1] = -1;
+    }
+    __syncthreads();
+    const int32_t hand = s_misc[0];
+
+    uint32_t alloc = 0u;          // block-uniform
+    int32_t  last_pos = -1;       // block-uniform: sweep position of the final victim
+    for (int sweep = 0; sweep < 2 && alloc < n_miss; ++sweep) {
+        for (int32_t base = 0; base < W_pages && alloc < n_miss; base += nthr) {
+            const int32_t i = base + tid;
+            const bool in_range = (i < W_pages);
+            const int32_t w = in_range ? ((hand + i < W_pages) ? (hand + i) : (hand + i - W_pages)) : 0;
+            bool cand = false, ref_set = false;
+            if (in_range && slot_epoch[w] != ep) {
+                if (sweep == 0) {
+                    ref_set = (slot_to_pool[w] >= 0) && (slot_ref[w] != 0u);
+                    cand    = !ref_set;
+                } else {
+                    cand = true;  // refs were all cleared by sweep 0; claimed slots carry epoch == ep
+                }
+            }
+            uint32_t tot = 0u;
+            const uint32_t r = qsa_block_rank(cand, s_warp, tot);
+            const uint32_t need = n_miss - alloc;
+            if (cand && r < need) {
+                miss_slots[alloc + r] = w;
+                slot_epoch[w] = ep;  // claim so sweep 1 cannot reuse w
+            }
+            if (tot >= need) {
+                if (cand && r == need - 1u) s_misc[1] = i;
+                __syncthreads();
+                last_pos = s_misc[1];
+                // The serial hand stops at the final victim: clear refs only before it
+                if (ref_set && i < last_pos) slot_ref[w] = 0u;
+                alloc = n_miss;
+            } else {
+                if (ref_set) slot_ref[w] = 0u;
+                alloc += tot;
+            }
+        }
+    }
+    for (uint32_t m = alloc + static_cast<uint32_t>(tid); m < n_miss; m += static_cast<uint32_t>(nthr)) {
+        miss_slots[m] = -1;  // unreachable when n_top_pool <= W_pages (kept defensive)
+    }
+    __syncthreads();
+
+    // Evict old owners of all assigned victims (disjoint from the miss set: residents in topk are pinned hits)
+    for (uint32_t m = static_cast<uint32_t>(tid); m < alloc; m += static_cast<uint32_t>(nthr)) {
+        const int32_t w = miss_slots[m];
+        const int32_t old_p = slot_to_pool[w];
+        if (old_p >= 0 && old_p < max_pools && pool_to_slot[old_p] == w) {
+            pool_to_slot[old_p] = -1;
+        }
+    }
+    __syncthreads();
+
+    // Bind new pools
+    for (uint32_t m = static_cast<uint32_t>(tid); m < alloc; m += static_cast<uint32_t>(nthr)) {
+        const int32_t p = miss_pools[m];
+        const int32_t w = miss_slots[m];
+        slot_to_pool[w] = p;
+        pool_to_slot[p] = w;
+        slot_ref[w]     = 1u;
+        slot_epoch[w]   = ep;
+    }
+    if (tid == 0 && last_pos >= 0) {
+        const int32_t nh = hand + last_pos + 1;
+        *d_clock_hand = nh % W_pages;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// QSA Kernel 6: Decode CLOCK Hit/Miss Planner (1 CTA of 512 threads, deterministic, deadlock-free)
 // ----------------------------------------------------------------------------
 __global__ void qsa_clock_plan_decode_kernel(
     const int32_t* __restrict__ topk,           // [n_top_pool]
@@ -12838,16 +13359,14 @@ __global__ void qsa_clock_plan_decode_kernel(
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ uint32_t s_epoch;
-    __shared__ uint32_t s_n_miss;
-    __shared__ uint32_t s_n_hit;
+    __shared__ uint32_t s_warp[33];
+    __shared__ int32_t  s_misc[2];
 
     if (tid == 0) {
         uint32_t ep = (*d_cur_epoch) + 1u;
         if (ep == 0u) ep = 1u;
         *d_cur_epoch = ep;
         s_epoch      = ep;
-        s_n_miss     = 0u;
-        s_n_hit      = 0u;
     }
     __syncthreads();
 
@@ -12859,68 +13378,20 @@ __global__ void qsa_clock_plan_decode_kernel(
         __syncthreads();
     }
 
-    // Pass 1: Parallel hit check & pin
-    for (int32_t i = tid; i < n_top_pool; i += static_cast<int>(blockDim.x)) {
-        const int32_t p = topk[i];
-        if (p < 0 || p >= max_pools) continue;
-        const int32_t w = pool_to_slot[p];
-        if (w >= 0 && w < W_pages && slot_to_pool[w] == p) {
-            slot_ref[w]   = 1u;
-            slot_epoch[w] = ep;
-            atomicAdd(&s_n_hit, 1u);
-        } else {
-            const uint32_t idx = atomicAdd(&s_n_miss, 1u);
-            miss_pools[idx] = p;
-        }
-    }
-    __syncthreads();
+    // Pass 1: parallel hit check & pin + deterministic miss compaction
+    uint32_t n_hit = 0u;
+    const uint32_t n_miss = qsa_clock_pin_hits_compact_misses_block(
+        topk, n_top_pool, max_pools, slot_to_pool, pool_to_slot, slot_ref, slot_epoch, ep, W_pages,
+        miss_pools, s_warp, &n_hit);
 
-    // Pass 2: Allocate CLOCK victims for the (typically 10..50) miss pages (guaranteed deadlock-free since n_top_pool <= W_pages)
+    // Pass 2: deterministic 2-sweep parallel CLOCK victim allocation + parallel evict/bind
+    qsa_clock_alloc_victims_block(
+        miss_pools, miss_slots, n_miss, slot_to_pool, pool_to_slot, slot_ref, slot_epoch,
+        d_clock_hand, ep, W_pages, max_pools, s_warp, s_misc);
+
     if (tid == 0) {
-        const uint32_t n_miss = s_n_miss;
-        int32_t hand = *d_clock_hand;
-        if (hand < 0 || hand >= W_pages) hand = 0;
-
-        for (uint32_t m = 0; m < n_miss; ++m) {
-            const int32_t p = miss_pools[m];
-            // Dedup guard in case topk somehow repeated p (impossible from radix topk, defensive)
-            const int32_t existing = pool_to_slot[p];
-            if (existing >= 0 && existing < W_pages && slot_to_pool[existing] == p) {
-                miss_slots[m] = -1;
-                continue;
-            }
-            int32_t victim = -1;
-            for (int32_t scan = 0; scan < 2 * W_pages + 2; ++scan) {
-                const int32_t w = hand;
-                hand = (hand + 1 == W_pages) ? 0 : (hand + 1);
-                if (slot_epoch[w] == ep) continue;
-                if (slot_to_pool[w] < 0) {
-                    victim = w;
-                    break;
-                }
-                if (slot_ref[w] != 0u) {
-                    slot_ref[w] = 0u;
-                    continue;
-                }
-                victim = w;
-                break;
-            }
-            if (victim >= 0) {
-                const int32_t old_p = slot_to_pool[victim];
-                if (old_p >= 0 && old_p < max_pools && pool_to_slot[old_p] == victim) {
-                    pool_to_slot[old_p] = -1;
-                }
-                slot_to_pool[victim] = p;
-                pool_to_slot[p]      = victim;
-                slot_ref[victim]     = 1u;
-                slot_epoch[victim]   = ep;
-            }
-            miss_slots[m] = victim;
-        }
-
-        *d_clock_hand = hand;
         *d_miss_count = static_cast<int32_t>(n_miss);
-        if (d_hit_counter)  *d_hit_counter  += static_cast<uint64_t>(s_n_hit);
+        if (d_hit_counter)  *d_hit_counter  += static_cast<uint64_t>(n_hit);
         if (d_miss_counter) *d_miss_counter += static_cast<uint64_t>(n_miss);
     }
 }
@@ -12928,7 +13399,14 @@ __global__ void qsa_clock_plan_decode_kernel(
 // ----------------------------------------------------------------------------
 // QSA Kernel 7: Fill Miss Pages into GPU Slab (from GPU Tail Ring or Host UVA)
 // ----------------------------------------------------------------------------
-// Grid: (min(64, max_miss_grid), H_kv), Block: 32 * kpool (1 warp per token in page!)
+// Grid: (grid_x, H_kv), grid_x = min(blocks needed, 4 * SM count) (grid-stride, graph-safe: the
+// device miss count is read in-kernel so surplus blocks exit immediately).
+//   INT8 host mode : Block 256, flat items over (miss page, token, 16-element chunk). Each item is
+//                    one 16 B coalesced UVA load per K/V (a kpool=4, D=256 page is one contiguous
+//                    1 KiB host span), the per-token scales of consecutive tokens are contiguous,
+//                    and a ring hit is a 32 B FP16/BF16 vector copy.
+//   WHT-INT4 mode  : Block 32 * kpool (1 logical warp per page token): the inverse WHT is a warp
+//                    butterfly.
 template <typename HOT_T, bool USE_WHT4, int D_CONST>
 __global__ void qsa_fill_miss_pages_kernel(
     const int32_t* __restrict__ miss_pools,
@@ -12957,66 +13435,92 @@ __global__ void qsa_fill_miss_pages_kernel(
     const int32_t h = static_cast<int32_t>(blockIdx.y);
     if (h >= H_kv || n_miss <= 0) return;
 
-    const int warp = static_cast<int>(threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x & 31u);
-    if (warp >= kpool) return;
-
     const int32_t ring_end = (d_seq_len_ptr != nullptr) ? *d_seq_len_ptr : eager_ring_valid_end;
     const int32_t raw_lo   = ring_end - R_raw;
     const int32_t dev_lo   = (d_ring_lo_ptr != nullptr) ? *d_ring_lo_ptr : raw_lo;
     const int32_t ring_lo  = (dev_lo > raw_lo) ? dev_lo : raw_lo;
+    const bool    has_ring = (kv_ring_k != nullptr);
 
-    for (int32_t m = static_cast<int32_t>(blockIdx.x); m < n_miss; m += static_cast<int32_t>(gridDim.x)) {
-        const int32_t p = miss_pools[m];
-        const int32_t w = miss_slots[m];
-        if (p < 0 || w < 0) continue;
+    if constexpr (USE_WHT4) {
+        const int warp = static_cast<int>(threadIdx.x >> 5);
+        const int lane = static_cast<int>(threadIdx.x & 31u);
+        if (warp >= kpool) return;
 
-        const int32_t tok_pos = p * kpool + warp;
-        if (tok_pos < 0 || tok_pos >= max_seq_len) continue;
-        const int32_t dst_col = w * kpool + warp;
-        if (dst_col >= dst_kv_len) continue;
+        for (int32_t m = static_cast<int32_t>(blockIdx.x); m < n_miss; m += static_cast<int32_t>(gridDim.x)) {
+            const int32_t p = miss_pools[m];
+            const int32_t w = miss_slots[m];
+            if (p < 0 || w < 0) continue;
 
-        HOT_T* dk = dst_k + (static_cast<int64_t>(h) * dst_kv_len + dst_col) * D;
-        HOT_T* dv = dst_v + (static_cast<int64_t>(h) * dst_kv_len + dst_col) * D;
+            const int32_t tok_pos = p * kpool + warp;
+            if (tok_pos < 0 || tok_pos >= max_seq_len) continue;
+            const int32_t dst_col = w * kpool + warp;
+            if (dst_col >= dst_kv_len) continue;
 
-        if (kv_ring_k != nullptr && tok_pos >= ring_lo && tok_pos < ring_end) {
-            // Exact FP16/BF16 hit in GPU recent-tail ring (zero PCIe traffic, zero quant loss!)
-            const int32_t r_idx = tok_pos % R_raw;
-            const HOT_T* rk = kv_ring_k + (static_cast<int64_t>(h) * R_raw + r_idx) * D;
-            const HOT_T* rv = kv_ring_v + (static_cast<int64_t>(h) * R_raw + r_idx) * D;
-            if ((D & 7) == 0) {
-                const int32_t d8_end = D >> 3;
-                for (int32_t d8 = lane; d8 < d8_end; d8 += 32) {
-                    uint4 vk, vv;
-                    memcpy(&vk, rk + d8 * 8, sizeof(vk));
-                    memcpy(&vv, rv + d8 * 8, sizeof(vv));
-                    memcpy(dk + d8 * 8, &vk, sizeof(vk));
-                    memcpy(dv + d8 * 8, &vv, sizeof(vv));
-                }
+            HOT_T* dk = dst_k + (static_cast<int64_t>(h) * dst_kv_len + dst_col) * D;
+            HOT_T* dv = dst_v + (static_cast<int64_t>(h) * dst_kv_len + dst_col) * D;
+
+            if (has_ring && tok_pos >= ring_lo && tok_pos < ring_end) {
+                // Exact FP16/BF16 hit in GPU recent-tail ring (zero PCIe traffic, zero quant loss!)
+                const int32_t r_idx = tok_pos % R_raw;
+                qsa_copy_token_warp<HOT_T>(
+                    kv_ring_k + (static_cast<int64_t>(h) * R_raw + r_idx) * D,
+                    kv_ring_v + (static_cast<int64_t>(h) * R_raw + r_idx) * D,
+                    dk, dv, D, lane);
             } else {
-                for (int32_t d = lane; d < D; d += 32) {
-                    dk[d] = rk[d];
-                    dv[d] = rv[d];
-                }
-            }
-        } else {
-            const int64_t host_tok_idx = static_cast<int64_t>(h) * max_seq_len + tok_pos;
-            const float sk = dev_host_k_scale[host_tok_idx];
-            const float sv = dev_host_v_scale[host_tok_idx];
-            if constexpr (USE_WHT4) {
+                const int64_t host_tok_idx = static_cast<int64_t>(h) * max_seq_len + tok_pos;
+                const float sk = dev_host_k_scale[host_tok_idx];
+                const float sv = dev_host_v_scale[host_tok_idx];
                 const int64_t byte_off = host_tok_idx * (D_CONST / 2);
                 dequantize_token_from_wht_int4_warp<HOT_T, D_CONST>(
                     reinterpret_cast<const uint8_t*>(dev_host_k_i8) + byte_off,
                     reinterpret_cast<const uint8_t*>(dev_host_v_i8) + byte_off,
                     sk, sv, wht_signs, dk, dv, lane
                 );
+            }
+        }
+    } else {
+        (void) wht_signs;
+        const int32_t cw       = ((D & 15) == 0) ? 16 : 1;  // 16-element vector chunks (scalar fallback)
+        const int32_t n_chunks = D / cw;
+        const int64_t per_page = static_cast<int64_t>(kpool) * n_chunks;
+        const int64_t total    = static_cast<int64_t>(n_miss) * per_page;
+        const int64_t stride   = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+        for (int64_t it = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; it < total; it += stride) {
+            const int32_t m   = static_cast<int32_t>(it / per_page);
+            const int32_t rem = static_cast<int32_t>(it - static_cast<int64_t>(m) * per_page);
+            const int32_t c   = rem / n_chunks;
+            const int32_t d0  = (rem - c * n_chunks) * cw;
+
+            const int32_t p = miss_pools[m];
+            const int32_t w = miss_slots[m];
+            if (p < 0 || w < 0) continue;
+            const int32_t tok_pos = p * kpool + c;
+            if (tok_pos < 0 || tok_pos >= max_seq_len) continue;
+            const int32_t dst_col = w * kpool + c;
+            if (dst_col >= dst_kv_len) continue;
+
+            const int64_t dst_off = (static_cast<int64_t>(h) * dst_kv_len + dst_col) * D + d0;
+            if (has_ring && tok_pos >= ring_lo && tok_pos < ring_end) {
+                const int64_t src_off = (static_cast<int64_t>(h) * R_raw + (tok_pos % R_raw)) * D + d0;
+                if (cw == 16) {
+                    qsa_copy_x16<HOT_T>(kv_ring_k + src_off, dst_k + dst_off);
+                    qsa_copy_x16<HOT_T>(kv_ring_v + src_off, dst_v + dst_off);
+                } else {
+                    dst_k[dst_off] = kv_ring_k[src_off];
+                    dst_v[dst_off] = kv_ring_v[src_off];
+                }
             } else {
-                const int64_t byte_off = host_tok_idx * D;
-                const int8_t* hk = dev_host_k_i8 + byte_off;
-                const int8_t* hv = dev_host_v_i8 + byte_off;
-                for (int32_t d = lane; d < D; d += 32) {
-                    dk[d] = from_f32<HOT_T>(static_cast<float>(hk[d]) * sk);
-                    dv[d] = from_f32<HOT_T>(static_cast<float>(hv[d]) * sv);
+                const int64_t host_tok_idx = static_cast<int64_t>(h) * max_seq_len + tok_pos;
+                const float sk = dev_host_k_scale[host_tok_idx];
+                const float sv = dev_host_v_scale[host_tok_idx];
+                const int64_t byte_off = host_tok_idx * D + d0;
+                if (cw == 16) {
+                    qsa_dequant_i8x16<HOT_T>(dev_host_k_i8 + byte_off, sk, dst_k + dst_off);
+                    qsa_dequant_i8x16<HOT_T>(dev_host_v_i8 + byte_off, sv, dst_v + dst_off);
+                } else {
+                    dst_k[dst_off] = from_f32<HOT_T>(static_cast<float>(dev_host_k_i8[byte_off]) * sk);
+                    dst_v[dst_off] = from_f32<HOT_T>(static_cast<float>(dev_host_v_i8[byte_off]) * sv);
                 }
             }
         }
@@ -13128,8 +13632,6 @@ __global__ void qsa_verify_union_plan_kernel(
     __shared__ uint32_t s_vep;
     __shared__ uint32_t s_u_cnt;
     __shared__ uint32_t s_cep;
-    __shared__ uint32_t s_n_miss;
-    __shared__ uint32_t s_n_hit;
 
     if (tid == 0) {
         uint32_t vep = (*d_verify_cur_epoch) + 1u;
@@ -13142,8 +13644,6 @@ __global__ void qsa_verify_union_plan_kernel(
         if (cep == 0u) cep = 1u;
         *d_cur_epoch = cep;
         s_cep    = cep;
-        s_n_miss = 0u;
-        s_n_hit  = 0u;
     }
     __syncthreads();
 
@@ -13178,67 +13678,22 @@ __global__ void qsa_verify_union_plan_kernel(
     __syncthreads();
 
     // 2. Plan CLOCK warmup for last verify query's prior pools (K - 1) so next step starts ~95% warm
+    //    (same deterministic pin/compact + parallel victim allocator as the decode planner)
+    __shared__ uint32_t s_warp[33];
+    __shared__ int32_t  s_misc[2];
     const int32_t* last_topk = topk + static_cast<int64_t>(K - 1) * n_top_pool;
-    for (int32_t i = tid; i < n_top_pool; i += static_cast<int>(blockDim.x)) {
-        const int32_t p = last_topk[i];
-        if (p < 0 || p >= prior_pools) continue;
-        const int32_t w = pool_to_slot[p];
-        if (w >= 0 && w < W_pages && slot_to_pool[w] == p) {
-            slot_ref[w]   = 1u;
-            slot_epoch[w] = cep;
-            atomicAdd(&s_n_hit, 1u);
-        } else {
-            const uint32_t m_idx = atomicAdd(&s_n_miss, 1u);
-            miss_pools[m_idx] = p;
-        }
-    }
-    __syncthreads();
+    uint32_t n_hit = 0u;
+    const uint32_t n_miss = qsa_clock_pin_hits_compact_misses_block(
+        last_topk, n_top_pool, prior_pools, slot_to_pool, pool_to_slot, slot_ref, slot_epoch, cep, W_pages,
+        miss_pools, s_warp, &n_hit);
+    qsa_clock_alloc_victims_block(
+        miss_pools, miss_slots, n_miss, slot_to_pool, pool_to_slot, slot_ref, slot_epoch,
+        d_clock_hand, cep, W_pages, max_pools, s_warp, s_misc);
 
     if (tid == 0) {
         *d_verify_union_count = (static_cast<int32_t>(s_u_cnt) < V_pages) ? static_cast<int32_t>(s_u_cnt) : V_pages;
-
-        const uint32_t n_miss = s_n_miss;
-        int32_t hand = *d_clock_hand;
-        if (hand < 0 || hand >= W_pages) hand = 0;
-
-        for (uint32_t m = 0; m < n_miss; ++m) {
-            const int32_t p = miss_pools[m];
-            const int32_t existing = pool_to_slot[p];
-            if (existing >= 0 && existing < W_pages && slot_to_pool[existing] == p) {
-                miss_slots[m] = -1;
-                continue;
-            }
-            int32_t victim = -1;
-            for (int32_t scan = 0; scan < 2 * W_pages + 2; ++scan) {
-                const int32_t w = hand;
-                hand = (hand + 1 == W_pages) ? 0 : (hand + 1);
-                if (slot_epoch[w] == cep) continue;
-                if (slot_to_pool[w] < 0) {
-                    victim = w;
-                    break;
-                }
-                if (slot_ref[w] != 0u) {
-                    slot_ref[w] = 0u;
-                    continue;
-                }
-                victim = w;
-                break;
-            }
-            if (victim >= 0) {
-                const int32_t old_p = slot_to_pool[victim];
-                if (old_p >= 0 && old_p < max_pools && pool_to_slot[old_p] == victim) {
-                    pool_to_slot[old_p] = -1;
-                }
-                slot_to_pool[victim] = p;
-                pool_to_slot[p]      = victim;
-                slot_ref[victim]     = 1u;
-                slot_epoch[victim]   = cep;
-            }
-            miss_slots[m] = victim;
-        }
-        *d_clock_hand = hand;
         *d_miss_count = static_cast<int32_t>(n_miss);
-        if (d_hit_counter)  *d_hit_counter  += static_cast<uint64_t>(s_n_hit);
+        if (d_hit_counter)  *d_hit_counter  += static_cast<uint64_t>(n_hit);
         if (d_miss_counter) *d_miss_counter += static_cast<uint64_t>(n_miss);
     }
 }
@@ -13297,33 +13752,18 @@ __global__ void qsa_verify_fill_union_kernel(
         const int32_t w = pool_to_slot[p];
         if (w >= 0 && w < W_pages && slot_to_pool[w] == p) {
             const int32_t src_col = w * kpool + warp;
-            const HOT_T* sk = hot_k + (static_cast<int64_t>(h) * hot_kv_len + src_col) * D;
-            const HOT_T* sv = hot_v + (static_cast<int64_t>(h) * hot_kv_len + src_col) * D;
-            if ((D & 7) == 0) {
-                const int32_t d8_end = D >> 3;
-                for (int32_t d8 = lane; d8 < d8_end; d8 += 32) {
-                    uint4 vk, vv;
-                    memcpy(&vk, sk + d8 * 8, sizeof(vk));
-                    memcpy(&vv, sv + d8 * 8, sizeof(vv));
-                    memcpy(dk + d8 * 8, &vk, sizeof(vk));
-                    memcpy(dv + d8 * 8, &vv, sizeof(vv));
-                }
-            } else {
-                for (int32_t d = lane; d < D; d += 32) {
-                    dk[d] = sk[d];
-                    dv[d] = sv[d];
-                }
-            }
+            qsa_copy_token_warp<HOT_T>(
+                hot_k + (static_cast<int64_t>(h) * hot_kv_len + src_col) * D,
+                hot_v + (static_cast<int64_t>(h) * hot_kv_len + src_col) * D,
+                dk, dv, D, lane);
         } else {
             const int32_t tok_pos = p * kpool + warp;
             if (tok_pos >= ring_lo && tok_pos < seq_after) {
                 const int32_t r_idx = tok_pos % R_raw;
-                const HOT_T* rk = kv_ring_k + (static_cast<int64_t>(h) * R_raw + r_idx) * D;
-                const HOT_T* rv = kv_ring_v + (static_cast<int64_t>(h) * R_raw + r_idx) * D;
-                for (int32_t d = lane; d < D; d += 32) {
-                    dk[d] = rk[d];
-                    dv[d] = rv[d];
-                }
+                qsa_copy_token_warp<HOT_T>(
+                    kv_ring_k + (static_cast<int64_t>(h) * R_raw + r_idx) * D,
+                    kv_ring_v + (static_cast<int64_t>(h) * R_raw + r_idx) * D,
+                    dk, dv, D, lane);
             } else {
                 const int64_t host_tok_idx = static_cast<int64_t>(h) * max_seq_len + tok_pos;
                 const float sk = dev_host_k_scale[host_tok_idx];
@@ -13337,12 +13777,8 @@ __global__ void qsa_verify_fill_union_kernel(
                     );
                 } else {
                     const int64_t byte_off = host_tok_idx * D;
-                    const int8_t* hk = dev_host_k_i8 + byte_off;
-                    const int8_t* hv = dev_host_v_i8 + byte_off;
-                    for (int32_t d = lane; d < D; d += 32) {
-                        dk[d] = from_f32<HOT_T>(static_cast<float>(hk[d]) * sk);
-                        dv[d] = from_f32<HOT_T>(static_cast<float>(hv[d]) * sv);
-                    }
+                    qsa_dequant_token_int8_warp<HOT_T>(
+                        dev_host_k_i8 + byte_off, dev_host_v_i8 + byte_off, sk, sv, dk, dv, D, lane);
                 }
             }
         }
@@ -13446,6 +13882,8 @@ __global__ void qsa_prefill_cache_reset_kernel(
     int32_t* __restrict__ pf_slot_to_pool,
     uint8_t* __restrict__ pf_slot_ref,
     uint32_t* __restrict__ pf_slot_epoch,
+    int32_t* __restrict__ pf_slot_last_tile,
+    uint32_t* __restrict__ pf_slot_use_cnt,
     int32_t* __restrict__ pf_clock_hand,
     uint32_t* __restrict__ pf_cur_epoch,
     uint32_t* __restrict__ pf_gen,
@@ -13473,9 +13911,11 @@ __global__ void qsa_prefill_cache_reset_kernel(
     }
     if (!direct_map) {
         for (int32_t w = tid; w < P_cap; w += static_cast<int>(blockDim.x)) {
-            pf_slot_to_pool[w] = -1;
-            pf_slot_ref[w]     = 0u;
-            pf_slot_epoch[w]   = 0u;
+            pf_slot_to_pool[w]   = -1;
+            pf_slot_ref[w]       = 0u;
+            pf_slot_epoch[w]     = 0u;
+            pf_slot_last_tile[w] = -1;
+            pf_slot_use_cnt[w]   = 0u;
         }
     }
 }
@@ -13505,8 +13945,8 @@ __global__ void qsa_prefill_copy_chunk_and_bnd_kernel(
     const int32_t* __restrict__ d_prev_seq_len,
     const int32_t* __restrict__ d_ring_lo_ptr
 ) {
-    if (threadIdx.x >= 32u) return;
-    const int32_t idx = static_cast<int32_t>(blockIdx.x);
+    // Grid: (ceil((bnd_tail + n_tokens) / 2), H_kv), Block: 64 = 2 logical warps, 1 warp per token
+    const int32_t idx = static_cast<int32_t>(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     const int32_t h   = static_cast<int32_t>(blockIdx.y);
     const int lane    = static_cast<int>(threadIdx.x & 31u);
     if (h >= H_kv) return;
@@ -13526,23 +13966,10 @@ __global__ void qsa_prefill_copy_chunk_and_bnd_kernel(
 
         if (tok_pos >= ring_lo && tok_pos < ring_end) {
             const int32_t r_idx = tok_pos % R_raw;
-            const HOT_T* rk = kv_ring_k + (static_cast<int64_t>(h) * R_raw + r_idx) * D;
-            const HOT_T* rv = kv_ring_v + (static_cast<int64_t>(h) * R_raw + r_idx) * D;
-            if ((D & 7) == 0) {
-                const int32_t d8_end = D >> 3;
-                for (int32_t d8 = lane; d8 < d8_end; d8 += 32) {
-                    uint4 vk, vv;
-                    memcpy(&vk, rk + d8 * 8, sizeof(vk));
-                    memcpy(&vv, rv + d8 * 8, sizeof(vv));
-                    memcpy(dk + d8 * 8, &vk, sizeof(vk));
-                    memcpy(dv + d8 * 8, &vv, sizeof(vv));
-                }
-            } else {
-                for (int32_t d = lane; d < D; d += 32) {
-                    dk[d] = rk[d];
-                    dv[d] = rv[d];
-                }
-            }
+            qsa_copy_token_warp<HOT_T>(
+                kv_ring_k + (static_cast<int64_t>(h) * R_raw + r_idx) * D,
+                kv_ring_v + (static_cast<int64_t>(h) * R_raw + r_idx) * D,
+                dk, dv, D, lane);
         } else {
             const int64_t host_tok_idx = static_cast<int64_t>(h) * max_seq_len + tok_pos;
             const float sk = dev_host_k_scale[host_tok_idx];
@@ -13556,12 +13983,8 @@ __global__ void qsa_prefill_copy_chunk_and_bnd_kernel(
                 );
             } else {
                 const int64_t byte_off = host_tok_idx * D;
-                const int8_t* hk = dev_host_k_i8 + byte_off;
-                const int8_t* hv = dev_host_v_i8 + byte_off;
-                for (int32_t d = lane; d < D; d += 32) {
-                    dk[d] = from_f32<HOT_T>(static_cast<float>(hk[d]) * sk);
-                    dv[d] = from_f32<HOT_T>(static_cast<float>(hv[d]) * sv);
-                }
+                qsa_dequant_token_int8_warp<HOT_T>(
+                    dev_host_k_i8 + byte_off, dev_host_v_i8 + byte_off, sk, sv, dk, dv, D, lane);
             }
         }
     } else if (idx < bnd_tail + n_tokens) {
@@ -13579,13 +14002,162 @@ __global__ void qsa_prefill_copy_chunk_and_bnd_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// QSA Kernel 13: Prefill Tile CLOCK Hit/Miss Planner (1 CTA, guaranteed overflow-free!)
+// QSA Kernel 12b: Compute Chunk-Wide Future-Use Stats for Belady-Optimal Cache Eviction
 // ----------------------------------------------------------------------------
-__global__ void qsa_prefill_tile_plan_kernel(
+// Scans all n_tokens * n_top_pool entries of chunk_topk in ~15 us to compute:
+//   - pool_last_tile[p]: highest tile index that references pool p (dead once tile > last_tile!)
+//   - pool_use_cnt[p]:   total query mentions of pool p across the chunk (protects hot anchor pools!)
+__global__ void qsa_prefill_future_stats_kernel(
+    const int32_t* __restrict__ chunk_topk,     // [n_tokens, n_top_pool]
+    int32_t n_tokens,
+    int32_t n_top_pool,
+    int32_t q_tile,
+    int32_t prior_pools,
+    int32_t* __restrict__ pool_last_tile,       // [max_pools], pre-cleared to -1
+    uint32_t* __restrict__ pool_use_cnt         // [max_pools], pre-cleared to 0
+) {
+    const int64_t total = static_cast<int64_t>(n_tokens) * static_cast<int64_t>(n_top_pool);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int32_t p = chunk_topk[idx];
+        if (p >= 0 && p < prior_pools) {
+            const int32_t q  = static_cast<int32_t>(idx / n_top_pool);
+            const int32_t ti = (q_tile > 0) ? (q / q_tile) : 0;
+            atomicMax(&pool_last_tile[p], ti);
+            atomicAdd(&pool_use_cnt[p], 1u);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// QSA Kernel 13a: Multi-CTA Prefill Tile Hit-Pin + Unique-Miss Claim (Pass 1)
+// ----------------------------------------------------------------------------
+// Grid: up to 32 CTAs x 256 threads (8,192 threads hiding random-lookup latency in parallel!)
+// Requires *d_miss_count pre-zeroed via cudaMemsetAsync before launch.
+// In direct_map mode, finishes planning completely (no Pass 2 launch needed).
+__global__ void qsa_prefill_plan_pass1_kernel(
     const int32_t* __restrict__ topk,           // [tile_tokens, n_top_pool]
     int32_t tile_tokens,
     int32_t n_top_pool,
     int32_t prior_pools,
+    int32_t P_cap,
+    const int32_t* __restrict__ pf_slot_to_pool,// [P_cap]
+    int32_t* __restrict__ pf_pool_to_slot,      // [max_pools]
+    uint32_t* __restrict__ pf_pool_gen,         // [max_pools]
+    uint8_t* __restrict__ pf_slot_ref,          // [P_cap]
+    uint32_t* __restrict__ pf_slot_epoch,       // [P_cap]
+    uint32_t ep,                                // host-incremented tile epoch (>= 1)
+    const uint32_t* __restrict__ pf_gen,        // [1]
+    int32_t* __restrict__ miss_pools,           // [P_cap]
+    int32_t* __restrict__ miss_slots,           // [P_cap] (written in direct_map mode)
+    int32_t* __restrict__ d_miss_count,         // [1], pre-zeroed
+    int32_t* __restrict__ pf_last_topk,         // optional [n_top_pool] (non-null on final tile)
+    bool direct_map
+) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+
+    // Optional: save final token's top_k for CLOCK hot-slab warmup on commit
+    if (blockIdx.x == 0u && pf_last_topk != nullptr) {
+        const int32_t* last_row = topk + static_cast<int64_t>(tile_tokens - 1) * n_top_pool;
+        for (int32_t i = tid; i < n_top_pool; i += static_cast<int>(blockDim.x)) {
+            pf_last_topk[i] = last_row[i];
+        }
+    }
+    if (prior_pools <= 0) return;
+
+    const uint32_t gen       = *pf_gen;
+    const int32_t  total     = tile_tokens * n_top_pool;
+    const int32_t  total_pad = (total + 31) & ~31;
+    const int32_t  stride    = static_cast<int32_t>(gridDim.x) * static_cast<int32_t>(blockDim.x);
+    const int32_t  g_start   = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + tid;
+
+    if (direct_map) {
+        // Direct 1-to-1 mapping (prior_pools <= P_cap): slot(p) == p, zero evictions!
+        // Use purely atomic generation claims (no volatile/atomic mix on repeated pool IDs).
+        for (int32_t idx = g_start; idx < total_pad; idx += stride) {
+            bool claimed = false;
+            int32_t p = -1;
+            if (idx < total) {
+                p = topk[idx];
+                if (p >= 0 && p < prior_pools) {
+                    if (atomicExch(&pf_pool_gen[p], gen) != gen) {
+                        pf_pool_to_slot[p] = p;
+                        claimed = true;
+                    }
+                }
+            }
+            const uint32_t wmask = oasis_ballot_32(claimed);
+            if (wmask != 0u) {
+                const int leader = __ffs(static_cast<int>(wmask)) - 1;
+                uint32_t base = 0u;
+                if (lane == leader) {
+                    base = static_cast<uint32_t>(atomicAdd(d_miss_count, __popc(wmask)));
+                }
+                base = oasis_shfl_32(base, leader);
+                if (claimed) {
+                    const uint32_t m_idx = base + static_cast<uint32_t>(__popc(wmask & ((1u << lane) - 1u)));
+                    if (static_cast<int32_t>(m_idx) < P_cap) {
+                        miss_pools[m_idx] = p;
+                        miss_slots[m_idx] = p;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // CLOCK / Future-Aware Pass 1: atomic generation reads/claims + single-winner hit pinning
+    // (only the thread that wins atomicExch on pf_slot_epoch[w] writes pf_slot_ref[w], zero data races!)
+    const uint32_t gen_pend = gen + 1u;
+    for (int32_t idx = g_start; idx < total_pad; idx += stride) {
+        bool claimed = false;
+        int32_t p = -1;
+        if (idx < total) {
+            p = topk[idx];
+            if (p >= 0 && p < prior_pools) {
+                const uint32_t cur_g = atomicCAS(&pf_pool_gen[p], gen, gen);
+                if (cur_g == gen) {
+                    const int32_t w = pf_pool_to_slot[p];
+                    if (w >= 0 && w < P_cap && pf_slot_to_pool[w] == p) {
+                        if (atomicExch(&pf_slot_epoch[w], ep) != ep) {
+                            pf_slot_ref[w] = 1u;
+                        }
+                    }
+                } else if (cur_g != gen_pend) {
+                    if (atomicExch(&pf_pool_gen[p], gen_pend) != gen_pend) {
+                        claimed = true;
+                    }
+                }
+            }
+        }
+        const uint32_t wmask = oasis_ballot_32(claimed);
+        if (wmask != 0u) {
+            const int leader = __ffs(static_cast<int>(wmask)) - 1;
+            uint32_t base = 0u;
+            if (lane == leader) {
+                base = static_cast<uint32_t>(atomicAdd(d_miss_count, __popc(wmask)));
+            }
+            base = oasis_shfl_32(base, leader);
+            if (claimed) {
+                const uint32_t m_idx = base + static_cast<uint32_t>(__popc(wmask & ((1u << lane) - 1u)));
+                if (static_cast<int32_t>(m_idx) < P_cap) {
+                    miss_pools[m_idx] = p;
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// QSA Kernel 13b: Coalesced 512-Thread Victim Allocator & Rebind (Pass 2)
+// ----------------------------------------------------------------------------
+// Grid: (1), Block: 512. Reads ONLY contiguous per-slot arrays (pf_slot_epoch,
+// pf_slot_last_tile, pf_slot_use_cnt, pf_slot_ref) during all sweeps — zero random
+// indirect pool_last_tile[old_p] gathers! Copies pool stats into slot arrays on bind.
+__global__ void qsa_prefill_plan_pass2_kernel(
     int32_t P_cap,
     int32_t max_pools,
     int32_t* __restrict__ pf_slot_to_pool,      // [P_cap]
@@ -13593,106 +14165,32 @@ __global__ void qsa_prefill_tile_plan_kernel(
     uint32_t* __restrict__ pf_pool_gen,         // [max_pools]
     uint8_t* __restrict__ pf_slot_ref,          // [P_cap]
     uint32_t* __restrict__ pf_slot_epoch,       // [P_cap]
+    int32_t* __restrict__ pf_slot_last_tile,    // [P_cap]
+    uint32_t* __restrict__ pf_slot_use_cnt,     // [P_cap]
     int32_t* __restrict__ pf_clock_hand,        // [1]
-    uint32_t* __restrict__ pf_cur_epoch,        // [1]
+    uint32_t ep,
     const uint32_t* __restrict__ pf_gen,        // [1]
-    int32_t* __restrict__ miss_pools,           // [P_cap]
+    const int32_t* __restrict__ miss_pools,     // [P_cap]
     int32_t* __restrict__ miss_slots,           // [P_cap]
     int32_t* __restrict__ d_miss_count,         // [1]
-    int32_t* __restrict__ pf_last_topk,         // optional [n_top_pool] (non-null on final tile)
-    bool direct_map
+    const int32_t* __restrict__ pool_last_tile, // optional [max_pools]
+    const uint32_t* __restrict__ pool_use_cnt,  // optional [max_pools]
+    int32_t cur_tile
 ) {
-    const int tid = static_cast<int>(threadIdx.x);
-    __shared__ uint32_t s_ep;
-    __shared__ uint32_t s_gen;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+
     __shared__ uint32_t s_n_miss;
-
-    if (tid == 0) {
-        uint32_t ep = (*pf_cur_epoch) + 1u;
-        if (ep == 0u) ep = 1u;
-        *pf_cur_epoch = ep;
-        s_ep     = ep;
-        s_gen    = *pf_gen;
-        s_n_miss = 0u;
-    }
-    __syncthreads();
-
-    const uint32_t ep  = s_ep;
-    const uint32_t gen = s_gen;
-
-    // Optional: save final token's top_k for CLOCK hot-slab warmup on commit
-    if (pf_last_topk != nullptr) {
-        const int32_t* last_row = topk + static_cast<int64_t>(tile_tokens - 1) * n_top_pool;
-        for (int32_t i = tid; i < n_top_pool; i += static_cast<int>(blockDim.x)) {
-            pf_last_topk[i] = last_row[i];
-        }
-    }
-
-    if (prior_pools <= 0) {
-        if (tid == 0) *d_miss_count = 0;
-        return;
-    }
-
-    const int32_t total = tile_tokens * n_top_pool;
-    if (direct_map) {
-        // Direct 1-to-1 mapping (prior_pools <= P_cap): slot(p) == p, zero CLOCK scan, zero evictions!
-        // Pure atomicExch avoids any plain-load / atomic-write race on repeated pool IDs.
-        for (int32_t idx = tid; idx < total; idx += static_cast<int>(blockDim.x)) {
-            const int32_t p = topk[idx];
-            if (p < 0 || p >= prior_pools) continue;
-            if (atomicExch(&pf_pool_gen[p], gen) != gen) {
-                pf_pool_to_slot[p] = p;
-                const uint32_t m_idx = atomicAdd(&s_n_miss, 1u);
-                if (static_cast<int32_t>(m_idx) < P_cap) {
-                    miss_pools[m_idx] = p;
-                    miss_slots[m_idx] = p;
-                }
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            *d_miss_count = (static_cast<int32_t>(s_n_miss) < P_cap) ? static_cast<int32_t>(s_n_miss) : P_cap;
-        }
-        return;
-    }
-
-    // Pass 1: Parallel hit pin + exact 1-thread-per-unique-miss deduplication via 2-gen tagging
-    // (gen_res = gen is immutable during Pass 1; gen_pend = gen + 1 claims each unique miss once!
-    //  All reads/writes on pf_pool_gen & pf_slot_epoch use atomics so repeated pool IDs are race-free.)
-    const uint32_t gen_pend = gen + 1u;
-    for (int32_t idx = tid; idx < total; idx += static_cast<int>(blockDim.x)) {
-        const int32_t p = topk[idx];
-        if (p < 0 || p >= prior_pools) continue;
-        const uint32_t cur_g = atomicAdd(&pf_pool_gen[p], 0u);
-        if (cur_g == gen) {
-            const int32_t w = pf_pool_to_slot[p];
-            if (w >= 0 && w < P_cap && pf_slot_to_pool[w] == p) {
-                if (atomicExch(&pf_slot_epoch[w], ep) != ep) {
-                    pf_slot_ref[w] = 1u;
-                }
-            }
-        } else if (cur_g != gen_pend) {
-            if (atomicExch(&pf_pool_gen[p], gen_pend) != gen_pend) {
-                const uint32_t m_idx = atomicAdd(&s_n_miss, 1u);
-                if (static_cast<int32_t>(m_idx) < P_cap) {
-                    miss_pools[m_idx] = p;
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-    // Pass 2: 512-thread parallel 2-sweep CLOCK victim allocation + 2-phase parallel commit!
-    // Guaranteed to find n_miss distinct non-pinned victims because hits + n_miss <= tile_tokens * n_top_pool <= P_cap.
-    const uint32_t n_miss = (static_cast<int32_t>(s_n_miss) < P_cap) ? s_n_miss : static_cast<uint32_t>(P_cap);
-    if (n_miss == 0u) {
-        if (tid == 0) *d_miss_count = 0;
-        return;
-    }
-
+    __shared__ uint32_t s_gen;
     __shared__ int32_t  s_hand;
     __shared__ uint32_t s_alloc;
+
     if (tid == 0) {
+        int32_t raw_m = *d_miss_count;
+        if (raw_m < 0) raw_m = 0;
+        if (raw_m > P_cap) raw_m = P_cap;
+        s_n_miss = static_cast<uint32_t>(raw_m);
+        s_gen    = *pf_gen;
         int32_t h = *pf_clock_hand;
         if (h < 0 || h >= P_cap) h = 0;
         s_hand  = h;
@@ -13700,40 +14198,108 @@ __global__ void qsa_prefill_tile_plan_kernel(
     }
     __syncthreads();
 
-    const int32_t hand = s_hand;
-    // Sweep 1: claim non-pinned empty or ref==0 slots in parallel; clear ref=1 -> 0 on remaining non-pinned slots
-    for (int32_t i = tid; i < P_cap; i += static_cast<int>(blockDim.x)) {
-        if (atomicAdd(&s_alloc, 0u) >= n_miss) break;
-        const int32_t w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
-        if (pf_slot_epoch[w] == ep) continue;
-        if (pf_slot_to_pool[w] < 0 || pf_slot_ref[w] == 0u) {
-            const uint32_t m = atomicAdd(&s_alloc, 1u);
-            if (m < n_miss) {
-                miss_slots[m]    = w;
-                pf_slot_epoch[w] = ep;  // mark claimed so Sweep 2 cannot reuse w
+    const uint32_t n_miss = s_n_miss;
+    if (n_miss == 0u) return;
+
+    const uint32_t gen        = s_gen;
+    const int32_t  hand       = s_hand;
+    const int32_t  P_cap_pad  = (P_cap + 31) & ~31;
+    const volatile uint32_t* v_alloc = &s_alloc;
+    const bool use_future = (pool_last_tile != nullptr && pool_use_cnt != nullptr && cur_tile >= 0);
+
+    auto claim_warp_victims = [&](bool want, int32_t w) {
+        const uint32_t wmask = oasis_ballot_32(want);
+        if (wmask != 0u) {
+            const int leader = __ffs(static_cast<int>(wmask)) - 1;
+            uint32_t base = 0u;
+            if (lane == leader) {
+                base = atomicAdd(&s_alloc, static_cast<uint32_t>(__popc(wmask)));
             }
-        } else {
-            pf_slot_ref[w] = 0u;
+            base = oasis_shfl_32(base, leader);
+            if (want) {
+                const uint32_t m = base + static_cast<uint32_t>(__popc(wmask & ((1u << lane) - 1u)));
+                if (m < n_miss) {
+                    miss_slots[m]    = w;
+                    pf_slot_epoch[w] = ep;
+                }
+            }
         }
+    };
+
+    // Sweep 0 (Future-Aware): immediately reclaim EMPTY slots or DEAD slots (last_tile < cur_tile)
+    if (use_future) {
+        for (int32_t i = tid; i < P_cap_pad; i += static_cast<int>(blockDim.x)) {
+            if (oasis_shfl_32(*v_alloc, 0) >= n_miss) break;
+            bool want = false;
+            int32_t w = 0;
+            if (i < P_cap) {
+                w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
+                if (pf_slot_epoch[w] != ep && pf_slot_last_tile[w] < cur_tile) {
+                    want = true;
+                }
+            }
+            claim_warp_victims(want, w);
+        }
+        __syncthreads();
+    }
+
+    // Sweep 1: Future-aware low-use (use_cnt <= 8) OR CLOCK empty/ref==0 (clearing ref on skipped slots)
+    for (int32_t i = tid; i < P_cap_pad; i += static_cast<int>(blockDim.x)) {
+        if (oasis_shfl_32(*v_alloc, 0) >= n_miss) break;
+        bool want = false;
+        int32_t w = 0;
+        if (i < P_cap) {
+            w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
+            if (pf_slot_epoch[w] != ep) {
+                if (use_future) {
+                    want = (pf_slot_use_cnt[w] <= 8u);
+                } else {
+                    if (pf_slot_to_pool[w] < 0 || pf_slot_ref[w] == 0u) {
+                        want = true;
+                    } else {
+                        pf_slot_ref[w] = 0u;
+                    }
+                }
+            }
+        }
+        claim_warp_victims(want, w);
     }
     __syncthreads();
 
-    // Sweep 2: uniform across all threads (no outer conditional around __syncthreads() to prevent warp/wave divergence!)
-    // If Sweep 1 already reached n_miss, every thread exits on iteration 0 via the atomic check.
-    for (int32_t i = tid; i < P_cap; i += static_cast<int>(blockDim.x)) {
-        if (atomicAdd(&s_alloc, 0u) >= n_miss) break;
-        const int32_t w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
-        if (pf_slot_epoch[w] == ep) continue;
-        const uint32_t m = atomicAdd(&s_alloc, 1u);
-        if (m < n_miss) {
-            miss_slots[m]    = w;
-            pf_slot_epoch[w] = ep;
+    // Sweep 2 (Future-Aware medium-use: use_cnt <= 64, protecting hot chunk-wide anchor pools)
+    if (use_future) {
+        for (int32_t i = tid; i < P_cap_pad; i += static_cast<int>(blockDim.x)) {
+            if (oasis_shfl_32(*v_alloc, 0) >= n_miss) break;
+            bool want = false;
+            int32_t w = 0;
+            if (i < P_cap) {
+                w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
+                if (pf_slot_epoch[w] != ep && pf_slot_use_cnt[w] <= 64u) {
+                    want = true;
+                }
+            }
+            claim_warp_victims(want, w);
         }
+        __syncthreads();
+    }
+
+    // Sweep 3: Uniform catch-all (any remaining non-pinned slot)
+    for (int32_t i = tid; i < P_cap_pad; i += static_cast<int>(blockDim.x)) {
+        if (oasis_shfl_32(*v_alloc, 0) >= n_miss) break;
+        bool want = false;
+        int32_t w = 0;
+        if (i < P_cap) {
+            w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
+            if (pf_slot_epoch[w] != ep) {
+                want = true;
+            }
+        }
+        claim_warp_victims(want, w);
     }
     __syncthreads();
 
     const uint32_t n_assigned = (s_alloc < n_miss) ? s_alloc : n_miss;
-    // Phase 2a: evict old pools from all assigned victims in parallel (old_p set is disjoint from miss_pools set)
+    // Phase 2a: evict old pools from all assigned victims in parallel
     for (uint32_t m = static_cast<uint32_t>(tid); m < n_assigned; m += static_cast<uint32_t>(blockDim.x)) {
         const int32_t w = miss_slots[m];
         const int32_t old_p = pf_slot_to_pool[w];
@@ -13743,15 +14309,17 @@ __global__ void qsa_prefill_tile_plan_kernel(
     }
     __syncthreads();
 
-    // Phase 2b: bind all new miss pools to their assigned victims in parallel
+    // Phase 2b: bind all new miss pools to their assigned victims and cache contiguous slot stats
     for (uint32_t m = static_cast<uint32_t>(tid); m < n_assigned; m += static_cast<uint32_t>(blockDim.x)) {
         const int32_t p = miss_pools[m];
         const int32_t w = miss_slots[m];
-        pf_slot_to_pool[w] = p;
-        pf_pool_to_slot[p] = w;
-        pf_pool_gen[p]     = gen;
-        pf_slot_ref[w]     = 1u;
-        pf_slot_epoch[w]   = ep;
+        pf_slot_to_pool[w]   = p;
+        pf_pool_to_slot[p]   = w;
+        pf_pool_gen[p]       = gen;
+        pf_slot_ref[w]       = 1u;
+        pf_slot_epoch[w]     = ep;
+        pf_slot_last_tile[w] = use_future ? pool_last_tile[p] : -1;
+        pf_slot_use_cnt[w]   = use_future ? pool_use_cnt[p]   : 0u;
     }
     if (tid == 0) {
         *pf_clock_hand = (hand + static_cast<int32_t>(n_assigned)) % P_cap;
@@ -13823,6 +14391,226 @@ __global__ void qsa_prefill_tile_mask_kernel(
         const int32_t col = base_chunk + (tail_start + tid - start_pos);
         if (col >= 0 && col < prefill_kv_len) {
             row[col] = h_zero;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// QSA Kernel 14b-1: Per-8-Query kv_rows Deduplication (Warp-Aggregated)
+// ----------------------------------------------------------------------------
+// Eliminates writing/scanning [tile_tokens, 67840] FP16 masks!
+// Grid: (n_slices = tile_tokens / 8), Block: 512
+// Writes unique pool + open-tail columns into kv_rows[s, 0..u_toks) and records
+// slice_meta[s*2 + 0] = n_pool_toks, slice_meta[s*2 + 1] = u_toks.
+__global__ void qsa_prefill_tile_kv_rows_dedup_kernel(
+    int32_t* __restrict__ kv_rows,              // [n_slices, n_kv_cols]
+    int32_t* __restrict__ slice_meta,           // [n_slices * 2]
+    const int32_t* __restrict__ topk,           // [tile_tokens, n_top_pool]
+    uint32_t* __restrict__ slice_gen,           // [n_slices, max_pools]
+    int32_t* __restrict__ slice_u,              // [n_slices, max_pools]
+    uint32_t sgen,
+    const int32_t* __restrict__ pf_pool_to_slot,// [max_pools]
+    const uint32_t* __restrict__ pf_pool_gen,   // [max_pools]
+    const uint32_t* __restrict__ pf_gen,        // [1]
+    int32_t start_pos,
+    int32_t tile_offset,
+    int32_t prefill_kv_len,
+    int32_t base_chunk,
+    int32_t kpool,
+    int32_t n_top_pool,
+    int32_t P_cap,
+    int32_t max_pools,
+    int32_t n_kv_cols
+) {
+    const int32_t s      = static_cast<int32_t>(blockIdx.x);
+    const int     tid    = static_cast<int>(threadIdx.x);
+    const int     lane   = tid & 31;
+    const int32_t r_base = s * 8;
+
+    int32_t*  kv_rows_row   = kv_rows   + static_cast<int64_t>(s) * n_kv_cols;
+    uint32_t* slice_gen_row = slice_gen + static_cast<int64_t>(s) * max_pools;
+    int32_t*  slice_u_row   = slice_u   + static_cast<int64_t>(s) * max_pools;
+
+    __shared__ uint32_t s_u_pools;
+    __shared__ uint32_t s_gen_pf;
+    if (tid == 0) {
+        s_u_pools = 0u;
+        s_gen_pf  = *pf_gen;
+    }
+    __syncthreads();
+
+    const uint32_t gen_pf      = s_gen_pf;
+    const int32_t  prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+    const int32_t  total_p     = 8 * n_top_pool;
+    const int32_t  total_p_pad = (total_p + 31) & ~31;
+
+    // 1. Deduplicate selected pools across the 8 queries of this slice (pure atomic claims + warp-aggregated atomicAdd)
+    for (int32_t idx = tid; idx < total_p_pad; idx += static_cast<int>(blockDim.x)) {
+        bool claimed = false;
+        int32_t p = -1;
+        int32_t col0 = -1;
+        if (idx < total_p) {
+            const int32_t ql = idx / n_top_pool;
+            const int32_t i  = idx - ql * n_top_pool;
+            p = topk[static_cast<int64_t>(r_base + ql) * n_top_pool + i];
+            if (p >= 0 && p < max_pools) {
+                if (p < prior_pools) {
+                    if (pf_pool_gen[p] == gen_pf) {
+                        const int32_t w = pf_pool_to_slot[p];
+                        if (w >= 0 && w < P_cap) col0 = w * kpool;
+                    }
+                } else {
+                    col0 = base_chunk + (p * kpool - start_pos);
+                }
+                if (col0 >= 0 && col0 + kpool <= prefill_kv_len) {
+                    if (atomicExch(&slice_gen_row[p], sgen) != sgen) {
+                        claimed = true;
+                    }
+                }
+            }
+        }
+        const uint32_t wmask = oasis_ballot_32(claimed);
+        if (wmask != 0u) {
+            const int leader = __ffs(static_cast<int>(wmask)) - 1;
+            uint32_t base = 0u;
+            if (lane == leader) {
+                base = atomicAdd(&s_u_pools, static_cast<uint32_t>(__popc(wmask)));
+            }
+            base = oasis_shfl_32(base, leader);
+            if (claimed) {
+                const uint32_t u = base + static_cast<uint32_t>(__popc(wmask & ((1u << lane) - 1u)));
+                slice_u_row[p] = static_cast<int32_t>(u);
+                const int32_t dst_c0 = static_cast<int32_t>(u) * kpool;
+                if (dst_c0 + kpool <= n_kv_cols) {
+                    if (kpool == 4 && ((reinterpret_cast<uintptr_t>(kv_rows_row + dst_c0) & 15u) == 0u)) {
+                        reinterpret_cast<int4*>(kv_rows_row + dst_c0)[0] = make_int4(col0, col0 + 1, col0 + 2, col0 + 3);
+                    } else {
+                        for (int32_t c = 0; c < kpool; ++c) {
+                            kv_rows_row[dst_c0 + c] = col0 + c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Append unique open-tail columns of the 8 queries (<= 8 + kpool distinct tokens) and publish slice_meta
+    if (tid == 0) {
+        int32_t n_pool_toks = static_cast<int32_t>(s_u_pools) * kpool;
+        if (n_pool_toks > n_kv_cols) n_pool_toks = n_kv_cols;
+        int32_t tail_cols[32];
+        int32_t nt = 0;
+        for (int32_t ql = 0; ql < 8; ++ql) {
+            const int32_t q_pos      = start_pos + tile_offset + r_base + ql;
+            const int32_t n_tail     = (q_pos + 1) % kpool;
+            const int32_t tail_start = (q_pos + 1) - n_tail;
+            for (int32_t t = 0; t < n_tail; ++t) {
+                const int32_t col = base_chunk + (tail_start + t - start_pos);
+                if (col < 0 || col >= prefill_kv_len) continue;
+                bool dup = false;
+                for (int32_t k = 0; k < nt; ++k) {
+                    if (tail_cols[k] == col) { dup = true; break; }
+                }
+                if (!dup && nt < 32 && n_pool_toks + nt < n_kv_cols) {
+                    tail_cols[nt] = col;
+                    kv_rows_row[n_pool_toks + nt] = col;
+                    ++nt;
+                }
+            }
+        }
+        slice_meta[s * 2 + 0] = n_pool_toks;
+        slice_meta[s * 2 + 1] = n_pool_toks + nt;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// QSA Kernel 14b-2: 32-CTA Parallel kv_rows Padding + Compact FP16 Mask Fill/Scatter
+// ----------------------------------------------------------------------------
+// Grid: (tile_tokens), Block: 256 (saturates HBM bandwidth with 8x more CTAs than per-slice!)
+__global__ void qsa_prefill_tile_kv_rows_mask_kernel(
+    int32_t* __restrict__ kv_rows,              // [n_slices, n_kv_cols]
+    __half* __restrict__ mask,                  // [tile_tokens, n_kv_cols] == [n_slices, 8, n_kv_cols]
+    const int32_t* __restrict__ slice_meta,     // [n_slices * 2]
+    const int32_t* __restrict__ topk,           // [tile_tokens, n_top_pool]
+    const uint32_t* __restrict__ slice_gen,     // [n_slices, max_pools]
+    const int32_t* __restrict__ slice_u,        // [n_slices, max_pools]
+    uint32_t sgen,
+    int32_t start_pos,
+    int32_t tile_offset,
+    int32_t base_chunk,
+    int32_t kpool,
+    int32_t n_top_pool,
+    int32_t max_pools,
+    int32_t n_kv_cols
+) {
+    const int32_t r   = static_cast<int32_t>(blockIdx.x);
+    const int32_t s   = r >> 3;
+    const int32_t ql  = r & 7;
+    const int     tid = static_cast<int>(threadIdx.x);
+
+    int32_t*        kv_rows_row   = kv_rows   + static_cast<int64_t>(s) * n_kv_cols;
+    __half*         mask_row      = mask      + static_cast<int64_t>(r) * n_kv_cols;
+    const uint32_t* slice_gen_row = slice_gen + static_cast<int64_t>(s) * max_pools;
+    const int32_t*  slice_u_row   = slice_u   + static_cast<int64_t>(s) * max_pools;
+    const int32_t*  topk_row      = topk      + static_cast<int64_t>(r) * n_top_pool;
+
+    const int32_t n_pool_toks = slice_meta[s * 2 + 0];
+    const int32_t u_toks      = slice_meta[s * 2 + 1];
+
+    // 1. All 8 CTAs of slice s cooperate to pad kv_rows[s, u_toks..n_kv_cols) with -1
+    const int32_t pad_stride = 8 * static_cast<int32_t>(blockDim.x);
+    for (int32_t col = u_toks + ql * static_cast<int32_t>(blockDim.x) + tid; col < n_kv_cols; col += pad_stride) {
+        kv_rows_row[col] = -1;
+    }
+
+    // 2. Fill this query's compact mask row [n_kv_cols] with -inf (128-bit vectorized)
+    const __half h_ninf = __float2half(-INFINITY);
+    const __half h_zero = __float2half(0.0f);
+    if ((n_kv_cols & 7) == 0 && ((reinterpret_cast<uintptr_t>(mask_row) & 15u) == 0u)) {
+        __half tmp8[8] = {h_ninf, h_ninf, h_ninf, h_ninf, h_ninf, h_ninf, h_ninf, h_ninf};
+        uint4 v_ninf;
+        memcpy(&v_ninf, tmp8, sizeof(v_ninf));
+        uint4* m8 = reinterpret_cast<uint4*>(mask_row);
+        const int32_t n_v8 = n_kv_cols >> 3;
+        for (int32_t i = tid; i < n_v8; i += static_cast<int>(blockDim.x)) {
+            m8[i] = v_ninf;
+        }
+    } else {
+        for (int32_t i = tid; i < n_kv_cols; i += static_cast<int>(blockDim.x)) {
+            mask_row[i] = h_ninf;
+        }
+    }
+    __syncthreads();
+
+    // 3. Scatter 0.0f for query r's selected pools (64-bit vectorized when kpool == 4)
+    for (int32_t i = tid; i < n_top_pool; i += static_cast<int>(blockDim.x)) {
+        const int32_t p = topk_row[i];
+        if (p < 0 || p >= max_pools || slice_gen_row[p] != sgen) continue;
+        const int32_t u = slice_u_row[p];
+        const int32_t dst_c0 = u * kpool;
+        if (dst_c0 + kpool <= n_kv_cols) {
+            if (kpool == 4 && ((reinterpret_cast<uintptr_t>(mask_row + dst_c0) & 7u) == 0u)) {
+                reinterpret_cast<uint2*>(mask_row + dst_c0)[0] = make_uint2(0u, 0u);
+            } else {
+                for (int32_t c = 0; c < kpool; ++c) {
+                    mask_row[dst_c0 + c] = h_zero;
+                }
+            }
+        }
+    }
+
+    // 4. Scatter 0.0f for query r's open-tail tokens
+    const int32_t q_pos      = start_pos + tile_offset + r;
+    const int32_t n_tail     = (q_pos + 1) % kpool;
+    const int32_t tail_start = (q_pos + 1) - n_tail;
+    if (tid < n_tail) {
+        const int32_t col = base_chunk + (tail_start + tid - start_pos);
+        for (int32_t k = n_pool_toks; k < u_toks; ++k) {
+            if (kv_rows_row[k] == col) {
+                mask_row[k] = h_zero;
+                break;
+            }
         }
     }
 }
@@ -14064,12 +14852,8 @@ __global__ void qsa_restore_open_tail_rings_kernel(
             );
         } else {
             const int64_t byte_off = host_tok_idx * D;
-            const int8_t* hk = dev_host_k_i8 + byte_off;
-            const int8_t* hv = dev_host_v_i8 + byte_off;
-            for (int32_t d = lane; d < D; d += 32) {
-                dk[d] = from_f32<HOT_T>(static_cast<float>(hk[d]) * sk);
-                dv[d] = from_f32<HOT_T>(static_cast<float>(hv[d]) * sv);
-            }
+            qsa_dequant_token_int8_warp<HOT_T>(
+                dev_host_k_i8 + byte_off, dev_host_v_i8 + byte_off, sk, sv, dk, dv, D, lane);
         }
     }
 }
@@ -14102,7 +14886,8 @@ static void launch_qsa_append_kv_impl(
     int32_t H_kv, int32_t D, int32_t max_seq_len, int32_t R_raw,
     cudaStream_t stream
 ) {
-    dim3 grid(static_cast<unsigned int>(k_per_seq), static_cast<unsigned int>(H_kv));
+    const int64_t items = static_cast<int64_t>(k_per_seq) * H_kv;
+    const unsigned int grid = static_cast<unsigned int>((items + 1) / 2);
     qsa_append_kv_tokens_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, 64, 0, stream>>>(
         k_cur, v_cur,
         reinterpret_cast<HOT_T*>(kv_ring_k),
@@ -14168,11 +14953,25 @@ static void launch_qsa_fill_miss_impl(
     const int8_t* host_k, const int8_t* host_v, const float* scale_k, const float* scale_v,
     const float* wht_signs,
     void* dst_k, void* dst_v,
-    int32_t grid_x, int32_t H_kv, int32_t dst_kv_len, int32_t D, int32_t kpool, int32_t max_seq_len, int32_t R_raw,
+    int32_t max_pages, int32_t sm_count, int32_t H_kv, int32_t dst_kv_len, int32_t D, int32_t kpool, int32_t max_seq_len, int32_t R_raw,
     cudaStream_t stream
 ) {
-    dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(H_kv));
-    dim3 block(static_cast<unsigned int>(((32 * kpool + 63) / 64) * 64));
+    // Uncapped grid-stride launch: enough blocks for the worst-case miss count, clamped to 4 waves of
+    // CTAs per SM (the in-kernel device miss count makes the surplus blocks exit at once).
+    const int64_t grid_cap = 4LL * std::max<int32_t>(1, sm_count);
+    int64_t need = 0;
+    unsigned int block_x = 0;
+    if constexpr (USE_WHT4) {
+        block_x = static_cast<unsigned int>(((32 * kpool + 63) / 64) * 64);
+        need    = std::max<int32_t>(1, max_pages);
+    } else {
+        block_x = 256u;
+        const int64_t chunks = ((D & 15) == 0) ? (D / 16) : D;
+        need = (static_cast<int64_t>(std::max<int32_t>(1, max_pages)) * kpool * chunks + block_x - 1) / block_x;
+    }
+    const unsigned int grid_x = static_cast<unsigned int>(std::max<int64_t>(1, std::min<int64_t>(need, grid_cap)));
+    dim3 grid(grid_x, static_cast<unsigned int>(H_kv));
+    dim3 block(block_x);
     qsa_fill_miss_pages_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, block, 0, stream>>>(
         miss_pools, miss_slots, d_miss_count, d_seq_len_ptr, d_ring_lo_ptr, eager_ring_end,
         reinterpret_cast<const HOT_T*>(kv_ring_k),
@@ -14192,7 +14991,7 @@ static void dispatch_qsa_fill_miss(
     const int8_t* host_k, const int8_t* host_v, const float* scale_k, const float* scale_v,
     const float* wht_signs,
     void* dst_k, void* dst_v,
-    int32_t grid_x, int32_t dst_kv_len,
+    int32_t max_pages, int32_t sm_count, int32_t dst_kv_len,
     cudaStream_t stream
 ) {
     const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
@@ -14203,12 +15002,12 @@ static void dispatch_qsa_fill_miss(
             OASIS_QSA_DISPATCH_D_WHT4(cfg.head_dim, launch_qsa_fill_miss_impl,
                 miss_pools, miss_slots, d_miss_count, d_seq_len_ptr, d_ring_lo_ptr, eager_ring_end,
                 kv_ring_k, kv_ring_v, host_k, host_v, scale_k, scale_v, wht_signs,
-                dst_k, dst_v, grid_x, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                dst_k, dst_v, max_pages, sm_count, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
         } else {
             launch_qsa_fill_miss_impl<HOT_T, false, 0>(
                 miss_pools, miss_slots, d_miss_count, d_seq_len_ptr, d_ring_lo_ptr, eager_ring_end,
                 kv_ring_k, kv_ring_v, host_k, host_v, scale_k, scale_v, wht_signs,
-                dst_k, dst_v, grid_x, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                dst_k, dst_v, max_pages, sm_count, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
         }
     } else {
         using HOT_T = __half;
@@ -14216,12 +15015,12 @@ static void dispatch_qsa_fill_miss(
             OASIS_QSA_DISPATCH_D_WHT4(cfg.head_dim, launch_qsa_fill_miss_impl,
                 miss_pools, miss_slots, d_miss_count, d_seq_len_ptr, d_ring_lo_ptr, eager_ring_end,
                 kv_ring_k, kv_ring_v, host_k, host_v, scale_k, scale_v, wht_signs,
-                dst_k, dst_v, grid_x, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                dst_k, dst_v, max_pages, sm_count, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
         } else {
             launch_qsa_fill_miss_impl<HOT_T, false, 0>(
                 miss_pools, miss_slots, d_miss_count, d_seq_len_ptr, d_ring_lo_ptr, eager_ring_end,
                 kv_ring_k, kv_ring_v, host_k, host_v, scale_k, scale_v, wht_signs,
-                dst_k, dst_v, grid_x, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                dst_k, dst_v, max_pages, sm_count, cfg.n_head_kv, dst_kv_len, cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
         }
     }
 }
@@ -14237,9 +15036,12 @@ static void launch_qsa_verify_fill_union_impl(
     void* verify_k, void* verify_v,
     int32_t H_kv, int32_t hot_kv_len, int32_t verify_kv_len, int32_t W_pages,
     int32_t D, int32_t kpool, int32_t max_seq_len, int32_t R_raw,
+    int32_t max_pages, int32_t sm_count,
     cudaStream_t stream
 ) {
-    dim3 grid(128u, static_cast<unsigned int>(H_kv));
+    const int64_t grid_x = std::max<int64_t>(1, std::min<int64_t>(std::max<int32_t>(1, max_pages),
+                                                                   4LL * std::max<int32_t>(1, sm_count)));
+    dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(H_kv));
     dim3 block(static_cast<unsigned int>(((32 * kpool + 63) / 64) * 64));
     qsa_verify_fill_union_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, block, 0, stream>>>(
         union_pools, d_union_count, pool_to_slot, slot_to_pool,
@@ -14260,7 +15062,7 @@ static void dispatch_qsa_verify_fill_union(
     const int8_t* host_k, const int8_t* host_v, const float* scale_k, const float* scale_v,
     const float* wht_signs, const int32_t* d_seq_len_after, const int32_t* d_ring_lo_ptr,
     void* verify_k, void* verify_v,
-    int32_t verify_kv_len,
+    int32_t verify_kv_len, int32_t max_pages, int32_t sm_count,
     cudaStream_t stream
 ) {
     const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
@@ -14271,12 +15073,12 @@ static void dispatch_qsa_verify_fill_union(
             OASIS_QSA_DISPATCH_D_WHT4(cfg.head_dim, launch_qsa_verify_fill_union_impl,
                 union_pools, d_union_count, pool_to_slot, slot_to_pool, hot_k, hot_v, kv_ring_k, kv_ring_v,
                 host_k, host_v, scale_k, scale_v, wht_signs, d_seq_len_after, d_ring_lo_ptr, verify_k, verify_v,
-                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, max_pages, sm_count, stream);
         } else {
             launch_qsa_verify_fill_union_impl<HOT_T, false, 0>(
                 union_pools, d_union_count, pool_to_slot, slot_to_pool, hot_k, hot_v, kv_ring_k, kv_ring_v,
                 host_k, host_v, scale_k, scale_v, wht_signs, d_seq_len_after, d_ring_lo_ptr, verify_k, verify_v,
-                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, max_pages, sm_count, stream);
         }
     } else {
         using HOT_T = __half;
@@ -14284,12 +15086,12 @@ static void dispatch_qsa_verify_fill_union(
             OASIS_QSA_DISPATCH_D_WHT4(cfg.head_dim, launch_qsa_verify_fill_union_impl,
                 union_pools, d_union_count, pool_to_slot, slot_to_pool, hot_k, hot_v, kv_ring_k, kv_ring_v,
                 host_k, host_v, scale_k, scale_v, wht_signs, d_seq_len_after, d_ring_lo_ptr, verify_k, verify_v,
-                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, max_pages, sm_count, stream);
         } else {
             launch_qsa_verify_fill_union_impl<HOT_T, false, 0>(
                 union_pools, d_union_count, pool_to_slot, slot_to_pool, hot_k, hot_v, kv_ring_k, kv_ring_v,
                 host_k, host_v, scale_k, scale_v, wht_signs, d_seq_len_after, d_ring_lo_ptr, verify_k, verify_v,
-                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, stream);
+                cfg.n_head_kv, cfg.hot_kv_len(), verify_kv_len, cfg.hot_pages(), cfg.head_dim, cfg.kpool, cfg.max_seq_len, R_raw, max_pages, sm_count, stream);
         }
     }
 }
@@ -14306,7 +15108,7 @@ static void launch_qsa_prefill_copy_chunk_impl(
     const int32_t* d_prev_seq_len, const int32_t* d_ring_lo_ptr, cudaStream_t stream
 ) {
     const int32_t bnd_tail = (start_pos > 0) ? (start_pos % kpool) : 0;
-    dim3 grid(static_cast<unsigned int>(bnd_tail + n_tokens), static_cast<unsigned int>(H_kv));
+    dim3 grid(static_cast<unsigned int>((bnd_tail + n_tokens + 1) / 2), static_cast<unsigned int>(H_kv));
     qsa_prefill_copy_chunk_and_bnd_kernel<HOT_T, USE_WHT4, D_CONST><<<grid, 64, 0, stream>>>(
         k_cur, v_cur,
         reinterpret_cast<const HOT_T*>(kv_ring_k), reinterpret_cast<const HOT_T*>(kv_ring_v),
@@ -14504,6 +15306,525 @@ inline bool okq1_expected_payload_bytes(
 }  // anonymous namespace
 
 // ============================================================================
+// OasisQsaMultiSlotPool Optional CUDA-Event Stage Profiler (OASISKV_QSA_PROFILE=1)
+// ============================================================================
+struct OasisQsaMultiSlotPool::QsaProfiler {
+    struct ChunkStats {
+        int32_t start_pos      = 0;
+        int32_t n_tokens       = 0;
+        int32_t prefill_kv_len = 0;
+        int32_t q_tile         = 0;
+        int32_t direct_map     = 0;
+
+        int64_t setup_calls    = 0;
+        double  setup_scatter_us    = 0.0;
+        double  setup_reset_us      = 0.0;
+        double  setup_copy_chunk_us = 0.0;
+        double  setup_archive_us    = 0.0;
+        double  setup_total_us      = 0.0;
+
+        int64_t tile_calls     = 0;
+        double  tile_score_us     = 0.0;
+        double  tile_topk_us      = 0.0;
+        double  tile_plan_us      = 0.0;
+        double  tile_fill_miss_us = 0.0;
+        double  tile_mask_us      = 0.0;
+        double  tile_total_us     = 0.0;
+
+        int64_t commit_calls   = 0;
+        double  commit_advance_us = 0.0;
+        double  commit_warm_us    = 0.0;
+        double  commit_total_us   = 0.0;
+
+        int64_t fa_calls       = 0;
+        double  fa_total_us    = 0.0;
+        int64_t fa_q_ne1       = 0;
+        int64_t fa_kv_cols     = 0;
+        int64_t fa_ne3         = 0;
+        int32_t fa_has_kv_rows = 0;
+        int32_t fa_n_kv_max    = 0;
+
+        int64_t miss_sum       = 0;
+        int32_t miss_max       = 0;
+
+        int64_t tile_prior_union_sum = 0;
+        int32_t tile_prior_union_max = 0;
+        int64_t tile_total_union_sum = 0;
+        int32_t tile_total_union_max = 0;
+
+        int64_t sub8_total_union_sum = 0;
+        int32_t sub8_total_union_max = 0;
+        int64_t sub8_prior_union_sum = 0;
+        int32_t sub8_prior_union_max = 0;
+        int64_t sub8_count           = 0;
+
+        int64_t sub16_total_union_sum = 0;
+        int32_t sub16_total_union_max = 0;
+        int64_t sub16_count           = 0;
+
+        int64_t super128_prior_union_sum = 0;
+        int32_t super128_prior_union_max = 0;
+        int64_t super128_count           = 0;
+
+        int64_t super256_prior_union_sum = 0;
+        int32_t super256_prior_union_max = 0;
+        int64_t super256_count           = 0;
+
+        int64_t chunk_prior_union_sum = 0;
+        int32_t chunk_prior_union_max = 0;
+        int64_t chunk_total_union_sum = 0;
+        int32_t chunk_total_union_max = 0;
+        int64_t chunk_union_layers    = 0;
+    };
+
+    static constexpr int kNumEvents = 10;
+    cudaEvent_t ev[kNumEvents] = {};
+    bool events_ok = false;
+
+    int32_t max_pools = 0;
+    int32_t n_top_pool = 0;
+    int32_t kpool = 0;
+    int32_t pf_p_cap = 0;
+
+    bool    in_prefill = false;
+    int32_t cur_start_pos = -1;
+    int32_t cur_layer = -1;
+
+    std::map<int32_t, ChunkStats> chunks;
+
+    // Decode stats
+    int64_t dec_calls        = 0;
+    int64_t dec_timed_calls  = 0;
+    double  dec_scatter_us   = 0.0;
+    double  dec_append_kv_us = 0.0;
+    double  dec_score_us     = 0.0;
+    double  dec_topk_us      = 0.0;
+    double  dec_plan_us      = 0.0;
+    double  dec_fill_miss_us = 0.0;
+    double  dec_tail_mask_us = 0.0;
+    double  dec_gather_us    = 0.0;
+    double  dec_total_us     = 0.0;
+    int64_t dec_miss_sum     = 0;
+    int32_t dec_miss_max     = 0;
+    int64_t dec_fa_calls     = 0;
+    double  dec_fa_total_us  = 0.0;
+    int64_t dec_fa_kv_cols   = 0;
+
+    // O(1) stamp arrays for exact union-size tracking across granularities
+    std::vector<int32_t>  h_topk;
+    std::vector<uint32_t> stamp_tile_prior;
+    std::vector<uint32_t> stamp_tile_total;
+    std::vector<uint32_t> stamp_sub8_total;
+    std::vector<uint32_t> stamp_sub8_prior;
+    std::vector<uint32_t> stamp_sub16_total;
+    std::vector<uint32_t> stamp_super128;
+    std::vector<uint32_t> stamp_super256;
+    std::vector<uint32_t> stamp_chunk_prior;
+    std::vector<uint32_t> stamp_chunk_total;
+    uint32_t gen_tile_prior = 1u;
+    uint32_t gen_tile_total = 1u;
+    uint32_t gen_sub8_total = 1u;
+    uint32_t gen_sub8_prior = 1u;
+    uint32_t gen_sub16_total = 1u;
+    uint32_t gen_super128   = 1u;
+    uint32_t gen_super256   = 1u;
+    uint32_t gen_chunk_prior = 1u;
+    uint32_t gen_chunk_total = 1u;
+    int32_t  acc_super128_q   = 0;
+    int32_t  acc_super128_cnt = 0;
+    int32_t  acc_super256_q   = 0;
+    int32_t  acc_super256_cnt = 0;
+    int32_t  acc_chunk_prior_cnt = 0;
+    int32_t  acc_chunk_total_cnt = 0;
+
+    static std::mutex g_mu;
+    static QsaProfiler* g_active;
+
+    void init(int32_t mp, int32_t ntp, int32_t kp) {
+        max_pools  = mp;
+        n_top_pool = ntp;
+        kpool      = kp;
+        events_ok  = true;
+        for (int i = 0; i < kNumEvents; ++i) {
+            if (cudaEventCreate(&ev[i]) != cudaSuccess) {
+                events_ok = false;
+                break;
+            }
+        }
+        stamp_tile_prior.assign(static_cast<size_t>(mp), 0u);
+        stamp_tile_total.assign(static_cast<size_t>(mp), 0u);
+        stamp_sub8_total.assign(static_cast<size_t>(mp), 0u);
+        stamp_sub8_prior.assign(static_cast<size_t>(mp), 0u);
+        stamp_sub16_total.assign(static_cast<size_t>(mp), 0u);
+        stamp_super128.assign(static_cast<size_t>(mp), 0u);
+        stamp_super256.assign(static_cast<size_t>(mp), 0u);
+        stamp_chunk_prior.assign(static_cast<size_t>(mp), 0u);
+        stamp_chunk_total.assign(static_cast<size_t>(mp), 0u);
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_active = this;
+    }
+
+    void teardown() {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_active == this) g_active = nullptr;
+        }
+        for (int i = 0; i < kNumEvents; ++i) {
+            if (ev[i]) {
+                (void) cudaEventDestroy(ev[i]);
+                ev[i] = nullptr;
+            }
+        }
+        events_ok = false;
+    }
+
+    static double elapsed_us(cudaEvent_t a, cudaEvent_t b) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) return 0.0;
+        return static_cast<double>(ms) * 1000.0;
+    }
+
+    void begin_chunk_layer(int32_t start_pos, int32_t layer) {
+        in_prefill    = true;
+        cur_start_pos = start_pos;
+        cur_layer     = layer;
+        ++gen_super128;
+        ++gen_super256;
+        ++gen_chunk_prior;
+        ++gen_chunk_total;
+        acc_super128_q      = 0;
+        acc_super128_cnt    = 0;
+        acc_super256_q      = 0;
+        acc_super256_cnt    = 0;
+        acc_chunk_prior_cnt = 0;
+        acc_chunk_total_cnt = 0;
+    }
+
+    void record_tile_unions(
+        ChunkStats& cs,
+        const int32_t* d_topk,
+        int32_t tile_tokens,
+        int32_t prior_pools,
+        bool is_last_tile,
+        cudaStream_t stream
+    ) {
+        const size_t n_elems = static_cast<size_t>(tile_tokens) * static_cast<size_t>(n_top_pool);
+        if (h_topk.size() < n_elems) h_topk.resize(n_elems);
+        if (cudaMemcpyAsync(h_topk.data(), d_topk, n_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            return;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+
+        ++gen_tile_prior;
+        ++gen_tile_total;
+        int32_t tp_cnt = 0;
+        int32_t tt_cnt = 0;
+
+        for (int32_t q = 0; q < tile_tokens; ++q) {
+            const int32_t* row = h_topk.data() + static_cast<size_t>(q) * static_cast<size_t>(n_top_pool);
+            for (int32_t i = 0; i < n_top_pool; ++i) {
+                const int32_t p = row[i];
+                if (p < 0 || p >= max_pools) continue;
+                if (stamp_tile_total[p] != gen_tile_total) {
+                    stamp_tile_total[p] = gen_tile_total;
+                    ++tt_cnt;
+                }
+                if (stamp_chunk_total[p] != gen_chunk_total) {
+                    stamp_chunk_total[p] = gen_chunk_total;
+                    ++acc_chunk_total_cnt;
+                }
+                if (p < prior_pools) {
+                    if (stamp_tile_prior[p] != gen_tile_prior) {
+                        stamp_tile_prior[p] = gen_tile_prior;
+                        ++tp_cnt;
+                    }
+                    if (stamp_super128[p] != gen_super128) {
+                        stamp_super128[p] = gen_super128;
+                        ++acc_super128_cnt;
+                    }
+                    if (stamp_super256[p] != gen_super256) {
+                        stamp_super256[p] = gen_super256;
+                        ++acc_super256_cnt;
+                    }
+                    if (stamp_chunk_prior[p] != gen_chunk_prior) {
+                        stamp_chunk_prior[p] = gen_chunk_prior;
+                        ++acc_chunk_prior_cnt;
+                    }
+                }
+            }
+            ++acc_super128_q;
+            if (acc_super128_q == 128) {
+                cs.super128_prior_union_sum += acc_super128_cnt;
+                if (acc_super128_cnt > cs.super128_prior_union_max) cs.super128_prior_union_max = acc_super128_cnt;
+                ++cs.super128_count;
+                ++gen_super128;
+                acc_super128_q = 0;
+                acc_super128_cnt = 0;
+            }
+            ++acc_super256_q;
+            if (acc_super256_q == 256) {
+                cs.super256_prior_union_sum += acc_super256_cnt;
+                if (acc_super256_cnt > cs.super256_prior_union_max) cs.super256_prior_union_max = acc_super256_cnt;
+                ++cs.super256_count;
+                ++gen_super256;
+                acc_super256_q = 0;
+                acc_super256_cnt = 0;
+            }
+        }
+
+        cs.tile_prior_union_sum += tp_cnt;
+        if (tp_cnt > cs.tile_prior_union_max) cs.tile_prior_union_max = tp_cnt;
+        cs.tile_total_union_sum += tt_cnt;
+        if (tt_cnt > cs.tile_total_union_max) cs.tile_total_union_max = tt_cnt;
+
+        // Per-8-query sub-tiles
+        for (int32_t q0 = 0; q0 < tile_tokens; q0 += 8) {
+            const int32_t q1 = std::min<int32_t>(tile_tokens, q0 + 8);
+            ++gen_sub8_total;
+            ++gen_sub8_prior;
+            int32_t s8_tot = 0, s8_pri = 0;
+            for (int32_t q = q0; q < q1; ++q) {
+                const int32_t* row = h_topk.data() + static_cast<size_t>(q) * static_cast<size_t>(n_top_pool);
+                for (int32_t i = 0; i < n_top_pool; ++i) {
+                    const int32_t p = row[i];
+                    if (p < 0 || p >= max_pools) continue;
+                    if (stamp_sub8_total[p] != gen_sub8_total) {
+                        stamp_sub8_total[p] = gen_sub8_total;
+                        ++s8_tot;
+                    }
+                    if (p < prior_pools && stamp_sub8_prior[p] != gen_sub8_prior) {
+                        stamp_sub8_prior[p] = gen_sub8_prior;
+                        ++s8_pri;
+                    }
+                }
+            }
+            cs.sub8_total_union_sum += s8_tot;
+            if (s8_tot > cs.sub8_total_union_max) cs.sub8_total_union_max = s8_tot;
+            cs.sub8_prior_union_sum += s8_pri;
+            if (s8_pri > cs.sub8_prior_union_max) cs.sub8_prior_union_max = s8_pri;
+            ++cs.sub8_count;
+        }
+
+        // Per-16-query sub-tiles
+        for (int32_t q0 = 0; q0 < tile_tokens; q0 += 16) {
+            const int32_t q1 = std::min<int32_t>(tile_tokens, q0 + 16);
+            ++gen_sub16_total;
+            int32_t s16_tot = 0;
+            for (int32_t q = q0; q < q1; ++q) {
+                const int32_t* row = h_topk.data() + static_cast<size_t>(q) * static_cast<size_t>(n_top_pool);
+                for (int32_t i = 0; i < n_top_pool; ++i) {
+                    const int32_t p = row[i];
+                    if (p < 0 || p >= max_pools) continue;
+                    if (stamp_sub16_total[p] != gen_sub16_total) {
+                        stamp_sub16_total[p] = gen_sub16_total;
+                        ++s16_tot;
+                    }
+                }
+            }
+            cs.sub16_total_union_sum += s16_tot;
+            if (s16_tot > cs.sub16_total_union_max) cs.sub16_total_union_max = s16_tot;
+            ++cs.sub16_count;
+        }
+
+        if (is_last_tile) {
+            if (acc_super128_q > 0) {
+                cs.super128_prior_union_sum += acc_super128_cnt;
+                if (acc_super128_cnt > cs.super128_prior_union_max) cs.super128_prior_union_max = acc_super128_cnt;
+                ++cs.super128_count;
+                acc_super128_q = 0;
+                acc_super128_cnt = 0;
+            }
+            if (acc_super256_q > 0) {
+                cs.super256_prior_union_sum += acc_super256_cnt;
+                if (acc_super256_cnt > cs.super256_prior_union_max) cs.super256_prior_union_max = acc_super256_cnt;
+                ++cs.super256_count;
+                acc_super256_q = 0;
+                acc_super256_cnt = 0;
+            }
+            cs.chunk_prior_union_sum += acc_chunk_prior_cnt;
+            if (acc_chunk_prior_cnt > cs.chunk_prior_union_max) cs.chunk_prior_union_max = acc_chunk_prior_cnt;
+            cs.chunk_total_union_sum += acc_chunk_total_cnt;
+            if (acc_chunk_total_cnt > cs.chunk_total_union_max) cs.chunk_total_union_max = acc_chunk_total_cnt;
+            ++cs.chunk_union_layers;
+        }
+    }
+
+    void dump_json(uint64_t total_dec_hits, uint64_t total_dec_misses) const {
+        if (chunks.empty() && dec_calls == 0 && total_dec_hits == 0 && total_dec_misses == 0) {
+            return;
+        }
+        std::string out;
+        out.reserve(65536);
+        char buf[1024];
+        std::snprintf(buf, sizeof(buf),
+            "{\"max_pools\":%d,\"n_top_pool\":%d,\"kpool\":%d,\"pf_p_cap\":%d,",
+            max_pools, n_top_pool, kpool, pf_p_cap);
+        out += buf;
+
+        // Decode summary
+        const double dt = (dec_timed_calls > 0) ? static_cast<double>(dec_timed_calls) : 1.0;
+        const double dfa = (dec_fa_calls > 0) ? static_cast<double>(dec_fa_calls) : 1.0;
+        const double hr = (total_dec_hits + total_dec_misses > 0)
+            ? (static_cast<double>(total_dec_hits) / static_cast<double>(total_dec_hits + total_dec_misses))
+            : 0.0;
+        std::snprintf(buf, sizeof(buf),
+            "\"decode\":{\"calls\":%lld,\"timed_calls\":%lld,"
+            "\"scatter_us\":%.2f,\"append_kv_us\":%.2f,\"score_us\":%.2f,\"topk_us\":%.2f,"
+            "\"plan_us\":%.2f,\"fill_miss_us\":%.2f,\"tail_mask_us\":%.2f,\"gather_us\":%.2f,\"total_us\":%.2f,"
+            "\"miss_mean\":%.2f,\"miss_max\":%d,"
+            "\"fa_calls\":%lld,\"fa_per_call_us\":%.2f,\"fa_total_us\":%.2f,\"fa_kv_cols\":%lld,"
+            "\"cum_hits\":%llu,\"cum_misses\":%llu,\"hit_rate\":%.5f},",
+            (long long) dec_calls, (long long) dec_timed_calls,
+            dec_scatter_us / dt, dec_append_kv_us / dt, dec_score_us / dt, dec_topk_us / dt,
+            dec_plan_us / dt, dec_fill_miss_us / dt, dec_tail_mask_us / dt, dec_gather_us / dt, dec_total_us / dt,
+            static_cast<double>(dec_miss_sum) / dt, dec_miss_max,
+            (long long) dec_fa_calls, dec_fa_total_us / dfa, dec_fa_total_us, (long long) dec_fa_kv_cols,
+            (unsigned long long) total_dec_hits, (unsigned long long) total_dec_misses, hr);
+        out += buf;
+
+        // Aggregate prefill totals (all / direct / clock)
+        double tot_setup = 0, tot_score = 0, tot_topk = 0, tot_plan = 0, tot_fill = 0, tot_mask = 0, tot_tile = 0, tot_fa = 0, tot_commit = 0;
+        int64_t tot_tiles = 0, tot_fa_calls = 0, tot_misses = 0;
+        double clk_setup = 0, clk_score = 0, clk_topk = 0, clk_plan = 0, clk_fill = 0, clk_mask = 0, clk_tile = 0, clk_fa = 0, clk_commit = 0;
+        int64_t clk_tiles = 0, clk_fa_calls = 0, clk_misses = 0;
+        int32_t clk_miss_max = 0;
+        for (const auto& kv : chunks) {
+            const auto& c = kv.second;
+            tot_setup += c.setup_total_us; tot_score += c.tile_score_us; tot_topk += c.tile_topk_us;
+            tot_plan += c.tile_plan_us; tot_fill += c.tile_fill_miss_us; tot_mask += c.tile_mask_us;
+            tot_tile += c.tile_total_us; tot_fa += c.fa_total_us; tot_commit += c.commit_total_us;
+            tot_tiles += c.tile_calls; tot_fa_calls += c.fa_calls; tot_misses += c.miss_sum;
+            if (!c.direct_map) {
+                clk_setup += c.setup_total_us; clk_score += c.tile_score_us; clk_topk += c.tile_topk_us;
+                clk_plan += c.tile_plan_us; clk_fill += c.tile_fill_miss_us; clk_mask += c.tile_mask_us;
+                clk_tile += c.tile_total_us; clk_fa += c.fa_total_us; clk_commit += c.commit_total_us;
+                clk_tiles += c.tile_calls; clk_fa_calls += c.fa_calls; clk_misses += c.miss_sum;
+                if (c.miss_max > clk_miss_max) clk_miss_max = c.miss_max;
+            }
+        }
+        std::snprintf(buf, sizeof(buf),
+            "\"prefill_total_ms\":{\"chunks\":%zu,\"tiles\":%lld,\"fa_calls\":%lld,\"misses\":%lld,"
+            "\"setup_ms\":%.3f,\"score_ms\":%.3f,\"topk_ms\":%.3f,\"plan_ms\":%.3f,\"fill_miss_ms\":%.3f,\"mask_ms\":%.3f,\"tile_ms\":%.3f,\"fa_ms\":%.3f,\"commit_ms\":%.3f},",
+            chunks.size(), (long long) tot_tiles, (long long) tot_fa_calls, (long long) tot_misses,
+            tot_setup / 1000.0, tot_score / 1000.0, tot_topk / 1000.0, tot_plan / 1000.0,
+            tot_fill / 1000.0, tot_mask / 1000.0, tot_tile / 1000.0, tot_fa / 1000.0, tot_commit / 1000.0);
+        out += buf;
+
+        const double ct = (clk_tiles > 0) ? static_cast<double>(clk_tiles) : 1.0;
+        const double cfa = (clk_fa_calls > 0) ? static_cast<double>(clk_fa_calls) : 1.0;
+        std::snprintf(buf, sizeof(buf),
+            "\"prefill_clock_summary\":{\"tiles\":%lld,\"fa_calls\":%lld,\"miss_mean\":%.2f,\"miss_max\":%d,"
+            "\"setup_ms\":%.3f,\"score_ms\":%.3f,\"topk_ms\":%.3f,\"plan_ms\":%.3f,\"fill_miss_ms\":%.3f,\"mask_ms\":%.3f,\"tile_ms\":%.3f,\"fa_ms\":%.3f,\"commit_ms\":%.3f,"
+            "\"per_tile_us\":{\"score\":%.2f,\"topk\":%.2f,\"plan\":%.2f,\"fill_miss\":%.2f,\"mask\":%.2f,\"tile_total\":%.2f,\"fa\":%.2f}},",
+            (long long) clk_tiles, (long long) clk_fa_calls, static_cast<double>(clk_misses) / ct, clk_miss_max,
+            clk_setup / 1000.0, clk_score / 1000.0, clk_topk / 1000.0, clk_plan / 1000.0,
+            clk_fill / 1000.0, clk_mask / 1000.0, clk_tile / 1000.0, clk_fa / 1000.0, clk_commit / 1000.0,
+            clk_score / ct, clk_topk / ct, clk_plan / ct, clk_fill / ct, clk_mask / ct, clk_tile / ct, clk_fa / cfa);
+        out += buf;
+
+        // Per-chunk detail array
+        out += "\"chunks\":[";
+        bool first = true;
+        for (const auto& kv : chunks) {
+            const auto& c = kv.second;
+            if (!first) out += ",";
+            first = false;
+            const double tc = (c.tile_calls > 0) ? static_cast<double>(c.tile_calls) : 1.0;
+            const double sc = (c.setup_calls > 0) ? static_cast<double>(c.setup_calls) : 1.0;
+            const double fc = (c.fa_calls > 0) ? static_cast<double>(c.fa_calls) : 1.0;
+            const double s8c = (c.sub8_count > 0) ? static_cast<double>(c.sub8_count) : 1.0;
+            const double s16c = (c.sub16_count > 0) ? static_cast<double>(c.sub16_count) : 1.0;
+            const double p128c = (c.super128_count > 0) ? static_cast<double>(c.super128_count) : 1.0;
+            const double p256c = (c.super256_count > 0) ? static_cast<double>(c.super256_count) : 1.0;
+            const double clc = (c.chunk_union_layers > 0) ? static_cast<double>(c.chunk_union_layers) : 1.0;
+            std::snprintf(buf, sizeof(buf),
+                "{\"start_pos\":%d,\"n_tokens\":%d,\"kv_len\":%d,\"q_tile\":%d,\"direct_map\":%d,"
+                "\"layers\":%lld,\"tiles\":%lld,\"fa_calls\":%lld,"
+                "\"setup_ms\":%.3f,\"setup_scatter_us\":%.1f,\"setup_reset_us\":%.1f,\"setup_copy_us\":%.1f,\"setup_archive_us\":%.1f,"
+                "\"tile_ms\":%.3f,\"score_us\":%.1f,\"topk_us\":%.1f,\"plan_us\":%.1f,\"fill_miss_us\":%.1f,\"mask_us\":%.1f,\"tile_us\":%.1f,"
+                "\"fa_ms\":%.3f,\"fa_us\":%.1f,\"fa_q_ne1\":%lld,\"fa_kv_cols\":%lld,\"fa_ne3\":%lld,\"fa_kv_rows\":%d,\"fa_n_kv_max\":%d,"
+                "\"commit_ms\":%.3f,"
+                "\"miss_mean\":%.1f,\"miss_max\":%d,\"miss_total\":%lld,"
+                "\"tile_prior_u_mean\":%.1f,\"tile_prior_u_max\":%d,\"tile_tot_u_mean\":%.1f,\"tile_tot_u_max\":%d,"
+                "\"sub8_tot_u_mean\":%.1f,\"sub8_tot_u_max\":%d,\"sub8_pri_u_mean\":%.1f,\"sub8_pri_u_max\":%d,"
+                "\"sub16_tot_u_mean\":%.1f,\"sub16_tot_u_max\":%d,"
+                "\"s128_pri_u_mean\":%.1f,\"s128_pri_u_max\":%d,"
+                "\"s256_pri_u_mean\":%.1f,\"s256_pri_u_max\":%d,"
+                "\"chunk_pri_u_mean\":%.1f,\"chunk_pri_u_max\":%d,\"chunk_tot_u_mean\":%.1f,\"chunk_tot_u_max\":%d}",
+                c.start_pos, c.n_tokens, c.prefill_kv_len, c.q_tile, c.direct_map,
+                (long long) c.setup_calls, (long long) c.tile_calls, (long long) c.fa_calls,
+                c.setup_total_us / 1000.0, c.setup_scatter_us / sc, c.setup_reset_us / sc, c.setup_copy_chunk_us / sc, c.setup_archive_us / sc,
+                c.tile_total_us / 1000.0, c.tile_score_us / tc, c.tile_topk_us / tc, c.tile_plan_us / tc, c.tile_fill_miss_us / tc, c.tile_mask_us / tc, c.tile_total_us / tc,
+                c.fa_total_us / 1000.0, c.fa_total_us / fc, (long long) c.fa_q_ne1, (long long) c.fa_kv_cols, (long long) c.fa_ne3, c.fa_has_kv_rows, c.fa_n_kv_max,
+                c.commit_total_us / 1000.0,
+                static_cast<double>(c.miss_sum) / tc, c.miss_max, (long long) c.miss_sum,
+                static_cast<double>(c.tile_prior_union_sum) / tc, c.tile_prior_union_max,
+                static_cast<double>(c.tile_total_union_sum) / tc, c.tile_total_union_max,
+                static_cast<double>(c.sub8_total_union_sum) / s8c, c.sub8_total_union_max,
+                static_cast<double>(c.sub8_prior_union_sum) / s8c, c.sub8_prior_union_max,
+                static_cast<double>(c.sub16_total_union_sum) / s16c, c.sub16_total_union_max,
+                static_cast<double>(c.super128_prior_union_sum) / p128c, c.super128_prior_union_max,
+                static_cast<double>(c.super256_prior_union_sum) / p256c, c.super256_prior_union_max,
+                static_cast<double>(c.chunk_prior_union_sum) / clc, c.chunk_prior_union_max,
+                static_cast<double>(c.chunk_total_union_sum) / clc, c.chunk_total_union_max);
+            out += buf;
+        }
+        out += "]}";
+
+        const char* out_path = std::getenv("OASISKV_QSA_PROFILE_OUT");
+        if (out_path && out_path[0] != '\0') {
+            FILE* f = std::fopen(out_path, "w");
+            if (f) {
+                std::fwrite(out.data(), 1, out.size(), f);
+                std::fputc('\n', f);
+                std::fclose(f);
+            }
+        }
+        std::fprintf(stderr, "OASISKV_QSA_PROFILE_JSON: %s\n", out.c_str());
+        std::fflush(stderr);
+    }
+};
+
+std::mutex OasisQsaMultiSlotPool::QsaProfiler::g_mu;
+OasisQsaMultiSlotPool::QsaProfiler* OasisQsaMultiSlotPool::QsaProfiler::g_active = nullptr;
+
+bool OasisQsaMultiSlotPool::profile_env_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("OASISKV_QSA_PROFILE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
+void OasisQsaMultiSlotPool::profile_record_fa(
+    double elapsed_us,
+    int64_t q_ne1,
+    int64_t kv_cols,
+    int64_t ne3,
+    bool has_kv_rows,
+    int32_t n_kv_max
+) noexcept {
+    if (!profile_env_enabled()) return;
+    std::lock_guard<std::mutex> lk(QsaProfiler::g_mu);
+    QsaProfiler* p = QsaProfiler::g_active;
+    if (!p) return;
+    if (p->in_prefill && p->cur_start_pos >= 0) {
+        auto& c = p->chunks[p->cur_start_pos];
+        c.fa_calls      += 1;
+        c.fa_total_us   += elapsed_us;
+        c.fa_q_ne1       = q_ne1;
+        c.fa_kv_cols     = kv_cols;
+        c.fa_ne3         = ne3;
+        c.fa_has_kv_rows = has_kv_rows ? 1 : 0;
+        c.fa_n_kv_max    = n_kv_max;
+    } else {
+        p->dec_fa_calls    += 1;
+        p->dec_fa_total_us += elapsed_us;
+        p->dec_fa_kv_cols   = kv_cols;
+    }
+}
+
+// ============================================================================
 // OasisQsaMultiSlotPool Host Implementation
 // ============================================================================
 
@@ -14618,14 +15939,29 @@ OasisGgmlStatus OasisQsaMultiSlotPool::init(const OasisQsaConfig& cfg, int32_t n
         return OasisGgmlStatus::INVALID_ARGUMENT;
     }
     use_uva_ = true;
-    cc_major_ = 0;
+    sm_count_ = 0;
+    {
+        int sm = 0;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, cfg_.device_id) == cudaSuccess && sm > 0) {
+            sm_count_ = sm;
+        } else {
+            sm_count_ = 32;  // conservative fallback: only sizes the grid-stride miss-fill launches
+        }
+    }
+    cc_major_       = 0;
+    cc_minor_       = 0;
+    wmma_binary_cc_ = 0;
 #if !OASIS_HIP
     int32_t dev_cc = 0;
+    int32_t dev_cc_min = 0;
     if (cudaDeviceGetAttribute(&dev_cc, cudaDevAttrComputeCapabilityMajor, cfg_.device_id) == cudaSuccess) {
+        (void) cudaDeviceGetAttribute(&dev_cc_min, cudaDevAttrComputeCapabilityMinor, cfg_.device_id);
         cudaFuncAttributes attr{};
         if (cudaFuncGetAttributes(&attr, qsa_score_pools_tile_wmma_kernel) == cudaSuccess &&
             (attr.binaryVersion >= 70 || attr.ptxVersion >= 70)) {
-            cc_major_ = dev_cc;
+            cc_major_       = dev_cc;
+            cc_minor_       = dev_cc_min;
+            wmma_binary_cc_ = std::max(attr.binaryVersion, attr.ptxVersion);
         }
     }
 #endif
@@ -14695,6 +16031,11 @@ OasisGgmlStatus OasisQsaMultiSlotPool::init(const OasisQsaConfig& cfg, int32_t n
 
     err = cudaStreamSynchronize(nullptr);
     if (err != cudaSuccess) { destroy(); return set_cuda_error(err, "cudaStreamSynchronize(qsa init)"); }
+
+    if (profile_env_enabled()) {
+        profiler_ = new QsaProfiler();
+        profiler_->init(cfg_.max_pools(), cfg_.n_top_pool(), cfg_.kpool);
+    }
     return OasisGgmlStatus::OK;
 }
 
@@ -14897,10 +16238,27 @@ void OasisQsaMultiSlotPool::free_slot(int32_t slot_id) {
 }
 
 void OasisQsaMultiSlotPool::destroy() {
-    if (!initialized_ && stacked_hot_k_.empty() && slots_.empty() && d_wht_signs_ == nullptr) {
+    if (!initialized_ && stacked_hot_k_.empty() && slots_.empty() && d_wht_signs_ == nullptr && profiler_ == nullptr) {
         return;
     }
     ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (profiler_) {
+        (void) cudaDeviceSynchronize();
+        uint64_t tot_hits = 0, tot_misses = 0;
+        for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+            if (!slots_[static_cast<size_t>(s)].allocated) continue;
+            for (int32_t l = 0; l < cfg_.n_full_layers; ++l) {
+                tot_hits   += cumulative_hits(s, l);
+                tot_misses += cumulative_misses(s, l);
+            }
+        }
+        profiler_->pf_p_cap = pf_p_cap_;
+        profiler_->dump_json(tot_hits, tot_misses);
+        profiler_->teardown();
+        delete profiler_;
+        profiler_ = nullptr;
+    }
+    initialized_ = false;
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         free_slot(s);
     }
@@ -16011,6 +17369,18 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_pool_io_scratch(
     return OasisGgmlStatus::OK;
 }
 
+bool OasisQsaMultiSlotPool::supports_qsa_kv_rows() const noexcept {
+#if !OASIS_HIP
+    static const bool env_allow = []() {
+        const char* v = std::getenv("OASISKV_QSA_KV_ROWS");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return env_allow && wmma_binary_cc_ >= 75 && (cc_major_ > 7 || (cc_major_ == 7 && cc_minor_ >= 5));
+#else
+    return false;
+#endif
+}
+
 OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
     int32_t n_tokens,
     int32_t q_tile,
@@ -16025,7 +17395,10 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
     }
 
     const int32_t p_cap  = cfg_.prefill_cache_pages();
-    const int32_t mask_q = std::max<int32_t>(q_tile, 128);
+    // Right-sized mask rows == caller's q_tile (saves ~12.5 MiB when q_tile = 32), while
+    // chunk-wide batched scoring/top-k scratch stays >= 128 rows for full SM/CU saturation.
+    const int32_t mask_q = q_tile;
+    const int32_t work_q = std::max<int32_t>(q_tile, 128);
     const int32_t raw_kv = p_cap * cfg_.kpool + cfg_.kpool + n_tokens;
     // Guarantee >= 32,832 when p_cap >= 8192, kpool == 4 so fattn-mma-f16 use_sparse triggers automatically!
     const int32_t kv_len = ((raw_kv + 255) / 256) * 256;
@@ -16037,7 +17410,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
     }
 
     if (!prefill_k_ || !d_pf_scores_scratch_ || n_tokens > prefill_cap_tokens_ || mask_q > prefill_cap_q_tile_ ||
-        mask_q > pf_work_q_cap_ || kv_len > prefill_cap_kv_len_ || p_cap > pf_p_cap_) {
+        work_q > pf_work_q_cap_ || kv_len > prefill_cap_kv_len_ || p_cap > pf_p_cap_) {
         release_prefill_scratch(nullptr);
         ScopedCudaDevice dev_guard(cfg_.device_id);
         if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa prefill_scratch)");
@@ -16050,8 +17423,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
         if (cudaMalloc(&prefill_k_, kv_bytes) != cudaSuccess ||
             cudaMalloc(&prefill_v_, kv_bytes) != cudaSuccess ||
             cudaMalloc(&prefill_mask_, mask_bytes) != cudaSuccess ||
-            cudaMalloc(&d_pf_scores_scratch_, static_cast<size_t>(mask_q) * mp * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&d_pf_topk_scratch_,   static_cast<size_t>(mask_q) * ntp * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_scores_scratch_, static_cast<size_t>(work_q) * mp * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_pf_topk_scratch_,   static_cast<size_t>(work_q) * ntp * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_chunk_topk_,     static_cast<size_t>(n_tokens) * ntp * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_pool_last_tile_, mp * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_pool_use_cnt_,   mp * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_slot_last_tile_, static_cast<size_t>(p_cap) * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_slot_use_cnt_,   static_cast<size_t>(p_cap) * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_slot_to_pool_, static_cast<size_t>(p_cap) * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_pool_to_slot_, mp * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&d_pf_pool_gen_,     mp * sizeof(uint32_t)) != cudaSuccess ||
@@ -16081,7 +17459,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
         prefill_cap_kv_len_ = kv_len;
         prefill_cap_tokens_ = n_tokens;
         prefill_cap_q_tile_ = mask_q;
-        pf_work_q_cap_      = mask_q;
+        pf_work_q_cap_      = work_q;
         pf_p_cap_           = p_cap;
     }
 
@@ -16095,15 +17473,87 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_scratch(
     return OasisGgmlStatus::OK;
 }
 
+OasisGgmlStatus OasisQsaMultiSlotPool::ensure_prefill_kv_rows(
+    int32_t q_tile,
+    void** out_kv_rows,
+    size_t* out_kv_rows_bytes,
+    int32_t* out_kv_rows_cols
+) {
+    if (!initialized_) return OasisGgmlStatus::NOT_INITIALIZED;
+    if (q_tile < 1) {
+        last_error_ = "OasisQsaMultiSlotPool::ensure_prefill_kv_rows: invalid q_tile";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    const int32_t req_qt     = std::max<int32_t>(q_tile, 1);
+    const int32_t req_slices = std::max<int32_t>(1, (req_qt + 7) / 8);
+    const int32_t raw_cols   = 8 * cfg_.n_top_pool() * cfg_.kpool + 8 + cfg_.kpool;
+    const int32_t req_cols   = ((raw_cols + 255) / 256) * 256;
+
+    if (!d_pf_kv_rows_ || req_slices > pf_kv_rows_slices_ || req_cols > pf_kv_rows_cols_) {
+        ScopedCudaDevice dev_guard(cfg_.device_id);
+        if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa prefill_kv_rows)");
+        if (d_pf_kv_rows_)    { (void) cudaFree(d_pf_kv_rows_);    d_pf_kv_rows_    = nullptr; }
+        if (d_pf_slice_gen_)  { (void) cudaFree(d_pf_slice_gen_);  d_pf_slice_gen_  = nullptr; }
+        if (d_pf_slice_u_)    { (void) cudaFree(d_pf_slice_u_);    d_pf_slice_u_    = nullptr; }
+        if (d_pf_slice_meta_) { (void) cudaFree(d_pf_slice_meta_); d_pf_slice_meta_ = nullptr; }
+        pf_kv_rows_bytes_ = 0;
+        pf_kv_rows_cols_ = pf_kv_rows_slices_ = 0;
+        pf_slice_gen_cur_ = 0u;
+
+        const size_t kv_rows_bytes = static_cast<size_t>(req_slices) * static_cast<size_t>(req_cols) * sizeof(int32_t);
+        const size_t mp            = static_cast<size_t>(cfg_.max_pools());
+        const size_t slice_map_sz  = static_cast<size_t>(req_slices) * mp;
+
+        if (cudaMalloc(&d_pf_kv_rows_, kv_rows_bytes) != cudaSuccess ||
+            cudaMalloc(&d_pf_slice_gen_, slice_map_sz * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_slice_u_,   slice_map_sz * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_pf_slice_meta_, static_cast<size_t>(req_slices) * 2u * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemset(d_pf_slice_gen_, 0, slice_map_sz * sizeof(uint32_t)) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            cudaError_t err = cudaGetLastError();
+            if (d_pf_kv_rows_)    { (void) cudaFree(d_pf_kv_rows_);    d_pf_kv_rows_    = nullptr; }
+            if (d_pf_slice_gen_)  { (void) cudaFree(d_pf_slice_gen_);  d_pf_slice_gen_  = nullptr; }
+            if (d_pf_slice_u_)    { (void) cudaFree(d_pf_slice_u_);    d_pf_slice_u_    = nullptr; }
+            if (d_pf_slice_meta_) { (void) cudaFree(d_pf_slice_meta_); d_pf_slice_meta_ = nullptr; }
+            return set_cuda_error(err, "cudaMalloc(qsa prefill_kv_rows)");
+        }
+        pf_kv_rows_bytes_  = kv_rows_bytes;
+        pf_kv_rows_cols_   = req_cols;
+        pf_kv_rows_slices_ = req_slices;
+        pf_slice_gen_cur_  = 0u;
+    }
+
+    if (out_kv_rows)       *out_kv_rows       = d_pf_kv_rows_;
+    if (out_kv_rows_bytes) *out_kv_rows_bytes = pf_kv_rows_bytes_;
+    if (out_kv_rows_cols)  *out_kv_rows_cols  = pf_kv_rows_cols_;
+    return OasisGgmlStatus::OK;
+}
+
 void OasisQsaMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
-    if (!prefill_k_ && !d_pf_slot_to_pool_ && !d_pf_scores_scratch_) return;
+    if (!prefill_k_ && !d_pf_slot_to_pool_ && !d_pf_scores_scratch_ && !d_pf_kv_rows_) return;
     ScopedCudaDevice dev_guard(cfg_.device_id);
-    if (stream) (void) cudaStreamSynchronize(stream);
+    // In-flight prefill tiles / the final-chunk CLOCK warm copy may still read this scratch: fence
+    // explicitly instead of relying on cudaFree's implicit synchronization (never called during capture:
+    // decode/verify graphs do not reference prefill scratch).
+    const cudaError_t sync_err = stream ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+    if (initialized_ && sync_err != cudaSuccess) {
+        (void) set_cuda_error(sync_err, "qsa release_prefill_scratch sync");
+        return;
+    }
     if (prefill_k_)           { (void) cudaFree(prefill_k_);           prefill_k_           = nullptr; }
     if (prefill_v_)           { (void) cudaFree(prefill_v_);           prefill_v_           = nullptr; }
     if (prefill_mask_)        { (void) cudaFree(prefill_mask_);        prefill_mask_        = nullptr; }
     if (d_pf_scores_scratch_) { (void) cudaFree(d_pf_scores_scratch_); d_pf_scores_scratch_ = nullptr; }
     if (d_pf_topk_scratch_)   { (void) cudaFree(d_pf_topk_scratch_);   d_pf_topk_scratch_   = nullptr; }
+    if (d_pf_chunk_topk_)     { (void) cudaFree(d_pf_chunk_topk_);     d_pf_chunk_topk_     = nullptr; }
+    if (d_pf_pool_last_tile_) { (void) cudaFree(d_pf_pool_last_tile_); d_pf_pool_last_tile_ = nullptr; }
+    if (d_pf_pool_use_cnt_)   { (void) cudaFree(d_pf_pool_use_cnt_);   d_pf_pool_use_cnt_   = nullptr; }
+    if (d_pf_slot_last_tile_) { (void) cudaFree(d_pf_slot_last_tile_); d_pf_slot_last_tile_ = nullptr; }
+    if (d_pf_slot_use_cnt_)   { (void) cudaFree(d_pf_slot_use_cnt_);   d_pf_slot_use_cnt_   = nullptr; }
+    if (d_pf_kv_rows_)        { (void) cudaFree(d_pf_kv_rows_);        d_pf_kv_rows_        = nullptr; }
+    if (d_pf_slice_gen_)      { (void) cudaFree(d_pf_slice_gen_);      d_pf_slice_gen_      = nullptr; }
+    if (d_pf_slice_u_)        { (void) cudaFree(d_pf_slice_u_);        d_pf_slice_u_        = nullptr; }
+    if (d_pf_slice_meta_)     { (void) cudaFree(d_pf_slice_meta_);     d_pf_slice_meta_     = nullptr; }
     if (d_pf_slot_to_pool_)   { (void) cudaFree(d_pf_slot_to_pool_);   d_pf_slot_to_pool_   = nullptr; }
     if (d_pf_pool_to_slot_)   { (void) cudaFree(d_pf_pool_to_slot_);   d_pf_pool_to_slot_   = nullptr; }
     if (d_pf_pool_gen_)       { (void) cudaFree(d_pf_pool_gen_);       d_pf_pool_gen_       = nullptr; }
@@ -16113,8 +17563,13 @@ void OasisQsaMultiSlotPool::release_prefill_scratch(cudaStream_t stream) {
     if (d_pf_cur_epoch_)      { (void) cudaFree(d_pf_cur_epoch_);      d_pf_cur_epoch_      = nullptr; }
     if (d_pf_gen_)            { (void) cudaFree(d_pf_gen_);            d_pf_gen_            = nullptr; }
     if (d_pf_last_topk_)      { (void) cudaFree(d_pf_last_topk_);      d_pf_last_topk_      = nullptr; }
-    prefill_kv_bytes_ = prefill_mask_bytes_ = 0;
+    prefill_kv_bytes_ = prefill_mask_bytes_ = pf_kv_rows_bytes_ = 0;
     prefill_cap_kv_len_ = prefill_cap_tokens_ = prefill_cap_q_tile_ = pf_work_q_cap_ = pf_p_cap_ = 0;
+    pf_kv_rows_cols_ = pf_kv_rows_slices_ = 0;
+    pf_slice_gen_cur_ = 0u;
+    pf_cur_epoch_host_ = 0u;
+    pf_chunk_topk_valid_ = false;
+    pf_chunk_q_tile_ = 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -16253,6 +17708,12 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
     (void) cudaStreamIsCapturing(main_stream, &cap_status);
     const bool active_capture = (cap_status == cudaStreamCaptureStatusActive);
 
+    const bool do_prof = (profiler_ != nullptr && profiler_->events_ok && !active_capture);
+    if (profiler_) {
+        profiler_->in_prefill = false;
+        profiler_->dec_calls += b_dec;
+    }
+
     for (int32_t b = 0; b < b_dec; ++b) {
         const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
         if (!is_graph) {
@@ -16271,11 +17732,14 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
             return OasisGgmlStatus::OUT_OF_RANGE;
         }
 
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[0], main_stream);
+
         // 1. Scatter newly completed pooled key (if any) into d_idx_pooled
         qsa_scatter_pooled_keys_kernel<<<1, static_cast<unsigned int>(threads_d), 0, main_stream>>>(
             pooled_new_dev, d_new_ids, reinterpret_cast<__half*>(st.d_idx_pooled),
             b, 1, MP, cfg_.head_dim_idx
         );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[1], main_stream);
 
         // 2. Append K/V token into GPU recent-tail ring & pinned host UVA archive, advance d_seq_len += 1 & d_ring_lo
         dispatch_qsa_append_kv(
@@ -16284,6 +17748,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
             d_wht_signs_, st.d_seq_len, st.d_ring_lo, eager_pos, is_graph, true, b, 1, main_stream
         );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[2], main_stream);
 
         // 3. Causal lightning-indexer score (grid-stride, fixed 256 CTAs for A100/H100 SM saturation!)
         qsa_score_pools_vec_kernel<<<dim3(256u, 1u), 256, 0, main_stream>>>(
@@ -16291,12 +17756,14 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
             d_scores_scratch_, st.d_seq_len, eager_pos + 1,
             b, 1, cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP, true
         );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[3], main_stream);
 
         // 4. Exact 3-pass radix Top-K
         qsa_radix_topk_kernel<<<1, 512, 0, main_stream>>>(
             d_scores_scratch_, d_topk_scratch_,
             st.d_seq_len, eager_pos, 1, cfg_.kpool, MP, cfg_.n_top_pool(), true
         );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[4], main_stream);
 
         // 5. CLOCK hit/miss planner
         qsa_clock_plan_decode_kernel<<<1, 512, 0, main_stream>>>(
@@ -16306,6 +17773,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
             d_miss_pools_, d_miss_slots_, d_miss_count_,
             cfg_.n_top_pool(), WP, MP
         );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[5], main_stream);
 
         // 6. Miss-only fill into CLOCK hot slab (from GPU ring iff in [d_ring_lo, d_seq_len), else host UVA)
         dispatch_qsa_fill_miss(
@@ -16313,8 +17781,9 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
             st.d_seq_len, st.d_ring_lo, eager_pos + 1,
             st.d_kv_tail_ring_k, st.d_kv_tail_ring_v,
             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
-            d_wht_signs_, st.hot_k, st.hot_v, 64, N_hot, main_stream
+            d_wht_signs_, st.hot_k, st.hot_v, cfg_.n_top_pool(), sm_count_, N_hot, main_stream
         );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[6], main_stream);
 
         // 7. Open-tail copy + compact FP16 mask write
         if (cfg_.kv_dtype == OasisGgmlDType::BF16) {
@@ -16338,6 +17807,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
                 cfg_.n_head_kv, N_hot, WP, cfg_.head_dim, cfg_.kpool, cfg_.n_top_pool(), MP, R_raw
             );
         }
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[7], main_stream);
 
         // Optional gather for non-contiguous multi-slot decode
         if (gather_k && gather_v && gather_mask) {
@@ -16347,6 +17817,24 @@ OasisGgmlStatus OasisQsaMultiSlotPool::decode_prepare_f32(
                                    st.hot_v, kv_slice_bytes, cudaMemcpyDeviceToDevice, main_stream);
             (void) cudaMemcpyAsync(static_cast<uint8_t*>(gather_mask) + static_cast<size_t>(b) * mask_slice_bytes,
                                    st.hot_mask, mask_slice_bytes, cudaMemcpyDeviceToDevice, main_stream);
+        }
+        if (do_prof) {
+            (void) cudaEventRecord(profiler_->ev[8], main_stream);
+            int32_t mc = 0;
+            (void) cudaMemcpyAsync(&mc, d_miss_count_, sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream);
+            (void) cudaStreamSynchronize(main_stream);
+            profiler_->dec_timed_calls  += 1;
+            profiler_->dec_scatter_us   += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[1]);
+            profiler_->dec_append_kv_us += QsaProfiler::elapsed_us(profiler_->ev[1], profiler_->ev[2]);
+            profiler_->dec_score_us     += QsaProfiler::elapsed_us(profiler_->ev[2], profiler_->ev[3]);
+            profiler_->dec_topk_us      += QsaProfiler::elapsed_us(profiler_->ev[3], profiler_->ev[4]);
+            profiler_->dec_plan_us      += QsaProfiler::elapsed_us(profiler_->ev[4], profiler_->ev[5]);
+            profiler_->dec_fill_miss_us += QsaProfiler::elapsed_us(profiler_->ev[5], profiler_->ev[6]);
+            profiler_->dec_tail_mask_us += QsaProfiler::elapsed_us(profiler_->ev[6], profiler_->ev[7]);
+            profiler_->dec_gather_us    += QsaProfiler::elapsed_us(profiler_->ev[7], profiler_->ev[8]);
+            profiler_->dec_total_us     += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[8]);
+            profiler_->dec_miss_sum     += mc;
+            if (mc > profiler_->dec_miss_max) profiler_->dec_miss_max = mc;
         }
 
         if (is_graph) {
@@ -16495,7 +17983,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::verify_prepare_f32(
             st.d_seq_len, st.d_ring_lo, eager_pos + k_per_seq,
             st.d_kv_tail_ring_k, st.d_kv_tail_ring_v,
             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
-            d_wht_signs_, st.hot_k, st.hot_v, 64, cfg_.hot_kv_len(), main_stream
+            d_wht_signs_, st.hot_k, st.hot_v, cfg_.n_top_pool(), sm_count_, cfg_.hot_kv_len(), main_stream
         );
 
         // 7. Assemble exact deduplicated union into verify_k/v (hits from CLOCK, overflow misses from ring/host)
@@ -16503,7 +17991,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::verify_prepare_f32(
             cfg_, u_pools_b, u_cnt_b, st.d_pool_to_slot, st.d_slot_to_pool,
             st.hot_k, st.hot_v, st.d_kv_tail_ring_k, st.d_kv_tail_ring_v,
             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
-            d_wht_signs_, st.d_seq_len, st.d_ring_lo, vk_b, vv_b, verify_kv_len, main_stream
+            d_wht_signs_, st.d_seq_len, st.d_ring_lo, vk_b, vv_b, verify_kv_len, V_pages, sm_count_, main_stream
         );
 
         // 8. Copy boundary + K new tokens and build exact causal FP16 verify mask
@@ -16569,7 +18057,9 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_setup_f32(
     const float* v_cur_dev,
     void* dst_k_dev,
     void* dst_v_dev,
-    cudaStream_t main_stream
+    cudaStream_t main_stream,
+    const float* q_idx_chunk_dev,
+    int32_t q_tile_hint
 ) {
     OasisGgmlStatus vs = validate_slot(slot_id);
     if (vs != OasisGgmlStatus::OK) return vs;
@@ -16605,18 +18095,28 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_setup_f32(
     int32_t* d_new_ids = d_layer_new_pool_ids_[static_cast<size_t>(layer)];
     const int32_t threads_d = std::max<int32_t>(64, std::min<int32_t>(256, cfg_.head_dim_idx));
 
+    const bool do_prof = (profiler_ != nullptr && profiler_->events_ok);
+    if (do_prof) {
+        profiler_->begin_chunk_layer(start_pos, layer);
+        (void) cudaEventRecord(profiler_->ev[0], main_stream);
+    }
+
     // 1. Scatter newly completed pooled keys into d_idx_pooled
     qsa_scatter_pooled_keys_kernel<<<static_cast<unsigned int>(n_new_cap), static_cast<unsigned int>(threads_d), 0, main_stream>>>(
         pooled_new_dev, d_new_ids, reinterpret_cast<__half*>(st.d_idx_pooled),
         0, n_new_cap, MP, cfg_.head_dim_idx
     );
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[1], main_stream);
 
     // 2. Reset 1-layer stateful prefill page cache
+    pf_cur_epoch_host_ = 0u;
     qsa_prefill_cache_reset_kernel<<<1, 256, 0, main_stream>>>(
         d_pf_slot_to_pool_, d_pf_slot_ref_, d_pf_slot_epoch_,
+        d_pf_slot_last_tile_, d_pf_slot_use_cnt_,
         d_pf_clock_hand_, d_pf_cur_epoch_, d_pf_gen_, d_pf_pool_gen_,
         pf_p_cap_, MP, direct_map
     );
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[2], main_stream);
 
     // 3. Copy 0..(kpool-1) prior boundary tokens + current chunk K/V into [base_chunk - bnd_tail .. base_chunk + n_tokens - 1]
     //    Pass live device d_seq_len & d_ring_lo so boundary reads after captured decode hit exact FP16/BF16 ring!
@@ -16628,6 +18128,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_setup_f32(
         start_pos, n_tokens, base_chunk, prefill_kv_len,
         st.d_seq_len, st.d_ring_lo, main_stream
     );
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[3], main_stream);
 
     // 4. Archive current chunk into pinned host INT8/WHT-INT4 & last min(n_tokens, R_raw) into GPU ring
     //    (does NOT advance d_seq_len yet — prefill_commit advances d_seq_len & d_ring_lo after attention!)
@@ -16637,6 +18138,129 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_setup_f32(
         st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
         d_wht_signs_, nullptr, nullptr, start_pos, false, false, 0, n_tokens, main_stream
     );
+    if (do_prof) {
+        (void) cudaEventRecord(profiler_->ev[4], main_stream);
+        (void) cudaEventSynchronize(profiler_->ev[4]);
+        auto& cs = profiler_->chunks[start_pos];
+        cs.start_pos      = start_pos;
+        cs.n_tokens       = n_tokens;
+        cs.prefill_kv_len = prefill_kv_len;
+        cs.direct_map     = direct_map ? 1 : 0;
+        cs.setup_calls   += 1;
+        cs.setup_scatter_us    += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[1]);
+        cs.setup_reset_us      += QsaProfiler::elapsed_us(profiler_->ev[1], profiler_->ev[2]);
+        cs.setup_copy_chunk_us += QsaProfiler::elapsed_us(profiler_->ev[2], profiler_->ev[3]);
+        cs.setup_archive_us    += QsaProfiler::elapsed_us(profiler_->ev[3], profiler_->ev[4]);
+        cs.setup_total_us      += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[4]);
+    }
+
+    // 5. Phase-1 Chunk-Wide Batched Score + Radix Top-K + Future-Aware Belady Stats!
+    //    Scores & Top-Ks up to pf_work_q_cap_ (128+) queries per launch for L2 reuse & 100% SM saturation,
+    //    then computes exact future last_tile & use_cnt across the chunk to cut CLOCK PCIe thrashing ~2.5x!
+    pf_chunk_topk_valid_ = false;
+    pf_chunk_q_tile_     = 0;
+    if (q_idx_chunk_dev != nullptr && d_pf_chunk_topk_ != nullptr && d_pf_scores_scratch_ != nullptr && pf_work_q_cap_ > 0) {
+        const int32_t ntp = cfg_.n_top_pool();
+        const int32_t eff_qt = (q_tile_hint > 0) ? q_tile_hint : cfg_.prefill_q_tile();
+        double batch_score_us = 0.0, batch_topk_us = 0.0, future_us = 0.0;
+
+        for (int32_t b0 = 0; b0 < n_tokens; b0 += pf_work_q_cap_) {
+            const int32_t bq = std::min<int32_t>(pf_work_q_cap_, n_tokens - b0);
+            const int32_t batch_start_pos = start_pos + b0;
+            const int32_t batch_max_vis   = (batch_start_pos + bq) / cfg_.kpool;
+            const float*  q_batch_dev     = q_idx_chunk_dev + static_cast<int64_t>(b0) * cfg_.n_head_idx * cfg_.head_dim_idx;
+            int32_t*      topk_batch_out  = d_pf_chunk_topk_ + static_cast<int64_t>(b0) * ntp;
+
+            if (do_prof) (void) cudaEventRecord(profiler_->ev[5], main_stream);
+            if (batch_max_vis > ntp) {
+#if !OASIS_HIP
+                if (cc_major_ >= 7 && bq >= 16 && cfg_.head_dim_idx <= 128 && (cfg_.head_dim_idx % 16) == 0) {
+                    const int32_t ld = cfg_.head_dim_idx + 8;
+                    const size_t off_f = (static_cast<size_t>(64 + 32) * ld * sizeof(__half) + 31u) & ~static_cast<size_t>(31u);
+                    const size_t smem  = off_f + static_cast<size_t>(32 * 64 + 8 * 256) * sizeof(float);
+                    const dim3 grid(static_cast<unsigned int>((bq + 31) / 32),
+                                    static_cast<unsigned int>((batch_max_vis + 63) / 64));
+                    qsa_score_pools_tile_wmma_kernel<<<grid, 256, smem, main_stream>>>(
+                        q_batch_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                        d_pf_scores_scratch_, batch_start_pos, bq,
+                        cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
+                    );
+                } else
+#else
+                // HIP: one launch shape for every AMD target; the device pass picks MFMA (CDNA) or the
+                // conflict-free half2 body (RDNA / GCN) per --offload-arch.
+                if (bq >= 16 && cfg_.head_dim_idx <= 128 && (cfg_.head_dim_idx % 16) == 0) {
+                    const size_t smem = static_cast<size_t>(kQsaHipScoreKTile + kQsaHipScoreQTile) *
+                                        (cfg_.head_dim_idx + kQsaHipScoreLdPad) * sizeof(__half);
+                    const dim3 grid(static_cast<unsigned int>((batch_max_vis + kQsaHipScoreKTile - 1) / kQsaHipScoreKTile),
+                                    static_cast<unsigned int>((bq + kQsaHipScoreQTile - 1) / kQsaHipScoreQTile));
+                    qsa_score_pools_tile_mfma_kernel<<<grid, 256, smem, main_stream>>>(
+                        q_batch_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                        d_pf_scores_scratch_, batch_start_pos, bq,
+                        cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
+                    );
+                } else
+#endif
+                if (bq >= 8) {
+                    const dim3 grid(static_cast<unsigned int>((batch_max_vis + 31) / 32),
+                                    static_cast<unsigned int>((bq + 7) / 8));
+                    const size_t smem = static_cast<size_t>(32) * (cfg_.head_dim_idx + 8) * sizeof(__half) +
+                                        static_cast<size_t>(8)  * cfg_.head_dim_idx * sizeof(float);
+                    qsa_score_pools_tile_kernel<<<grid, 256, smem, main_stream>>>(
+                        q_batch_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                        d_pf_scores_scratch_, batch_start_pos, bq,
+                        cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
+                    );
+                } else {
+                    qsa_score_pools_vec_kernel<<<dim3(256u, static_cast<unsigned int>(bq)), 256, 0, main_stream>>>(
+                        q_batch_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                        d_pf_scores_scratch_, nullptr, batch_start_pos + bq,
+                        0, bq, cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP, true
+                    );
+                }
+            }
+            if (do_prof) (void) cudaEventRecord(profiler_->ev[6], main_stream);
+
+            qsa_radix_topk_kernel<<<static_cast<unsigned int>(bq), 512, 0, main_stream>>>(
+                d_pf_scores_scratch_, topk_batch_out,
+                nullptr, batch_start_pos, bq, cfg_.kpool, MP, ntp, true
+            );
+            if (do_prof) {
+                (void) cudaEventRecord(profiler_->ev[7], main_stream);
+                (void) cudaEventSynchronize(profiler_->ev[7]);
+                batch_score_us += QsaProfiler::elapsed_us(profiler_->ev[5], profiler_->ev[6]);
+                batch_topk_us  += QsaProfiler::elapsed_us(profiler_->ev[6], profiler_->ev[7]);
+            }
+        }
+
+        if (!direct_map && prior_pools > 0 && d_pf_pool_last_tile_ != nullptr && d_pf_pool_use_cnt_ != nullptr) {
+            if (do_prof) (void) cudaEventRecord(profiler_->ev[5], main_stream);
+            (void) cudaMemsetAsync(d_pf_pool_last_tile_, 0xFF, static_cast<size_t>(prior_pools) * sizeof(int32_t), main_stream);
+            (void) cudaMemsetAsync(d_pf_pool_use_cnt_,   0,    static_cast<size_t>(prior_pools) * sizeof(uint32_t), main_stream);
+            const int64_t total_entries = static_cast<int64_t>(n_tokens) * ntp;
+            const unsigned int f_grid = static_cast<unsigned int>(std::min<int64_t>(256, (total_entries + 255) / 256));
+            qsa_prefill_future_stats_kernel<<<f_grid, 256, 0, main_stream>>>(
+                d_pf_chunk_topk_, n_tokens, ntp, eff_qt, prior_pools,
+                d_pf_pool_last_tile_, d_pf_pool_use_cnt_
+            );
+            if (do_prof) {
+                (void) cudaEventRecord(profiler_->ev[6], main_stream);
+                (void) cudaEventSynchronize(profiler_->ev[6]);
+                future_us = QsaProfiler::elapsed_us(profiler_->ev[5], profiler_->ev[6]);
+            }
+        }
+
+        if (do_prof) {
+            auto& cs = profiler_->chunks[start_pos];
+            cs.tile_score_us += batch_score_us;
+            cs.tile_topk_us  += batch_topk_us;
+            cs.tile_plan_us  += future_us;
+            cs.tile_total_us += (batch_score_us + batch_topk_us + future_us);
+        }
+
+        pf_chunk_topk_valid_ = true;
+        pf_chunk_q_tile_     = eff_qt;
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return set_cuda_error(err, "qsa prefill_setup kernels");
@@ -16657,7 +18281,11 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
     void* prefill_k_dev,
     void* prefill_v_dev,
     void* dst_mask_dev,
-    cudaStream_t main_stream
+    cudaStream_t main_stream,
+    int32_t* dst_kv_rows_dev,
+    int32_t kv_rows_cols,
+    int32_t tile_idx,
+    bool coalesce_fence
 ) {
     OasisGgmlStatus vs = validate_slot(slot_id);
     if (vs != OasisGgmlStatus::OK) return vs;
@@ -16670,6 +18298,18 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
         !q_idx_tile_dev || !prefill_k_dev || !prefill_v_dev || !dst_mask_dev) {
         last_error_ = "OasisQsaMultiSlotPool::prefill_tile_prepare_f32: invalid arguments or prefill scratch not sized";
         return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (dst_kv_rows_dev != nullptr) {
+        const int32_t raw_kvr_cols = 8 * cfg_.n_top_pool() * cfg_.kpool + 8 + cfg_.kpool;
+        const int32_t min_kvr_cols = ((raw_kvr_cols + 255) / 256) * 256;
+        const size_t need_mask_bytes = static_cast<size_t>(tile_tokens) * static_cast<size_t>(std::max<int32_t>(0, kv_rows_cols)) * sizeof(__half);
+        if (kv_rows_cols < min_kvr_cols || kv_rows_cols > pf_kv_rows_cols_ || kv_rows_cols > prefill_kv_len ||
+            (tile_tokens % 8) != 0 || (tile_tokens / 8) > pf_kv_rows_slices_ ||
+            !d_pf_slice_gen_ || !d_pf_slice_u_ || !d_pf_slice_meta_ ||
+            need_mask_bytes > prefill_mask_bytes_) {
+            last_error_ = "OasisQsaMultiSlotPool::prefill_tile_prepare_f32: compact kv_rows request out of valid capacity bounds";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
     }
 
     const int32_t MP = cfg_.max_pools();
@@ -16694,79 +18334,205 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_tile_prepare_f32(
     SlotState& slot = slots_[static_cast<size_t>(slot_id)];
     LayerSlotState& st = slot.layers[static_cast<size_t>(layer)];
 
-    // 1. Score tile_tokens queries against d_idx_pooled[0..max_vis-1]
-    //    Skip scoring completely when max_vis <= n_top_pool (e.g. chunk 0: all visible pools are selected!)
-    if (max_vis > cfg_.n_top_pool()) {
+    const bool do_prof = (profiler_ != nullptr && profiler_->events_ok);
+    if (do_prof) {
+        profiler_->in_prefill    = true;
+        profiler_->cur_start_pos = start_pos;
+        (void) cudaEventRecord(profiler_->ev[0], main_stream);
+    }
+
+    const bool use_chunk_topk = (pf_chunk_topk_valid_ && d_pf_chunk_topk_ != nullptr);
+    const int32_t* tile_topk = use_chunk_topk
+        ? (d_pf_chunk_topk_ + static_cast<int64_t>(tile_offset) * cfg_.n_top_pool())
+        : d_pf_topk_scratch_;
+
+    // 1-2. Legacy per-tile scoring + Top-K (skipped when precomputed chunk-wide in prefill_setup_f32!)
+    if (!use_chunk_topk) {
+        if (max_vis > cfg_.n_top_pool()) {
 #if !OASIS_HIP
-        if (cc_major_ >= 7 && tile_tokens >= 16 && cfg_.head_dim_idx <= 128 && (cfg_.head_dim_idx % 16) == 0) {
-            const int32_t ld = cfg_.head_dim_idx + 8;
-            const size_t off_f = (static_cast<size_t>(64 + 32) * ld * sizeof(__half) + 31u) & ~static_cast<size_t>(31u);
-            const size_t smem  = off_f + static_cast<size_t>(32 * 64 + 8 * 256) * sizeof(float);
-            const dim3 grid(static_cast<unsigned int>((max_vis + 63) / 64),
-                            static_cast<unsigned int>((tile_tokens + 31) / 32));
-            qsa_score_pools_tile_wmma_kernel<<<grid, 256, smem, main_stream>>>(
-                q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
-                d_pf_scores_scratch_, tile_start_pos, tile_tokens,
-                cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
-            );
-        } else
+            if (cc_major_ >= 7 && tile_tokens >= 16 && cfg_.head_dim_idx <= 128 && (cfg_.head_dim_idx % 16) == 0) {
+                const int32_t ld = cfg_.head_dim_idx + 8;
+                const size_t off_f = (static_cast<size_t>(64 + 32) * ld * sizeof(__half) + 31u) & ~static_cast<size_t>(31u);
+                const size_t smem  = off_f + static_cast<size_t>(32 * 64 + 8 * 256) * sizeof(float);
+                const dim3 grid(static_cast<unsigned int>((tile_tokens + 31) / 32),
+                                static_cast<unsigned int>((max_vis + 63) / 64));
+                qsa_score_pools_tile_wmma_kernel<<<grid, 256, smem, main_stream>>>(
+                    q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                    d_pf_scores_scratch_, tile_start_pos, tile_tokens,
+                    cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
+                );
+            } else
+#else
+            // HIP: one launch shape for every AMD target; the device pass picks MFMA (CDNA) or the
+            // conflict-free half2 body (RDNA / GCN) per --offload-arch.
+            if (tile_tokens >= 16 && cfg_.head_dim_idx <= 128 && (cfg_.head_dim_idx % 16) == 0) {
+                const size_t smem = static_cast<size_t>(kQsaHipScoreKTile + kQsaHipScoreQTile) *
+                                    (cfg_.head_dim_idx + kQsaHipScoreLdPad) * sizeof(__half);
+                const dim3 grid(static_cast<unsigned int>((max_vis + kQsaHipScoreKTile - 1) / kQsaHipScoreKTile),
+                                static_cast<unsigned int>((tile_tokens + kQsaHipScoreQTile - 1) / kQsaHipScoreQTile));
+                qsa_score_pools_tile_mfma_kernel<<<grid, 256, smem, main_stream>>>(
+                    q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                    d_pf_scores_scratch_, tile_start_pos, tile_tokens,
+                    cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
+                );
+            } else
 #endif
-        if (tile_tokens >= 8) {
-            const dim3 grid(static_cast<unsigned int>((max_vis + 31) / 32),
-                            static_cast<unsigned int>((tile_tokens + 7) / 8));
-            const size_t smem = static_cast<size_t>(32) * (cfg_.head_dim_idx + 8) * sizeof(__half) +
-                                static_cast<size_t>(8)  * cfg_.head_dim_idx * sizeof(float);
-            qsa_score_pools_tile_kernel<<<grid, 256, smem, main_stream>>>(
-                q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
-                d_pf_scores_scratch_, tile_start_pos, tile_tokens,
-                cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
-            );
-        } else {
-            qsa_score_pools_vec_kernel<<<dim3(256u, static_cast<unsigned int>(tile_tokens)), 256, 0, main_stream>>>(
-                q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
-                d_pf_scores_scratch_, nullptr, tile_start_pos + tile_tokens,
-                0, tile_tokens, cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP, true
-            );
+            if (tile_tokens >= 8) {
+                const dim3 grid(static_cast<unsigned int>((max_vis + 31) / 32),
+                                static_cast<unsigned int>((tile_tokens + 7) / 8));
+                const size_t smem = static_cast<size_t>(32) * (cfg_.head_dim_idx + 8) * sizeof(__half) +
+                                    static_cast<size_t>(8)  * cfg_.head_dim_idx * sizeof(float);
+                qsa_score_pools_tile_kernel<<<grid, 256, smem, main_stream>>>(
+                    q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                    d_pf_scores_scratch_, tile_start_pos, tile_tokens,
+                    cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP
+                );
+            } else {
+                qsa_score_pools_vec_kernel<<<dim3(256u, static_cast<unsigned int>(tile_tokens)), 256, 0, main_stream>>>(
+                    q_idx_tile_dev, reinterpret_cast<const __half*>(st.d_idx_pooled),
+                    d_pf_scores_scratch_, nullptr, tile_start_pos + tile_tokens,
+                    0, tile_tokens, cfg_.kpool, cfg_.n_head_idx, cfg_.head_dim_idx, MP, true
+                );
+            }
+        }
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[1], main_stream);
+
+        qsa_radix_topk_kernel<<<static_cast<unsigned int>(tile_tokens), 512, 0, main_stream>>>(
+            d_pf_scores_scratch_, d_pf_topk_scratch_,
+            nullptr, tile_start_pos, tile_tokens, cfg_.kpool, MP, cfg_.n_top_pool(), true
+        );
+        if (do_prof) (void) cudaEventRecord(profiler_->ev[2], main_stream);
+    } else {
+        if (do_prof) {
+            (void) cudaEventRecord(profiler_->ev[1], main_stream);
+            (void) cudaEventRecord(profiler_->ev[2], main_stream);
         }
     }
 
-    // 2. Exact 3-pass radix Top-K for all tile_tokens queries
-    qsa_radix_topk_kernel<<<static_cast<unsigned int>(tile_tokens), 512, 0, main_stream>>>(
-        d_pf_scores_scratch_, d_pf_topk_scratch_,
-        nullptr, tile_start_pos, tile_tokens, cfg_.kpool, MP, cfg_.n_top_pool(), true
-    );
-
-    // 3. Plan hits/misses in the 1-layer prefill page cache (direct 1-to-1 up to pf_p_cap_, CLOCK above!)
-    qsa_prefill_tile_plan_kernel<<<1, 512, 0, main_stream>>>(
-        d_pf_topk_scratch_, tile_tokens, cfg_.n_top_pool(), prior_pools, eff_p_cap, MP,
+    // 3. Plan hits/misses in the 1-layer prefill page cache:
+    //    Pass 1 (multi-CTA): hit-pin + unique-miss deduplication (finishes completely in direct_map mode)
+    //    Pass 2 (1 CTA, coalesced): Future-Aware Belady / CLOCK victim eviction + rebind (CLOCK mode only)
+    const int32_t eff_tile_idx = (tile_idx >= 0) ? tile_idx : ((pf_chunk_q_tile_ > 0) ? (tile_offset / pf_chunk_q_tile_) : -1);
+    const bool use_future = (use_chunk_topk && !direct_map && eff_tile_idx >= 0 &&
+                             d_pf_pool_last_tile_ != nullptr && d_pf_pool_use_cnt_ != nullptr);
+    ++pf_cur_epoch_host_;
+    if (pf_cur_epoch_host_ == 0u) pf_cur_epoch_host_ = 1u;
+    (void) cudaMemsetAsync(d_miss_count_, 0, sizeof(int32_t), main_stream);
+    const int32_t total_topk = tile_tokens * cfg_.n_top_pool();
+    const unsigned int p1_grid = (prior_pools > 0)
+        ? static_cast<unsigned int>(std::min<int32_t>(32, std::max<int32_t>(1, (total_topk + 255) / 256)))
+        : 1u;
+    qsa_prefill_plan_pass1_kernel<<<p1_grid, 256, 0, main_stream>>>(
+        tile_topk, tile_tokens, cfg_.n_top_pool(), prior_pools, eff_p_cap,
         d_pf_slot_to_pool_, d_pf_pool_to_slot_, d_pf_pool_gen_,
-        d_pf_slot_ref_, d_pf_slot_epoch_, d_pf_clock_hand_, d_pf_cur_epoch_, d_pf_gen_,
+        d_pf_slot_ref_, d_pf_slot_epoch_, pf_cur_epoch_host_, d_pf_gen_,
         d_miss_pools_, d_miss_slots_, d_miss_count_,
         (is_last_tile && is_final_prefill_chunk) ? d_pf_last_topk_ : nullptr,
         direct_map
     );
+    if (!direct_map && prior_pools > 0) {
+        qsa_prefill_plan_pass2_kernel<<<1, 512, 0, main_stream>>>(
+            eff_p_cap, MP,
+            d_pf_slot_to_pool_, d_pf_pool_to_slot_, d_pf_pool_gen_,
+            d_pf_slot_ref_, d_pf_slot_epoch_,
+            d_pf_slot_last_tile_, d_pf_slot_use_cnt_,
+            d_pf_clock_hand_, pf_cur_epoch_host_, d_pf_gen_,
+            d_miss_pools_, d_miss_slots_, d_miss_count_,
+            use_future ? d_pf_pool_last_tile_ : nullptr,
+            use_future ? d_pf_pool_use_cnt_   : nullptr,
+            use_future ? eff_tile_idx         : -1
+        );
+    }
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[3], main_stream);
 
-    // 4. Fill ONLY misses from host UVA into prefill_k/v (skip ring because prefill_setup already overwrote ring with chunk end)
+    // 4. Fill ONLY misses from host UVA into prefill_k/v (16B vectorized loads, 4*SM grid-stride for PCIe saturation!)
     if (prior_pools > 0) {
         dispatch_qsa_fill_miss(
             cfg_, d_miss_pools_, d_miss_slots_, d_miss_count_,
             nullptr, nullptr, 0, nullptr, nullptr,
             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
-            d_wht_signs_, prefill_k_dev, prefill_v_dev, 128, prefill_kv_len, main_stream
+            d_wht_signs_, prefill_k_dev, prefill_v_dev,
+            static_cast<int32_t>(std::min<int64_t>(eff_p_cap, static_cast<int64_t>(tile_tokens) * cfg_.n_top_pool())),
+            sm_count_, prefill_kv_len, main_stream
         );
     }
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[4], main_stream);
 
-    // 5. Build compact FP16 tile mask [tile_tokens, prefill_kv_len]
-    qsa_prefill_tile_mask_kernel<<<static_cast<unsigned int>(tile_tokens), 256, 0, main_stream>>>(
-        reinterpret_cast<__half*>(dst_mask_dev),
-        d_pf_topk_scratch_, d_pf_pool_to_slot_, d_pf_pool_gen_, d_pf_gen_,
-        start_pos, tile_offset, tile_tokens, prefill_kv_len, base_chunk,
-        cfg_.kpool, cfg_.n_top_pool(), eff_p_cap
-    );
+    // 5. Build either compact per-8-query kv_rows + mask (for ggml_flash_attn_ext_rows) or full FP16 mask
+    const bool use_kv_rows = (dst_kv_rows_dev != nullptr && kv_rows_cols > 0 && (tile_tokens % 8) == 0 &&
+                              d_pf_slice_gen_ != nullptr && d_pf_slice_u_ != nullptr && d_pf_slice_meta_ != nullptr &&
+                              (tile_tokens / 8) <= pf_kv_rows_slices_);
+    if (use_kv_rows) {
+        ++pf_slice_gen_cur_;
+        if (pf_slice_gen_cur_ == 0u || pf_slice_gen_cur_ >= 0xFFFFFFF0u) {
+            (void) cudaMemsetAsync(
+                d_pf_slice_gen_, 0,
+                static_cast<size_t>(pf_kv_rows_slices_) * static_cast<size_t>(MP) * sizeof(uint32_t),
+                main_stream
+            );
+            pf_slice_gen_cur_ = 1u;
+        }
+        const int32_t n_slices = tile_tokens / 8;
+        qsa_prefill_tile_kv_rows_dedup_kernel<<<static_cast<unsigned int>(n_slices), 512, 0, main_stream>>>(
+            dst_kv_rows_dev,
+            d_pf_slice_meta_,
+            tile_topk,
+            d_pf_slice_gen_,
+            d_pf_slice_u_,
+            pf_slice_gen_cur_,
+            d_pf_pool_to_slot_, d_pf_pool_gen_, d_pf_gen_,
+            start_pos, tile_offset, prefill_kv_len, base_chunk,
+            cfg_.kpool, cfg_.n_top_pool(), eff_p_cap, MP, kv_rows_cols
+        );
+        qsa_prefill_tile_kv_rows_mask_kernel<<<static_cast<unsigned int>(tile_tokens), 256, 0, main_stream>>>(
+            dst_kv_rows_dev,
+            reinterpret_cast<__half*>(dst_mask_dev),
+            d_pf_slice_meta_,
+            tile_topk,
+            d_pf_slice_gen_,
+            d_pf_slice_u_,
+            pf_slice_gen_cur_,
+            start_pos, tile_offset, base_chunk,
+            cfg_.kpool, cfg_.n_top_pool(), MP, kv_rows_cols
+        );
+    } else {
+        qsa_prefill_tile_mask_kernel<<<static_cast<unsigned int>(tile_tokens), 256, 0, main_stream>>>(
+            reinterpret_cast<__half*>(dst_mask_dev),
+            tile_topk, d_pf_pool_to_slot_, d_pf_pool_gen_, d_pf_gen_,
+            start_pos, tile_offset, tile_tokens, prefill_kv_len, base_chunk,
+            cfg_.kpool, cfg_.n_top_pool(), eff_p_cap
+        );
+    }
+    if (do_prof) {
+        (void) cudaEventRecord(profiler_->ev[5], main_stream);
+        int32_t mc = 0;
+        (void) cudaMemcpyAsync(&mc, d_miss_count_, sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream);
+        (void) cudaEventSynchronize(profiler_->ev[5]);
+        auto& cs = profiler_->chunks[start_pos];
+        if (tile_offset == 0) cs.q_tile = tile_tokens;
+        cs.tile_calls        += 1;
+        cs.tile_score_us     += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[1]);
+        cs.tile_topk_us      += QsaProfiler::elapsed_us(profiler_->ev[1], profiler_->ev[2]);
+        cs.tile_plan_us      += QsaProfiler::elapsed_us(profiler_->ev[2], profiler_->ev[3]);
+        cs.tile_fill_miss_us += QsaProfiler::elapsed_us(profiler_->ev[3], profiler_->ev[4]);
+        cs.tile_mask_us      += QsaProfiler::elapsed_us(profiler_->ev[4], profiler_->ev[5]);
+        cs.tile_total_us     += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[5]);
+        cs.miss_sum          += mc;
+        if (mc > cs.miss_max) cs.miss_max = mc;
+        profiler_->record_tile_unions(cs, tile_topk, tile_tokens, prior_pools, is_last_tile, main_stream);
+    }
 
     (void) n_tokens;
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return set_cuda_error(err, "qsa prefill_tile_prepare kernels");
+#if OASIS_HIP
+    // Coalesced HIP fence (opted in by the ggml-cuda/hip graph executor, which runs setup -> tiles
+    // -> commit in one graph segment on ctx.stream() and records a post-graph completion fence).
+    // Standalone callers keep coalesce_fence=false so interrupted prefills stay fenced per tile.
+    if (coalesce_fence && !is_last_tile) return OasisGgmlStatus::OK;
+#else
+    (void) coalesce_fence;
+#endif
     return record_slot_main_done(slot_id, main_stream);
 }
 
@@ -16792,6 +18558,9 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_commit_f32(
     LayerSlotState& st = slot.layers[static_cast<size_t>(layer)];
     const int32_t new_len = start_pos + n_tokens;
 
+    const bool do_prof = (profiler_ != nullptr && profiler_->events_ok);
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[0], main_stream);
+
     // 1. Commit d_seq_len and monotonic d_ring_lo
     const int32_t R_raw = OasisQsaConfig::kRecentTailRing;
     qsa_advance_seq_len_kernel<<<1, 1, 0, main_stream>>>(
@@ -16800,6 +18569,7 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_commit_f32(
     st.device_state_dirty = false;
     slot.max_device_seq_len = std::max(slot.max_device_seq_len, new_len);
     slot.ring_lo_bound      = std::max<int32_t>(slot.ring_lo_bound, new_len - R_raw);
+    if (do_prof) (void) cudaEventRecord(profiler_->ev[1], main_stream);
 
     // 2. If final prefill chunk, warm CLOCK hot slab from d_pf_last_topk via pure HBM->HBM copy!
     if (is_final_prefill_chunk && prefill_k_dev && prefill_v_dev && new_len >= cfg_.kpool) {
@@ -16843,9 +18613,19 @@ OasisGgmlStatus OasisQsaMultiSlotPool::prefill_commit_f32(
             );
         }
     }
+    if (do_prof) {
+        (void) cudaEventRecord(profiler_->ev[2], main_stream);
+        (void) cudaEventSynchronize(profiler_->ev[2]);
+        auto& cs = profiler_->chunks[start_pos];
+        cs.commit_calls      += 1;
+        cs.commit_advance_us += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[1]);
+        cs.commit_warm_us    += QsaProfiler::elapsed_us(profiler_->ev[1], profiler_->ev[2]);
+        cs.commit_total_us   += QsaProfiler::elapsed_us(profiler_->ev[0], profiler_->ev[2]);
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return set_cuda_error(err, "qsa prefill_commit kernels");
+    pf_chunk_topk_valid_ = false;
     return record_slot_main_done(slot_id, main_stream);
 }
 

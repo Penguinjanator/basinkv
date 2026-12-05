@@ -1,0 +1,163 @@
+{
+  "suite": "qwen4_mi300x_okq1_v12_paired",
+  "timestamp_utc": "2026-12-05T09:53:03Z",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "host": {
+    "hostname": "basinkv-mi300x-v12-okq1",
+    "nproc": 20,
+    "rocm_version": "HIP version: 7.15.26333-0000000",
+    "gpu_name": "INTEL(R) XEON(R) PLATINUM 8568Y+",
+    "gfx_arch": "gfx942"
+  },
+  "needle": "QUARTZ-8841-SIGMA",
+  "server1_boot": {
+    "ok": true,
+    "boot_s": 2.78,
+    "idle_vram_mib": 24392.1
+  },
+  "cold_prefill": {
+    "ok": true,
+    "wall_ms": 3386.38,
+    "peak_vram_mib": 24704.5,
+    "prompt_n": 15976,
+    "prompt_ms": 2795.47,
+    "prompt_per_second": 5714.97,
+    "predicted_n": 64,
+    "predicted_ms": 585.05,
+    "predicted_per_second": 107.68,
+    "cache_n": 0,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "content": "\nThen summarize the thermal stability trend across the entire log.\nAnswer:\nAnswer: QUARTZ-8841-SIGMA\n\nThermal stability summary: The trend is completely stable with no meaningful variation. Every one of the 183 log entries (LOG 00000",
+    "exact": true
+  },
+  "warm_ram_prefix_hit": {
+    "ok": true,
+    "wall_ms": 445.11,
+    "peak_vram_mib": 24708.8,
+    "prompt_n": 60,
+    "prompt_ms": 114.0,
+    "prompt_per_second": 526.33,
+    "predicted_n": 36,
+    "predicted_ms": 325.57,
+    "predicted_per_second": 107.5,
+    "cache_n": 15972,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "content": " QUARTZ-8841-SIGMA. Ambient drift is +0.02C/hr, which is below 0.05C/hr.\n",
+    "exact": true
+  },
+  "nvme_save": {
+    "wall_ms": 487.18,
+    "file_bytes": 483853876,
+    "file_mib": 461.44,
+    "resp": {
+      "id_slot": 0,
+      "filename": "okq1_qwen4_16k.bin",
+      "n_saved": 16067,
+      "n_written": 483853876,
+      "timings": {
+        "save_ms": 485.991
+      }
+    }
+  },
+  "nvme_restore_same_process": {
+    "ok": true,
+    "wall_ms": 383.27,
+    "peak_vram_mib": 24737.7,
+    "prompt_n": 4,
+    "prompt_ms": 55.31,
+    "prompt_per_second": 72.31,
+    "predicted_n": 36,
+    "predicted_ms": 322.54,
+    "predicted_per_second": 108.51,
+    "cache_n": 16028,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "content": " QUARTZ-8841-SIGMA. Ambient drift is +0.02C/hr, which is below 0.05C/hr.\n",
+    "exact": true,
+    "restore_wall_ms": 515.02,
+    "total_ttft_incl_nvme_ms": 570.33,
+    "total_end_to_end_ms": 898.29,
+    "restore_resp": {
+      "id_slot": 0,
+      "filename": "okq1_qwen4_16k.bin",
+      "n_restored": 16067,
+      "n_read": 483853876,
+      "timings": {
+        "restore_ms": 513.642
+      }
+    }
+  },
+  "server_nvme_auto_boot": {
+    "ok": true,
+    "boot_s": 2.79,
+    "idle_vram_mib": 24392.2
+  },
+  "auto_nvme_cold": {
+    "ok": true,
+    "wall_ms": 3351.31,
+    "peak_vram_mib": 24704.6,
+    "prompt_n": 15976,
+    "prompt_ms": 2759.68,
+    "prompt_per_second": 5789.09,
+    "predicted_n": 64,
+    "predicted_ms": 585.95,
+    "predicted_per_second": 107.52,
+    "cache_n": 0,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "content": "\nThen summarize the thermal stability trend across the entire log.\nAnswer:\nAnswer: QUARTZ-8841-SIGMA\n\nThermal stability summary: The trend is completely stable with no meaningful variation. Every one of the 183 log entries (LOG 00000",
+    "exact": true
+  },
+  "auto_nvme_spill_hit": {
+    "ok": true,
+    "wall_ms": 1007.06,
+    "peak_vram_mib": 24738.3,
+    "prompt_n": 60,
+    "prompt_ms": 101.86,
+    "prompt_per_second": 589.07,
+    "predicted_n": 36,
+    "predicted_ms": 322.15,
+    "predicted_per_second": 108.65,
+    "cache_n": 15972,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "content": " QUARTZ-8841-SIGMA. Ambient drift is +0.02C/hr, which is below 0.05C/hr.\n",
+    "exact": true,
+    "true_ttft_wall_ms": 684.91
+  },
+  "server2_boot": {
+    "ok": true,
+    "boot_s": 3.33,
+    "idle_vram_mib": 24392.0
+  },
+  "nvme_restore_cross_restart": {
+    "ok": true,
+    "wall_ms": 1202.7,
+    "peak_vram_mib": 24425.1,
+    "prompt_n": 4,
+    "prompt_ms": 868.69,
+    "prompt_per_second": 4.6,
+    "predicted_n": 36,
+    "predicted_ms": 328.34,
+    "predicted_per_second": 106.6,
+    "cache_n": 16028,
+    "draft_n": null,
+    "draft_n_accepted": null,
+    "content": " QUARTZ-8841-SIGMA. Ambient drift is +0.02C/hr, which is below 0.05C/hr.\n",
+    "exact": true,
+    "restore_wall_ms": 449.62,
+    "total_ttft_incl_nvme_ms": 1318.31,
+    "total_end_to_end_ms": 1652.32,
+    "restore_resp": {
+      "id_slot": 0,
+      "filename": "okq1_qwen4_16k.bin",
+      "n_restored": 16067,
+      "n_read": 483853876,
+      "timings": {
+        "restore_ms": 448.286
+      }
+    }
+  }
+}

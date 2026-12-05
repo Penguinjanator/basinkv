@@ -1,0 +1,81 @@
+{
+  "suite": "qwen4_mi300x_v12_paired",
+  "timestamp_utc": "2026-12-05T09:51:35Z",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_M",
+  "host": {
+    "hostname": "basinkv-mi300x-v12-okq1",
+    "nproc": 20,
+    "rocm_version": "HIP version: 7.15.26333-0000000",
+    "gpu_name": "INTEL(R) XEON(R) PLATINUM 8568Y+",
+    "gfx_arch": "gfx942"
+  },
+  "arms": {
+    "basinkv_wht4_b2048": {
+      "args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--oasiskv",
+        "--oasiskv-kv-quant",
+        "wht_int4"
+      ],
+      "env": {},
+      "boot": {
+        "ok": true,
+        "boot_s": 3.42,
+        "idle_vram_mib": 24545.8
+      },
+      "probes": {
+        "32k": {
+          "ok": true,
+          "wall_ms": 6085.51,
+          "peak_vram_mib": 24858.2,
+          "prompt_n": 31490,
+          "prompt_ms": 4895.5,
+          "prompt_per_second": 6432.44,
+          "predicted_n": 128,
+          "predicted_ms": 1180.33,
+          "predicted_per_second": 107.6,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": " Primary calibration batch identifier: HELIOS-3210-ALPHA.\n\nThe sensor archive demonstrates exceptional thermal and electrical stability across all 362 logged telemetry samples. The inlet temperature remained consistently at 21.4\u00b0C, while the exhaust stabilized at 34.8\u00b0C, indicating a steady-state thermal load with no drift or anomalies. Coolant flow held constant at 4.12 L/min, and the 12V rail voltage maintained a precise 12.01V throughout the entire sequence. Fan RPM remained steady at 2410, confirming consistent active cooling. All entries",
+          "exact_needle": true
+        },
+        "128k": {
+          "ok": true,
+          "wall_ms": 22728.08,
+          "peak_vram_mib": 25087.9,
+          "prompt_n": 128024,
+          "prompt_ms": 20978.63,
+          "prompt_per_second": 6102.59,
+          "predicted_n": 128,
+          "predicted_ms": 1277.69,
+          "predicted_per_second": 99.4,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: LYRA-1280-GAMMA\n\nThe Rack-B4 thermal sensor telemetry archive demonstrates exceptional thermal stability and power integrity across all recorded samples. Throughout the entire log sequence, the inlet temperature remained consistently at 21.4\u00b0C, while the exhaust temperature held steady at 34.8\u00b0C. This indicates a highly stable thermal environment with no significant drift or anomalous heat generation. Furthermore, the coolant flow was maintained at a constant 4.12L/min, and the 12V rail voltage was perfectly stable at 12.01V, confirming robust power",
+          "exact_needle": true
+        },
+        "256k": {
+          "ok": true,
+          "wall_ms": 50073.18,
+          "peak_vram_mib": 25087.6,
+          "prompt_n": 248011,
+          "prompt_ms": 46991.35,
+          "prompt_per_second": 5277.8,
+          "predicted_n": 128,
+          "predicted_ms": 1407.21,
+          "predicted_per_second": 90.25,
+          "cache_n": 0,
+          "draft_n": null,
+          "draft_n_accepted": null,
+          "content": "\nPrimary calibration batch identifier: VEGA-2560-DELTA.\n\nThe provided sensor archive demonstrates exceptional thermal and electrical stability across the monitored telemetry stream. Throughout the recorded sequence, the Rack-B4 thermal sensor consistently reports an inlet temperature of 21.4\u00b0C and an exhaust temperature of 34.8\u00b0C, indicating a steady-state thermal load without significant drift or transient spikes. The cooling system maintains a constant coolant flow rate of 4.12 L/min, while the 12V power rail remains highly stable at 12.01V. Fan speed is locked at 24",
+          "exact_needle": true
+        }
+      }
+    }
+  }
+}

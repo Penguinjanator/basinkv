@@ -1376,6 +1376,13 @@ public:
         int32_t* out_kv_len,
         int32_t* out_p_cap
     );
+    // Shared 1-layer compact per-8-query kv_rows scratch for ggml_flash_attn_ext_rows (CUDA SM >= 75)
+    OasisGgmlStatus ensure_prefill_kv_rows(
+        int32_t q_tile,
+        void** out_kv_rows,
+        size_t* out_kv_rows_bytes,
+        int32_t* out_kv_rows_cols
+    );
     void release_prefill_scratch(cudaStream_t stream = nullptr);
 
     // Stage 1: Append k_raw + inp_pos to recent-tail ring & host backup, emit raw means & member-0 M-RoPE pos
@@ -1446,7 +1453,9 @@ public:
         const float* v_cur_dev,
         void* dst_k_dev,
         void* dst_v_dev,
-        cudaStream_t main_stream = nullptr
+        cudaStream_t main_stream = nullptr,
+        const float* q_idx_chunk_dev = nullptr,
+        int32_t q_tile_hint = 0
     );
     OasisGgmlStatus prefill_tile_prepare_f32(
         int32_t slot_id,
@@ -1462,7 +1471,11 @@ public:
         void* prefill_k_dev,
         void* prefill_v_dev,
         void* dst_mask_dev,
-        cudaStream_t main_stream = nullptr
+        cudaStream_t main_stream = nullptr,
+        int32_t* dst_kv_rows_dev = nullptr,
+        int32_t kv_rows_cols = 0,
+        int32_t tile_idx = -1,
+        bool coalesce_fence = false
     );
     OasisGgmlStatus prefill_commit_f32(
         int32_t slot_id,
@@ -1491,9 +1504,21 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool is_using_uva() const noexcept { return use_uva_; }
+    bool supports_qsa_kv_rows() const noexcept;
     int32_t n_slots() const noexcept { return n_slots_; }
     const OasisQsaConfig& config() const noexcept { return cfg_; }
     const std::string& last_error() const noexcept { return last_error_; }
+
+    // Optional zero-overhead-by-default profiler helpers (active only when OASISKV_QSA_PROFILE=1)
+    static bool profile_env_enabled() noexcept;
+    static void profile_record_fa(
+        double elapsed_us,
+        int64_t q_ne1,
+        int64_t kv_cols,
+        int64_t ne3,
+        bool has_kv_rows,
+        int32_t n_kv_max
+    ) noexcept;
 
     static OasisGgmlMemoryFootprint estimate_memory_footprint(
         const OasisQsaConfig& cfg,
@@ -1501,6 +1526,7 @@ public:
     ) noexcept;
 
 private:
+    struct QsaProfiler;
     struct LayerSlotState {
         // Non-owning slice pointers into stacked_hot_k/v/mask
         void* hot_k    = nullptr;
@@ -1580,8 +1606,11 @@ private:
     void free_slot(int32_t slot_id);
 
     OasisQsaConfig cfg_{};
-    int32_t n_slots_     = 0;
-    int32_t cc_major_    = 0;
+    int32_t n_slots_        = 0;
+    int32_t cc_major_       = 0;
+    int32_t cc_minor_       = 0;
+    int32_t wmma_binary_cc_ = 0;  // highest compiled SM version (binaryVersion/ptxVersion) for SM75+ gates
+    int32_t sm_count_       = 0;  // multiprocessor count (sizes grid-stride QSA miss-fill launches)
     bool    initialized_ = false;
     bool    use_uva_     = false;
 
@@ -1657,7 +1686,26 @@ private:
     int32_t   prefill_cap_q_tile_  = 0;
     int32_t   pf_p_cap_            = 0;
 
+    // Two-phase chunk-wide Top-K + future-aware eviction + compact per-8-query kv_rows scratch
+    int32_t*  d_pf_chunk_topk_      = nullptr;  // [prefill_cap_tokens_, n_top_pool]
+    int32_t*  d_pf_pool_last_tile_  = nullptr;  // [max_pools]
+    uint32_t* d_pf_pool_use_cnt_    = nullptr;  // [max_pools]
+    int32_t*  d_pf_slot_last_tile_  = nullptr;  // [pf_p_cap_] contiguous per-slot copy for coalesced eviction
+    uint32_t* d_pf_slot_use_cnt_    = nullptr;  // [pf_p_cap_] contiguous per-slot copy for coalesced eviction
+    uint32_t  pf_cur_epoch_host_    = 0u;
+    bool      pf_chunk_topk_valid_  = false;
+    int32_t   pf_chunk_q_tile_      = 0;
+    int32_t*  d_pf_kv_rows_         = nullptr;  // [pf_kv_rows_slices_, pf_kv_rows_cols_]
+    uint32_t* d_pf_slice_gen_       = nullptr;  // [pf_kv_rows_slices_, max_pools]
+    int32_t*  d_pf_slice_u_         = nullptr;  // [pf_kv_rows_slices_, max_pools]
+    int32_t*  d_pf_slice_meta_      = nullptr;  // [pf_kv_rows_slices_ * 2] (n_pool_toks, u_toks)
+    size_t    pf_kv_rows_bytes_     = 0;
+    int32_t   pf_kv_rows_cols_      = 0;
+    int32_t   pf_kv_rows_slices_    = 0;
+    uint32_t  pf_slice_gen_cur_     = 0;
+
     std::vector<SlotState> slots_;
+    QsaProfiler* profiler_ = nullptr;
     std::string last_error_;
 };
 
