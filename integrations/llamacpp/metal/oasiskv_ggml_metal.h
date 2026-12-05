@@ -32,6 +32,7 @@
 #ifndef OASISKV_GGML_METAL_H
 #define OASISKV_GGML_METAL_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -304,6 +305,7 @@ void debug_fail_nth_dispatch(int32_t n);
 
 struct OasisMetalPoolImpl;
 struct OasisMetalMultiSlotImpl;
+struct OasisMetalQsaMultiSlotImpl;
 
 // ============================================================================
 // OasisMetalPool: one sequence slot across all full-attention layers.
@@ -519,6 +521,217 @@ public:
 
 private:
     std::unique_ptr<OasisMetalMultiSlotImpl> impl_;
+    std::string err_fallback_;
+};
+
+// ============================================================================
+// OasisMetalQsaConfig & OasisMetalQsaMultiSlotPool — Native QSA-Guided BasinKV
+// (Path 2b, API v11) for Apple Silicon Metal
+// ============================================================================
+// Mirrors CUDA `OasisQsaConfig` and `OasisQsaMultiSlotPool` on unified memory:
+//   - Compact contiguous pooled-only indexer cache (`F16 [max_pools, D_idx]`).
+//   - 64-token FP32 raw-key + I32 M-RoPE-pos + FP16 KV recent-tail ring, plus
+//     unified-memory host archive for arbitrary-distance suffix rollback.
+//   - Stateful GPU CLOCK hot slab (`W_pages = max(resident/kpool, 2*n_top_pool)`)
+//     with miss-only INT8 / WHT-INT4 gather and fused causal indexer scoring +
+//     exact 3-pass radix Top-K with deterministic lowest-pool-index tie-breaking.
+//   - Tier-2 Block-Union Sparse Prefill with a shared 1-layer stateful page cache
+//     (direct 1-to-1 up to `P_cap`, parallel 2-sweep CLOCK above).
+//   - Portable `OKQ1` v1 snapshots (80-byte header + IEEE 802.3 CRC32).
+// ============================================================================
+struct OasisMetalQsaConfig {
+    int32_t n_full_layers   = 10;      // QSA attention layers only
+    int32_t n_head_q        = 16;      // Query heads H_q
+    int32_t n_head_kv       = 2;       // KV heads H_kv
+    int32_t head_dim        = 256;     // Attention head dim D (multiple of 32)
+    int32_t max_seq_len     = 262144;  // Maximum logical sequence length (tokens)
+    int32_t kpool           = 4;       // Tokens per QSA pool ([2..16])
+    int32_t n_head_idx      = 4;       // Indexer query heads H_idx ([1..64])
+    int32_t head_dim_idx    = 128;     // Indexer head dim D_idx (multiple of 32 in [32..256])
+    int32_t top_k_tokens    = 2048;    // QSA token budget (divisible by kpool)
+    int32_t n_pos_per_embd  = 4;       // M-RoPE planes (4 for qwen4exp, 1 for 1D RoPE)
+    int32_t resident_tokens = 4096;    // Target CLOCK hot-slab tokens (auto-raised to >= 2*top_k_tokens)
+    OasisMetalHostQuant host_quant = OasisMetalHostQuant::INT8;
+    OasisMetalDType     kv_dtype   = OasisMetalDType::F16;
+    uint64_t            wht_seed   = 2026ULL;
+    int32_t             prefill_p_cap_override = 0;  // 0 = auto (16384 pages); >0 overrides for tests
+    std::string         metallib_path;
+
+    static constexpr int32_t kRecentTailRing = 64;
+
+    int32_t n_top_pool() const noexcept {
+        return (kpool > 0) ? (top_k_tokens / kpool) : 0;
+    }
+    int32_t n_sel_tokens() const noexcept {
+        return (kpool > 0) ? (n_top_pool() * kpool + (kpool - 1)) : 0;
+    }
+    int32_t hot_pages() const noexcept {
+        if (kpool <= 0) return 0;
+        const int32_t min_pages = std::max<int32_t>(512, 2 * n_top_pool());
+        const int32_t req_pages = (resident_tokens > 0) ? ((resident_tokens + kpool - 1) / kpool) : min_pages;
+        return std::max<int32_t>(req_pages, min_pages);
+    }
+    int32_t hot_kv_len() const noexcept {
+        if (kpool <= 0) return 0;
+        const int32_t raw = hot_pages() * kpool + kpool;
+        return ((raw + 31) / 32) * 32;
+    }
+    int32_t max_pools() const noexcept {
+        if (kpool <= 0 || max_seq_len <= 0) return 0;
+        return max_seq_len / kpool;
+    }
+    int32_t host_kv_dim() const noexcept {
+        return (host_quant == OasisMetalHostQuant::WHT_INT4) ? (head_dim / 2) : head_dim;
+    }
+    int64_t hot_slab_elems() const noexcept {
+        return static_cast<int64_t>(n_head_kv) * hot_kv_len() * head_dim;
+    }
+    int64_t hot_slab_bytes() const noexcept {
+        return hot_slab_elems() * 2;
+    }
+    int32_t prefill_q_tile() const noexcept {
+        const int32_t ntp = std::max<int32_t>(1, n_top_pool());
+        const int32_t target_pages = (prefill_p_cap_override > 0) ? prefill_p_cap_override : 16384;
+        int32_t qt = target_pages / ntp;
+        if (qt >= 8) {
+            qt = (qt / 8) * 8;
+        }
+        if (qt < 1) qt = 1;
+        if (qt > 64) qt = 64;
+        return qt;
+    }
+    int32_t prefill_cache_pages() const noexcept {
+        const int32_t target_pages = (prefill_p_cap_override > 0) ? prefill_p_cap_override : 16384;
+        return std::max<int32_t>(target_pages, prefill_q_tile() * n_top_pool());
+    }
+};
+
+class OasisMetalQsaMultiSlotPool {
+public:
+    static constexpr int32_t kMaxSlots        = 256;
+    static constexpr int32_t kMaxVerifyTokens = 32;
+
+    OasisMetalQsaMultiSlotPool();
+    ~OasisMetalQsaMultiSlotPool();
+    OasisMetalQsaMultiSlotPool(const OasisMetalQsaMultiSlotPool&) = delete;
+    OasisMetalQsaMultiSlotPool& operator=(const OasisMetalQsaMultiSlotPool&) = delete;
+    OasisMetalQsaMultiSlotPool(OasisMetalQsaMultiSlotPool&&) = delete;
+    OasisMetalQsaMultiSlotPool& operator=(OasisMetalQsaMultiSlotPool&&) = delete;
+
+    OasisMetalStatus init(const OasisMetalQsaConfig& cfg, int32_t n_slots, void* mtl_device = nullptr);
+    void destroy();
+
+    // Lifecycle & mutations
+    OasisMetalStatus reset_all(void* cmd_buf = nullptr);
+    OasisMetalStatus reset_slot(int32_t slot_id, void* cmd_buf = nullptr);
+    OasisMetalStatus truncate_slot(int32_t slot_id, int32_t new_seq_len, void* cmd_buf = nullptr);
+    OasisMetalStatus truncate_slot_fast(int32_t slot_id, int32_t new_seq_len,
+                                        int32_t expected_old_seq_len = -1, void* cmd_buf = nullptr);
+    OasisMetalStatus truncate_slot_fast_async(int32_t slot_id, int32_t new_seq_len,
+                                              int32_t expected_old_seq_len = -1) {
+        return truncate_slot_fast(slot_id, new_seq_len, expected_old_seq_len, nullptr);
+    }
+    OasisMetalStatus copy_slot(int32_t src_slot, int32_t dst_slot, int32_t max_copy_len = -1,
+                               void* cmd_buf = nullptr);
+
+    // Portable OKQ1 v1 snapshots (80-byte header + IEEE 802.3 CRC32; fail-closed on error)
+    OasisMetalStatus export_slot_state_size(int32_t slot_id, size_t* out_size);
+    OasisMetalStatus export_slot_state_into(int32_t slot_id, uint8_t* out_buf, size_t out_cap, size_t* out_written);
+    OasisMetalStatus export_slot_state(int32_t slot_id, std::vector<uint8_t>& out_bytes);
+    OasisMetalStatus import_slot_state(int32_t slot_id, const uint8_t* data, size_t size);
+
+    // Zero-copy stacked hot-slab view (`ne = [D, hot_kv_len, H_kv, n_slots]`, `mask_ne = [hot_kv_len, 1, 1, n_slots]`)
+    OasisMetalStatus get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* out_view) const;
+    OasisMetalStatus hot_kv_view(int32_t layer, OasisMetalHotKvView* out_view) const {
+        return get_hot_kv_ptrs(layer, out_view);
+    }
+
+    // Shared 1-layer decode gather scratch (for non-contiguous multi-slot decode)
+    OasisMetalStatus ensure_decode_gather(void** out_k, void** out_v, void** out_mask,
+                                          size_t* out_kv_bytes, size_t* out_mask_bytes);
+    OasisMetalStatus ensure_decode_gather_scratch(void** out_k, void** out_v, void** out_mask,
+                                                  size_t* out_kv_bytes, size_t* out_mask_bytes) {
+        return ensure_decode_gather(out_k, out_v, out_mask, out_kv_bytes, out_mask_bytes);
+    }
+
+    // Shared 1-layer verify scratch (`[D, verify_kv_len, H_kv, n_batch_slots]`)
+    OasisMetalStatus ensure_verify_scratch(int32_t n_batch_slots, int32_t verify_tokens_per_seq,
+                                           void** out_k, void** out_v, void** out_mask,
+                                           size_t* out_kv_bytes, size_t* out_mask_bytes,
+                                           int32_t* out_kv_len);
+    void release_verify_scratch();
+
+    // Shared 1-layer scratch for QSA_POOL_RAW_MEAN outputs (`pooled_raw [D_idx, n_new_cap]`, `new_pool_pos [n_planes * n_new_cap]`)
+    OasisMetalStatus ensure_pool_io_scratch(int32_t min_new_cap,
+                                            void** out_pooled_raw, void** out_new_pool_pos,
+                                            size_t* out_raw_bytes, size_t* out_pos_bytes,
+                                            int32_t* out_cap_new);
+
+    // Shared 1-layer Tier-2 block-union sparse prefill page cache + mask
+    OasisMetalStatus ensure_prefill_scratch(int32_t n_tokens, int32_t q_tile,
+                                            void** out_k, void** out_v, void** out_mask,
+                                            size_t* out_kv_bytes, size_t* out_mask_bytes,
+                                            int32_t* out_kv_len, int32_t* out_p_cap);
+    void release_prefill_scratch();
+
+    // Stage 1: Append k_raw + inp_pos to recent-tail ring & host backup, emit raw means & member-0 M-RoPE pos
+    OasisMetalStatus pool_raw_mean_f32(int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+                                       int32_t b_seq, int32_t k_per_seq, int32_t n_new_cap, bool is_graph,
+                                       const float* k_raw_dev, const int32_t* inp_pos_dev,
+                                       float* out_pooled_raw_dev, int32_t* out_new_pool_pos_dev,
+                                       void* cmd_buf = nullptr);
+
+    // Stage 2a: Decode (K=1 per slot) — scatter pooled_new, append KV, causal score + radix Top-K + CLOCK miss-fill + mask
+    OasisMetalStatus decode_prepare_f32(int32_t layer, const int32_t* slot_ids, const int32_t* positions,
+                                        int32_t b_dec, int32_t n_new_cap, bool is_graph,
+                                        const float* pooled_new_dev, const float* q_idx_dev,
+                                        const float* k_cur_dev, const float* v_cur_dev,
+                                        void* gather_k, void* gather_v, void* gather_mask,
+                                        void* cmd_buf = nullptr);
+
+    // Stage 2b: MTP Verify (K=2..32 per slot) — scatter pooled_new, append K KV, score + Top-K + exact union + warm CLOCK + mask
+    OasisMetalStatus verify_prepare_f32(int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+                                        int32_t b_seq, int32_t k_per_seq, int32_t n_new_cap,
+                                        int32_t verify_kv_len, bool causal, bool is_graph,
+                                        const float* pooled_new_dev, const float* q_idx_dev,
+                                        const float* k_cur_dev, const float* v_cur_dev,
+                                        void* dst_k_dev, void* dst_v_dev, void* dst_mask_dev,
+                                        void* cmd_buf = nullptr);
+
+    // Stage 2c: Tier-2 Block-Union Sparse Prefill (single slot, n_tokens >= 1)
+    OasisMetalStatus prefill_setup_f32(int32_t slot_id, int32_t layer, int32_t start_pos, int32_t n_tokens,
+                                       int32_t n_new_cap, int32_t prefill_kv_len,
+                                       const float* pooled_new_dev, const float* k_cur_dev, const float* v_cur_dev,
+                                       void* dst_k_dev, void* dst_v_dev, void* cmd_buf = nullptr);
+    OasisMetalStatus prefill_tile_prepare_f32(int32_t slot_id, int32_t layer, int32_t start_pos, int32_t n_tokens,
+                                              int32_t tile_offset, int32_t tile_tokens, int32_t prefill_kv_len,
+                                              bool is_last_tile, bool is_final_prefill_chunk,
+                                              const float* q_idx_tile_dev, void* prefill_k_dev, void* prefill_v_dev,
+                                              void* dst_mask_dev, void* cmd_buf = nullptr);
+    OasisMetalStatus prefill_commit_f32(int32_t slot_id, int32_t layer, int32_t start_pos, int32_t n_tokens,
+                                        int32_t prefill_kv_len, bool is_final_prefill_chunk,
+                                        const void* prefill_k_dev, const void* prefill_v_dev,
+                                        void* cmd_buf = nullptr);
+
+    OasisMetalStatus synchronize();
+
+    // Inspection / telemetry helpers
+    int32_t logical_seq_len(int32_t slot_id, int32_t layer = 0);
+    uint64_t cumulative_hits(int32_t slot_id, int32_t layer) const;
+    uint64_t cumulative_misses(int32_t slot_id, int32_t layer) const;
+
+    bool is_initialized() const noexcept;
+    bool is_slot_allocated(int32_t slot_id) const noexcept;
+    int32_t allocated_slot_count() const noexcept;
+    int32_t n_slots() const noexcept;
+    const OasisMetalQsaConfig& config() const noexcept;
+    const std::string& last_error() const noexcept;
+
+    static OasisMetalFootprint estimate_memory_footprint(const OasisMetalQsaConfig& cfg, int32_t n_slots) noexcept;
+    static bool validate_config(const OasisMetalQsaConfig& cfg, std::string& err);
+
+private:
+    std::unique_ptr<OasisMetalQsaMultiSlotImpl> impl_;
     std::string err_fallback_;
 };
 

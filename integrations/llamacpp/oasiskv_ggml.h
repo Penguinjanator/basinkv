@@ -1304,6 +1304,31 @@ public:
         cudaStream_t main_stream = nullptr
     );
 
+    // Per-slot OKQ1 v1 prompt-cache snapshot export/import (fail-closed CRC32, portable with Metal)
+    OasisGgmlStatus export_slot_state_size(
+        int32_t slot_id,
+        size_t* out_size,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus export_slot_state_into(
+        int32_t slot_id,
+        uint8_t* out_buf,
+        size_t out_cap,
+        size_t* out_written,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus export_slot_state(
+        int32_t slot_id,
+        std::vector<uint8_t>& out_bytes,
+        cudaStream_t main_stream = nullptr
+    );
+    OasisGgmlStatus import_slot_state(
+        int32_t slot_id,
+        const uint8_t* data,
+        size_t size,
+        cudaStream_t main_stream = nullptr
+    );
+
     // Zero-copy stacked hot-slab view (`ne = [D, hot_kv_len, H_kv, n_slots]`, `mask_ne = [hot_kv_len, 1, 1, n_slots]`)
     OasisGgmlStatus get_hot_kv_ptrs(int32_t layer, OasisGgmlHotKvView* out_view) const;
 
@@ -1527,17 +1552,21 @@ private:
         int32_t* host_idx_raw_pos     = nullptr;  // [max_seq_len, 4]
         int32_t* dev_host_idx_raw_pos = nullptr;
 
-        // Async fast-rollback state (mirrors OasisGgmlPool API v10 multi-stream safety)
-        cudaStream_t mut_stream         = nullptr;
-        cudaEvent_t  mut_done_event     = nullptr;
-        cudaEvent_t  main_done_event    = nullptr;
-        bool         mut_pending        = false;
-        bool         main_done_recorded = false;
-        cudaStream_t mut_joined_stream  = nullptr;
-        bool         mut_joined_valid   = false;
-        bool         len_bound_valid    = true;
-        int32_t      max_device_seq_len = 0;
-        int32_t      ring_lo_bound      = 0;     // conservative host upper bound on d_ring_lo for fast rollback safety
+        // Async fast-rollback state (mirrors OasisGgmlPool API v10 multi-stream safety).
+        // On ROCm/HIP, a 32-event ring avoids re-recording an in-flight event without per-layer host stalls.
+        static constexpr int kMainEventRing = 32;
+        cudaStream_t mut_stream                         = nullptr;
+        cudaEvent_t  mut_done_event                     = nullptr;
+        cudaEvent_t  main_done_events[kMainEventRing]   = {};
+        bool         main_done_recorded[kMainEventRing] = {};
+        int          main_done_head                     = 0;
+        bool         main_done_any                      = false;
+        bool         mut_pending                        = false;
+        cudaStream_t mut_joined_stream                  = nullptr;
+        bool         mut_joined_valid                   = false;
+        bool         len_bound_valid                    = true;
+        int32_t      max_device_seq_len                 = 0;
+        int32_t      ring_lo_bound                      = 0;     // conservative host upper bound on d_ring_lo for fast rollback safety
     };
 
     OasisGgmlStatus set_cuda_error(int cuda_err, const char* context);

@@ -94,7 +94,19 @@ constexpr uint32_t kTpb = 256;
     X(oasis_build_rel_pos) X(oasis_append_partial) X(oasis_prefill_full_blocks)                    \
     X(oasis_prefill_populate) X(oasis_materialize) X(oasis_dequant_prefix_wht4) X(oasis_reseed)    \
     X(oasis_truncate_open) X(oasis_copy_u16) X(oasis_prefill_mask) X(oasis_prefill_rel_pos)        \
-    X(oasis_verify_assemble_kv) X(oasis_verify_mask_relpos)
+    X(oasis_verify_assemble_kv) X(oasis_verify_mask_relpos)                                        \
+    X(oasis_qsa_compute_pool_means) X(oasis_qsa_store_raw_idx) X(oasis_qsa_scatter_pooled_keys)    \
+    X(oasis_qsa_append_kv_int8) X(oasis_qsa_append_kv_wht4) X(oasis_qsa_advance_seq_len)           \
+    X(oasis_qsa_score_pools) X(oasis_qsa_score_pools_tile) X(oasis_qsa_radix_topk)                 \
+    X(oasis_qsa_clock_plan_decode) X(oasis_qsa_fill_miss_int8) X(oasis_qsa_fill_miss_wht4)         \
+    X(oasis_qsa_decode_tail_and_mask) X(oasis_qsa_verify_union_plan)                               \
+    X(oasis_qsa_verify_fill_union_int8) X(oasis_qsa_verify_fill_union_wht4)                        \
+    X(oasis_qsa_verify_tail_and_mask) X(oasis_qsa_prefill_cache_reset)                             \
+    X(oasis_qsa_prefill_copy_chunk_int8) X(oasis_qsa_prefill_copy_chunk_wht4)                      \
+    X(oasis_qsa_prefill_tile_plan) X(oasis_qsa_prefill_tile_mask)                                  \
+    X(oasis_qsa_warm_clock_bind) X(oasis_qsa_warm_clock_from_prefill)                              \
+    X(oasis_qsa_rollback) X(oasis_qsa_restore_open_tail_rings_int8)                                \
+    X(oasis_qsa_restore_open_tail_rings_wht4)
 
 #if defined(OASIS_METAL_EMULATE)
 using EmuFn = void (*)(uint32_t, uint32_t, const OasisKArgs&, void* const*);
@@ -868,6 +880,70 @@ uint64_t okvs1_payload_bytes(const OasisMetalConfig& cfg, int32_t seq_len) noexc
     if (!sphere) per += 2u * H * D * 4u;
     if (rem > 0) per += 2u * H * rem * D * 2u;
     return map_bytes + L * per;
+}
+
+// ---------------------------------------------------------------------------
+// OKQ1 v1 wire format (portable Native QSA Path 2b snapshot, CRC32 protected)
+// ---------------------------------------------------------------------------
+struct Okq1Header {
+    char     magic[8];        // "OKQ1\0\0\0\0"
+    uint32_t version;         // 1
+    int32_t  n_full_layers;
+    int32_t  n_head_kv;
+    int32_t  head_dim;
+    int32_t  kpool;
+    int32_t  head_dim_idx;
+    int32_t  n_pos_per_embd;
+    int32_t  host_quant;      // 0=INT8, 1=WHT_INT4
+    int32_t  kv_dtype;        // 0=F16
+    int32_t  seq_len;
+    int32_t  n_pools;         // seq_len / kpool
+    uint32_t payload_crc32;   // IEEE 802.3 CRC32
+    uint64_t payload_bytes;
+    uint64_t wht_seed;
+    uint64_t reserved;
+};
+static_assert(sizeof(Okq1Header) == 80, "Okq1Header must be exactly 80 bytes");
+
+bool okq1_expected_payload_bytes(const OasisMetalQsaConfig& cfg, int32_t seq_len, uint64_t* out_bytes) noexcept {
+    if (out_bytes == nullptr || seq_len < 0 || cfg.n_full_layers <= 0 || cfg.n_head_kv <= 0 ||
+        cfg.head_dim <= 0 || cfg.kpool <= 0 || cfg.head_dim_idx <= 0) {
+        return false;
+    }
+    auto mul_ov = [](uint64_t a, uint64_t b, uint64_t* out) noexcept -> bool {
+        if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+        *out = a * b;
+        return true;
+    };
+    auto add_ov = [](uint64_t a, uint64_t b, uint64_t* out) noexcept -> bool {
+        if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+        *out = a + b;
+        return true;
+    };
+    if (seq_len == 0) {
+        *out_bytes = 0u;
+        return true;
+    }
+    const uint64_t L  = static_cast<uint64_t>(cfg.n_full_layers);
+    const uint64_t H  = static_cast<uint64_t>(cfg.n_head_kv);
+    const uint64_t Di = static_cast<uint64_t>(cfg.head_dim_idx);
+    const uint64_t HK = static_cast<uint64_t>(cfg.host_kv_dim());
+    const uint64_t S  = static_cast<uint64_t>(seq_len);
+    const uint64_t NP = static_cast<uint64_t>(seq_len / cfg.kpool);
+    uint64_t pos_bytes = 0u, pooled_b = 0u, raw_b = 0u, kv_per_h = 0u, sc_per_h = 0u;
+    uint64_t head_b = 0u, all_heads_b = 0u, per_layer = 0u, all_layers = 0u, total = 0u;
+    if (!mul_ov(S, 4u * sizeof(int32_t), &pos_bytes)) return false;
+    if (!mul_ov(NP, Di, &pooled_b) || !mul_ov(pooled_b, 2u, &pooled_b)) return false;
+    if (!mul_ov(S, Di, &raw_b) || !mul_ov(raw_b, 2u, &raw_b)) return false;
+    if (!mul_ov(S, HK, &kv_per_h) || !mul_ov(kv_per_h, 2u, &kv_per_h)) return false;
+    if (!mul_ov(S, 2u * sizeof(float), &sc_per_h)) return false;
+    if (!add_ov(kv_per_h, sc_per_h, &head_b)) return false;
+    if (!mul_ov(H, head_b, &all_heads_b)) return false;
+    if (!add_ov(pooled_b, raw_b, &per_layer) || !add_ov(per_layer, all_heads_b, &per_layer)) return false;
+    if (!mul_ov(L, per_layer, &all_layers)) return false;
+    if (!add_ov(pos_bytes, all_layers, &total)) return false;
+    *out_bytes = total;
+    return true;
 }
 
 bool is_supported_wht_dim(int32_t d) {
@@ -3486,5 +3562,2045 @@ OasisMetalFootprint OasisMetalMultiSlotPool::estimate_memory_footprint(const Oas
     fp.total_bytes = fp.hot_kv_bytes + fp.index_bytes + fp.metadata_bytes + fp.cold_kv_bytes;
     return fp;
 }
+
+// ============================================================================
+// OasisMetalQsaMultiSlotPool — Native QSA-Guided BasinKV (Path 2b, API v11)
+// ============================================================================
+
+struct OasisMetalQsaMultiSlotImpl {
+    struct LayerSlotState {
+        // Non-owning slice pointers into stacked_hot_k/v/mask
+        uint8_t* hot_k    = nullptr;
+        uint8_t* hot_v    = nullptr;
+        uint8_t* hot_mask = nullptr;
+
+        // Compact contiguous pooled indexer keys: F16 [max_pools, D_idx]
+        MBuf d_idx_pooled;
+
+        // 64-token recent-tail rings (zero dequant loss on open tail & rollback)
+        MBuf d_idx_raw_ring;      // float   [R_raw, D_idx]
+        MBuf d_idx_raw_pos_ring;  // int32_t [R_raw, 4]
+        MBuf d_kv_tail_ring_k;    // F16     [H_kv, R_raw, D]
+        MBuf d_kv_tail_ring_v;    // F16     [H_kv, R_raw, D]
+
+        // CLOCK hot-slab metadata (shared unified memory)
+        MBuf d_seq_len;           // int32_t  [1]
+        MBuf d_ring_lo;           // int32_t  [1]
+        MBuf d_slot_to_pool;      // int32_t  [W_pages]
+        MBuf d_pool_to_slot;      // int32_t  [max_pools]
+        MBuf d_slot_ref;          // uint8_t  [W_pages]
+        MBuf d_slot_epoch;        // uint32_t [W_pages]
+        MBuf d_clock_hand;        // int32_t  [1]
+        MBuf d_cur_epoch;         // uint32_t [1]
+        MBuf d_hit_counter;       // uint64_t [1] (2 x uint32 little-endian)
+        MBuf d_miss_counter;      // uint64_t [1] (2 x uint32 little-endian)
+
+        // Unified-memory cold KV archive + raw FP16 indexer key backup
+        MBuf host_k_i8;           // [H_kv, max_seq_len, host_kv_dim]
+        MBuf host_v_i8;
+        MBuf host_k_scale;        // float [H_kv, max_seq_len]
+        MBuf host_v_scale;
+        MBuf host_idx_raw_f16;    // F16   [max_seq_len, D_idx]
+
+        int32_t seq_len            = 0;
+        bool    device_state_dirty = false;
+    };
+
+    struct SlotState {
+        bool allocated = false;
+        bool poisoned  = false;  // set on failed caller-owned cmd_buf mutation; cleared by synchronous reset_slot
+        std::vector<LayerSlotState> layers;
+        MBuf host_idx_raw_pos;    // int32_t [max_seq_len, 4]
+    };
+
+    OasisMetalQsaConfig cfg;
+    int32_t n_slots = 0;
+    bool initialized = false;
+    std::string err;
+
+    MBuf d_wht_signs;
+    std::vector<MBuf> stacked_hot_k;
+    std::vector<MBuf> stacked_hot_v;
+    std::vector<MBuf> stacked_hot_mask;
+    std::vector<MBuf> d_layer_new_pool_ids;
+
+    // Decode / verify work scratch
+    MBuf d_scores_scratch;
+    MBuf d_topk_scratch;
+    MBuf d_miss_pools;
+    MBuf d_miss_slots;
+    MBuf d_miss_count;
+    MBuf d_pooled_raw_buf;
+    MBuf d_new_pool_pos_buf;
+    int32_t work_q_cap    = 0;
+    int32_t work_new_cap  = 0;
+    int32_t pool_io_cap   = 0;
+    int32_t work_miss_cap = 0;
+
+    // Dedicated prefill scoring / top-k scratch
+    MBuf d_pf_scores_scratch;
+    MBuf d_pf_topk_scratch;
+    int32_t pf_work_q_cap = 0;
+
+    // Decode gather scratch
+    MBuf decode_gather_k;
+    MBuf decode_gather_v;
+    MBuf decode_gather_mask;
+
+    // Verify scratch
+    MBuf verify_k;
+    MBuf verify_v;
+    MBuf verify_mask;
+    MBuf d_verify_union_pools;
+    MBuf d_verify_union_count;
+    MBuf d_verify_pool_epoch;
+    MBuf d_verify_pool_u;
+    MBuf d_verify_cur_epoch;
+    size_t  verify_kv_bytes    = 0;
+    size_t  verify_mask_bytes  = 0;
+    int32_t verify_cap_kv_len  = 0;
+    int32_t verify_cap_v_pages = 0;
+    int32_t verify_cap_k       = 0;
+    int32_t verify_cap_slots   = 0;
+
+    // Prefill 1-layer page cache + mask scratch
+    MBuf prefill_k;
+    MBuf prefill_v;
+    MBuf prefill_mask;
+    MBuf d_pf_slot_to_pool;
+    MBuf d_pf_pool_to_slot;
+    MBuf d_pf_pool_gen;
+    MBuf d_pf_slot_ref;
+    MBuf d_pf_slot_epoch;
+    MBuf d_pf_clock_hand;
+    MBuf d_pf_cur_epoch;
+    MBuf d_pf_gen;
+    MBuf d_pf_last_topk;
+    size_t  prefill_kv_bytes   = 0;
+    size_t  prefill_mask_bytes = 0;
+    int32_t prefill_cap_kv_len = 0;
+    int32_t prefill_cap_tokens = 0;
+    int32_t prefill_cap_q_tile = 0;
+    int32_t pf_p_cap           = 0;
+
+    std::vector<SlotState> slots;
+
+    OasisMetalStatus fail(OasisMetalStatus s, const std::string& msg) {
+        err = msg;
+        return s;
+    }
+
+    bool alloc(MBuf& b, size_t bytes) {
+        void* p = Ctx::get().alloc(bytes, err);
+        if (p == nullptr) return false;
+        b.p = static_cast<uint8_t*>(p);
+        b.bytes = bytes;
+        b.owned = true;
+        return true;
+    }
+
+    void release(MBuf& b) {
+        if (b.owned && b.p != nullptr) Ctx::get().free_buf(b.p);
+        b = MBuf{};
+    }
+
+    OasisMetalStatus sync() {
+        std::string e;
+        const OasisMetalStatus s = Ctx::get().synchronize(e);
+        if (s != OasisMetalStatus::OK) err = e;
+        return s;
+    }
+
+    int32_t wht_fc_d() const noexcept {
+        return (cfg.host_quant == OasisMetalHostQuant::WHT_INT4) ? cfg.head_dim : 64;
+    }
+
+    OasisMetalStatus disp(const char* name, uint32_t gx, uint32_t gy, const OasisKArgs& a,
+                          std::initializer_list<const void*> bufs) {
+        std::string e;
+        const OasisMetalStatus s = Ctx::get().dispatch(name, wht_fc_d(), gx, gy, a, bufs, e);
+        if (s != OasisMetalStatus::OK) err = e;
+        return s;
+    }
+
+    OasisKArgs base_args() const {
+        OasisKArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.H_q = cfg.n_head_q;
+        a.H_kv = cfg.n_head_kv;
+        a.D = cfg.head_dim;
+        a.max_seq_len = cfg.max_seq_len;
+        a.host_quant = static_cast<int32_t>(cfg.host_quant);
+        a.hk_dim = cfg.host_kv_dim();
+        a.qsa_kpool = cfg.kpool;
+        a.qsa_H_idx = cfg.n_head_idx;
+        a.qsa_D_idx = cfg.head_dim_idx;
+        a.qsa_n_top_pool = cfg.n_top_pool();
+        a.qsa_n_pos_planes = std::max<int32_t>(1, cfg.n_pos_per_embd);
+        a.qsa_W_pages = cfg.hot_pages();
+        a.qsa_max_pools = cfg.max_pools();
+        a.qsa_R_raw = OasisMetalQsaConfig::kRecentTailRing;
+        a.qsa_hot_kv_len = cfg.hot_kv_len();
+        return a;
+    }
+
+    OasisMetalStatus copy_u16(void* dst, const void* src, size_t n_u16) {
+        OasisKArgs a;
+        std::memset(&a, 0, sizeof(a));
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        uint8_t* d = static_cast<uint8_t*>(dst);
+        while (n_u16 > 0) {
+            const size_t chunk = std::min<size_t>(n_u16, size_t{1} << 30);
+            const uintptr_t su = reinterpret_cast<uintptr_t>(s);
+            const uintptr_t du = reinterpret_cast<uintptr_t>(d);
+            if ((su & 1u) != 0u || (du & 1u) != 0u) return fail(OasisMetalStatus::INVALID_ARGUMENT, "copy_u16: unaligned");
+            a.src_off = static_cast<int32_t>((su & 3u) >> 1);
+            a.dst_off = static_cast<int32_t>((du & 3u) >> 1);
+            a.n_items = static_cast<int32_t>(chunk);
+            a.count = static_cast<int32_t>(std::min<size_t>((chunk + kTpb - 1) / kTpb, 2048));
+            OASIS_TRY(disp("oasis_copy_u16", static_cast<uint32_t>(a.count), 1, a,
+                           {reinterpret_cast<const void*>(su & ~uintptr_t{3}), reinterpret_cast<void*>(du & ~uintptr_t{3})}));
+            s += chunk * 2;
+            d += chunk * 2;
+            n_u16 -= chunk;
+        }
+        return OasisMetalStatus::OK;
+    }
+
+    OasisMetalStatus check_slot(int32_t slot_id) const {
+        if (!initialized) return OasisMetalStatus::NOT_INITIALIZED;
+        if (slot_id < 0 || slot_id >= n_slots) return OasisMetalStatus::OUT_OF_RANGE;
+        return OasisMetalStatus::OK;
+    }
+
+    OasisMetalStatus check_slot_usable(int32_t slot_id) {
+        OASIS_TRY(check_slot(slot_id));
+        if (slots[static_cast<size_t>(slot_id)].poisoned) {
+            return fail(OasisMetalStatus::INVALID_ARGUMENT,
+                        "QSA slot is poisoned after failed command-buffer mutation; call reset_slot(..., nullptr)");
+        }
+        return OasisMetalStatus::OK;
+    }
+
+    OasisMetalStatus dispatch_append_kv(const LayerSlotState& st,
+                                        const float* k_cur, const float* v_cur,
+                                        int32_t eager_pos, bool read_dev_len, bool advance_len,
+                                        int32_t slot_batch_idx, int32_t k_per_seq) {
+        OasisKArgs a = base_args();
+        a.qsa_eager_pos = eager_pos;
+        a.qsa_read_dev_len = read_dev_len ? 1 : 0;
+        a.qsa_slot_batch_idx = slot_batch_idx;
+        a.qsa_k_per_seq = k_per_seq;
+        const uint32_t gx = static_cast<uint32_t>((k_per_seq + 7) / 8);
+        const uint32_t gy = static_cast<uint32_t>(cfg.n_head_kv);
+        if (cfg.host_quant == OasisMetalHostQuant::WHT_INT4) {
+            OASIS_TRY(disp("oasis_qsa_append_kv_wht4", gx, gy, a,
+                           {k_cur, v_cur, st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                            st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                            d_wht_signs.p, st.d_seq_len.p}));
+        } else {
+            OASIS_TRY(disp("oasis_qsa_append_kv_int8", gx, gy, a,
+                           {k_cur, v_cur, st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                            st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                            st.d_seq_len.p}));
+        }
+        if (advance_len) {
+            OasisKArgs aa = base_args();
+            aa.qsa_k_per_seq = k_per_seq;
+            aa.qsa_set_abs = read_dev_len ? 0 : 1;
+            aa.qsa_abs_val = eager_pos + k_per_seq;
+            aa.qsa_set_rlo_abs = 0;
+            aa.qsa_rlo_abs_val = 0;
+            OASIS_TRY(disp("oasis_qsa_advance_seq_len", 1, 1, aa, {st.d_seq_len.p, st.d_ring_lo.p}));
+        }
+        return OasisMetalStatus::OK;
+    }
+
+    OasisMetalStatus dispatch_fill_miss(const LayerSlotState& st,
+                                        bool has_ring, bool read_dev_len, int32_t eager_ring_end,
+                                        void* dst_k, void* dst_v, int32_t grid_x, int32_t dst_kv_len) {
+        OasisKArgs a = base_args();
+        a.qsa_has_ring = has_ring ? 1 : 0;
+        a.qsa_read_dev_len = read_dev_len ? 1 : 0;
+        a.qsa_eager_pos = eager_ring_end;
+        a.qsa_grid_x = grid_x;
+        a.qsa_dst_kv_len = dst_kv_len;
+        const uint32_t gx = static_cast<uint32_t>(grid_x);
+        const uint32_t gy = static_cast<uint32_t>(cfg.n_head_kv);
+        const void* rk = has_ring ? static_cast<const void*>(st.d_kv_tail_ring_k.p) : nullptr;
+        const void* rv = has_ring ? static_cast<const void*>(st.d_kv_tail_ring_v.p) : nullptr;
+        const void* sl = read_dev_len ? static_cast<const void*>(st.d_seq_len.p) : nullptr;
+        const void* rl = has_ring ? static_cast<const void*>(st.d_ring_lo.p) : nullptr;
+        if (cfg.host_quant == OasisMetalHostQuant::WHT_INT4) {
+            return disp("oasis_qsa_fill_miss_wht4", gx, gy, a,
+                        {d_miss_pools.p, d_miss_slots.p, d_miss_count.p, sl, rl, rk, rv,
+                         st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                         d_wht_signs.p, dst_k, dst_v});
+        }
+        return disp("oasis_qsa_fill_miss_int8", gx, gy, a,
+                    {d_miss_pools.p, d_miss_slots.p, d_miss_count.p, sl, rl, rk, rv,
+                     st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                     dst_k, dst_v});
+    }
+
+    OasisMetalStatus dispatch_restore_rings(const SlotState& slot, const LayerSlotState& st,
+                                            int32_t new_seq_len, int32_t restore_count) {
+        if (restore_count <= 0) return OasisMetalStatus::OK;
+        OasisKArgs a = base_args();
+        a.qsa_new_seq_len = new_seq_len;
+        a.qsa_restore_count = restore_count;
+        a.qsa_has_host_pos = (slot.host_idx_raw_pos.p != nullptr) ? 1 : 0;
+        const uint32_t gx = static_cast<uint32_t>(restore_count);
+        if (cfg.host_quant == OasisMetalHostQuant::WHT_INT4) {
+            return disp("oasis_qsa_restore_open_tail_rings_wht4", gx, 1, a,
+                        {st.host_idx_raw_f16.p, slot.host_idx_raw_pos.p,
+                         st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                         d_wht_signs.p, st.d_idx_raw_ring.p, st.d_idx_raw_pos_ring.p,
+                         st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p});
+        }
+        return disp("oasis_qsa_restore_open_tail_rings_int8", gx, 1, a,
+                    {st.host_idx_raw_f16.p, slot.host_idx_raw_pos.p,
+                     st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                     st.d_idx_raw_ring.p, st.d_idx_raw_pos_ring.p,
+                     st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p});
+    }
+
+    OasisMetalStatus ensure_work_scratch(int32_t min_q_batch, int32_t min_new_cap) {
+        const int32_t max_pools = cfg.max_pools();
+        const int32_t n_top_pool = cfg.n_top_pool();
+        const int32_t req_miss = std::max<int32_t>(cfg.hot_pages(), cfg.prefill_cache_pages());
+
+        if (min_q_batch > work_q_cap) {
+            if (d_scores_scratch.p || d_topk_scratch.p) OASIS_TRY(sync());
+            release(d_scores_scratch);
+            release(d_topk_scratch);
+            work_q_cap = 0;
+            if (!alloc(d_scores_scratch, static_cast<size_t>(min_q_batch) * static_cast<size_t>(max_pools) * 4u) ||
+                !alloc(d_topk_scratch, static_cast<size_t>(min_q_batch) * static_cast<size_t>(n_top_pool) * 4u)) {
+                release(d_scores_scratch);
+                release(d_topk_scratch);
+                return fail(OasisMetalStatus::METAL_ERROR, "ensure_work_scratch: scores/topk allocation failed");
+            }
+            work_q_cap = min_q_batch;
+        }
+
+        if (req_miss > work_miss_cap) {
+            release(d_miss_pools);
+            release(d_miss_slots);
+            work_miss_cap = 0;
+            if (!alloc(d_miss_pools, static_cast<size_t>(req_miss) * 4u) ||
+                !alloc(d_miss_slots, static_cast<size_t>(req_miss) * 4u)) {
+                release(d_miss_pools);
+                release(d_miss_slots);
+                return fail(OasisMetalStatus::METAL_ERROR, "ensure_work_scratch: miss list allocation failed");
+            }
+            work_miss_cap = req_miss;
+        }
+
+        if (work_new_cap == 0) {
+            const int32_t fixed_new_cap = std::max<int32_t>(max_pools, min_new_cap);
+            for (auto& b : d_layer_new_pool_ids) {
+                if (!alloc(b, static_cast<size_t>(fixed_new_cap) * 4u)) {
+                    for (auto& x : d_layer_new_pool_ids) release(x);
+                    return fail(OasisMetalStatus::METAL_ERROR, "ensure_work_scratch: layer_new_pool_ids allocation failed");
+                }
+            }
+            work_new_cap = fixed_new_cap;
+        } else if (min_new_cap > work_new_cap) {
+            return fail(OasisMetalStatus::OUT_OF_RANGE, "ensure_work_scratch: min_new_cap exceeds fixed capacity");
+        }
+        return OasisMetalStatus::OK;
+    }
+
+    void reset_slot_tables_cpu(SlotState& slot) {
+        const size_t WP = static_cast<size_t>(cfg.hot_pages());
+        const size_t MP = static_cast<size_t>(cfg.max_pools());
+        for (auto& st : slot.layers) {
+            *st.d_seq_len.as<int32_t>() = 0;
+            *st.d_ring_lo.as<int32_t>() = 0;
+            fill_i32(st.d_slot_to_pool.p, WP, -1);
+            fill_i32(st.d_pool_to_slot.p, MP, -1);
+            std::memset(st.d_slot_ref.p, 0, WP);
+            std::memset(st.d_slot_epoch.p, 0, WP * 4u);
+            *st.d_clock_hand.as<int32_t>() = 0;
+            *st.d_cur_epoch.as<uint32_t>() = 0u;
+            *st.d_hit_counter.as<uint64_t>() = 0ULL;
+            *st.d_miss_counter.as<uint64_t>() = 0ULL;
+            st.seq_len = 0;
+            st.device_state_dirty = false;
+        }
+        slot.poisoned = false;
+    }
+
+    void free_slot(int32_t slot_id) {
+        if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots.size())) return;
+        SlotState& slot = slots[static_cast<size_t>(slot_id)];
+        slot.poisoned = false;
+        release(slot.host_idx_raw_pos);
+        for (auto& st : slot.layers) {
+            release(st.d_idx_pooled);
+            release(st.d_idx_raw_ring);
+            release(st.d_idx_raw_pos_ring);
+            release(st.d_kv_tail_ring_k);
+            release(st.d_kv_tail_ring_v);
+            release(st.d_seq_len);
+            release(st.d_ring_lo);
+            release(st.d_slot_to_pool);
+            release(st.d_pool_to_slot);
+            release(st.d_slot_ref);
+            release(st.d_slot_epoch);
+            release(st.d_clock_hand);
+            release(st.d_cur_epoch);
+            release(st.d_hit_counter);
+            release(st.d_miss_counter);
+            release(st.host_k_i8);
+            release(st.host_v_i8);
+            release(st.host_k_scale);
+            release(st.host_v_scale);
+            release(st.host_idx_raw_f16);
+        }
+        slot.layers.clear();
+        slot.allocated = false;
+    }
+
+    OasisMetalStatus ensure_slot_allocated(int32_t slot_id) {
+        OASIS_TRY(check_slot_usable(slot_id));
+        SlotState& slot = slots[static_cast<size_t>(slot_id)];
+        if (slot.allocated) return OasisMetalStatus::OK;
+
+        const size_t L  = static_cast<size_t>(cfg.n_full_layers);
+        const size_t H  = static_cast<size_t>(cfg.n_head_kv);
+        const size_t D  = static_cast<size_t>(cfg.head_dim);
+        const size_t S  = static_cast<size_t>(cfg.max_seq_len);
+        const size_t MP = static_cast<size_t>(cfg.max_pools());
+        const size_t WP = static_cast<size_t>(cfg.hot_pages());
+        const size_t Di = static_cast<size_t>(cfg.head_dim_idx);
+        const size_t R  = static_cast<size_t>(OasisMetalQsaConfig::kRecentTailRing);
+        const size_t kv_slice_bytes   = static_cast<size_t>(cfg.hot_slab_bytes());
+        const size_t mask_slice_bytes = static_cast<size_t>(cfg.hot_kv_len()) * 2u;
+
+        if (!alloc(slot.host_idx_raw_pos, S * 4u * 4u)) {
+            free_slot(slot_id);
+            return fail(OasisMetalStatus::METAL_ERROR, "ensure_slot_allocated: host_idx_raw_pos failed");
+        }
+
+        slot.layers.resize(L);
+        for (size_t l = 0; l < L; ++l) {
+            auto& st = slot.layers[l];
+            st.hot_k    = stacked_hot_k[l].p    + static_cast<size_t>(slot_id) * kv_slice_bytes;
+            st.hot_v    = stacked_hot_v[l].p    + static_cast<size_t>(slot_id) * kv_slice_bytes;
+            st.hot_mask = stacked_hot_mask[l].p + static_cast<size_t>(slot_id) * mask_slice_bytes;
+
+            const size_t host_kv_bytes  = H * S * static_cast<size_t>(cfg.host_kv_dim());
+            const size_t host_sc_bytes  = H * S * 4u;
+            const size_t host_raw_bytes = S * Di * 2u;
+
+            if (!alloc(st.d_idx_pooled,       MP * Di * 2u) ||
+                !alloc(st.d_idx_raw_ring,     R * Di * 4u) ||
+                !alloc(st.d_idx_raw_pos_ring, R * 4u * 4u) ||
+                !alloc(st.d_kv_tail_ring_k,   H * R * D * 2u) ||
+                !alloc(st.d_kv_tail_ring_v,   H * R * D * 2u) ||
+                !alloc(st.d_seq_len,          4u) ||
+                !alloc(st.d_ring_lo,          4u) ||
+                !alloc(st.d_slot_to_pool,     WP * 4u) ||
+                !alloc(st.d_pool_to_slot,     MP * 4u) ||
+                !alloc(st.d_slot_ref,         WP) ||
+                !alloc(st.d_slot_epoch,       WP * 4u) ||
+                !alloc(st.d_clock_hand,       4u) ||
+                !alloc(st.d_cur_epoch,        4u) ||
+                !alloc(st.d_hit_counter,      8u) ||
+                !alloc(st.d_miss_counter,     8u) ||
+                !alloc(st.host_k_i8,          host_kv_bytes) ||
+                !alloc(st.host_v_i8,          host_kv_bytes) ||
+                !alloc(st.host_k_scale,       host_sc_bytes) ||
+                !alloc(st.host_v_scale,       host_sc_bytes) ||
+                !alloc(st.host_idx_raw_f16,   host_raw_bytes)) {
+                free_slot(slot_id);
+                return fail(OasisMetalStatus::METAL_ERROR, "ensure_slot_allocated: layer buffer allocation failed");
+            }
+        }
+        slot.allocated = true;
+        reset_slot_tables_cpu(slot);
+        return OasisMetalStatus::OK;
+    }
+
+    void release_verify_scratch() {
+        (void)sync();
+        release(verify_k);
+        release(verify_v);
+        release(verify_mask);
+        release(d_verify_union_pools);
+        release(d_verify_union_count);
+        release(d_verify_pool_epoch);
+        release(d_verify_pool_u);
+        release(d_verify_cur_epoch);
+        verify_kv_bytes = verify_mask_bytes = 0;
+        verify_cap_kv_len = verify_cap_v_pages = verify_cap_k = verify_cap_slots = 0;
+    }
+
+    void release_prefill_scratch() {
+        (void)sync();
+        release(prefill_k);
+        release(prefill_v);
+        release(prefill_mask);
+        release(d_pf_scores_scratch);
+        release(d_pf_topk_scratch);
+        release(d_pf_slot_to_pool);
+        release(d_pf_pool_to_slot);
+        release(d_pf_pool_gen);
+        release(d_pf_slot_ref);
+        release(d_pf_slot_epoch);
+        release(d_pf_clock_hand);
+        release(d_pf_cur_epoch);
+        release(d_pf_gen);
+        release(d_pf_last_topk);
+        prefill_kv_bytes = prefill_mask_bytes = 0;
+        prefill_cap_kv_len = prefill_cap_tokens = prefill_cap_q_tile = pf_work_q_cap = pf_p_cap = 0;
+    }
+
+    void destroy() {
+        if (!initialized && stacked_hot_k.empty() && slots.empty() && d_wht_signs.p == nullptr) return;
+        (void)sync();
+        for (int32_t s = 0; s < static_cast<int32_t>(slots.size()); ++s) free_slot(s);
+        slots.clear();
+        release_prefill_scratch();
+        release_verify_scratch();
+        release(decode_gather_k);
+        release(decode_gather_v);
+        release(decode_gather_mask);
+        release(d_scores_scratch);
+        release(d_topk_scratch);
+        release(d_miss_pools);
+        release(d_miss_slots);
+        release(d_miss_count);
+        release(d_pooled_raw_buf);
+        release(d_new_pool_pos_buf);
+        for (auto& b : d_layer_new_pool_ids) release(b);
+        d_layer_new_pool_ids.clear();
+        work_q_cap = work_new_cap = pool_io_cap = work_miss_cap = pf_work_q_cap = 0;
+        for (auto& b : stacked_hot_k) release(b);
+        for (auto& b : stacked_hot_v) release(b);
+        for (auto& b : stacked_hot_mask) release(b);
+        stacked_hot_k.clear();
+        stacked_hot_v.clear();
+        stacked_hot_mask.clear();
+        release(d_wht_signs);
+        n_slots = 0;
+        initialized = false;
+    }
+};
+
+bool OasisMetalQsaMultiSlotPool::validate_config(const OasisMetalQsaConfig& cfg, std::string& err) {
+    if (cfg.n_full_layers <= 0) {
+        err = "OasisMetalQsaConfig: n_full_layers must be > 0";
+        return false;
+    }
+    if (cfg.n_head_q <= 0 || cfg.n_head_kv <= 0 || (cfg.n_head_q % cfg.n_head_kv) != 0) {
+        err = "OasisMetalQsaConfig: invalid attention head geometry";
+        return false;
+    }
+    if (cfg.head_dim <= 0 || (cfg.head_dim % 32) != 0 || cfg.head_dim > kMaxHeadDim) {
+        err = "OasisMetalQsaConfig: head_dim must be a multiple of 32 in [32, 2048]";
+        return false;
+    }
+    if (cfg.kpool < 2 || cfg.kpool > 16 || cfg.top_k_tokens <= 0 || (cfg.top_k_tokens % cfg.kpool) != 0) {
+        err = "OasisMetalQsaConfig: kpool must be in [2, 16] and divide top_k_tokens";
+        return false;
+    }
+    if (cfg.n_head_idx < 1 || cfg.n_head_idx > 64 || cfg.head_dim_idx < 32 ||
+        cfg.head_dim_idx > 256 || (cfg.head_dim_idx % 32) != 0) {
+        err = "OasisMetalQsaConfig: invalid indexer geometry (H_idx in [1,64], D_idx multiple of 32 in [32,256])";
+        return false;
+    }
+    if (cfg.max_seq_len < cfg.kpool) {
+        err = "OasisMetalQsaConfig: max_seq_len must be >= kpool";
+        return false;
+    }
+    if (cfg.n_pos_per_embd < 1 || cfg.n_pos_per_embd > 4) {
+        err = "OasisMetalQsaConfig: n_pos_per_embd must be in [1, 4]";
+        return false;
+    }
+    if (cfg.kv_dtype != OasisMetalDType::F16) {
+        err = "OasisMetalQsaConfig: kv_dtype must be F16 on Metal";
+        return false;
+    }
+    if (cfg.host_quant != OasisMetalHostQuant::INT8 && cfg.host_quant != OasisMetalHostQuant::WHT_INT4) {
+        err = "OasisMetalQsaConfig: host_quant must be INT8 or WHT_INT4";
+        return false;
+    }
+    if (cfg.host_quant == OasisMetalHostQuant::WHT_INT4 && !is_supported_wht_dim(cfg.head_dim)) {
+        err = "OasisMetalQsaConfig: WHT-INT4 requires head_dim in {64, 128, 192, 256, 320, 512}";
+        return false;
+    }
+    return true;
+}
+
+OasisMetalFootprint OasisMetalQsaMultiSlotPool::estimate_memory_footprint(
+        const OasisMetalQsaConfig& cfg, int32_t n_slots) noexcept {
+    OasisMetalFootprint fp{};
+    if (cfg.n_full_layers <= 0 || cfg.n_head_kv <= 0 || cfg.head_dim <= 0 ||
+        cfg.kpool < 2 || cfg.max_seq_len < cfg.kpool || n_slots <= 0) {
+        return fp;
+    }
+    const size_t L  = static_cast<size_t>(cfg.n_full_layers);
+    const size_t NS = static_cast<size_t>(n_slots);
+    const size_t H  = static_cast<size_t>(cfg.n_head_kv);
+    const size_t D  = static_cast<size_t>(cfg.head_dim);
+    const size_t S  = static_cast<size_t>(cfg.max_seq_len);
+    const size_t MP = static_cast<size_t>(cfg.max_pools());
+    const size_t WP = static_cast<size_t>(cfg.hot_pages());
+    const size_t Di = static_cast<size_t>(cfg.head_dim_idx);
+    const size_t R  = static_cast<size_t>(OasisMetalQsaConfig::kRecentTailRing);
+
+    fp.hot_kv_bytes = L * NS * 2u * static_cast<size_t>(cfg.hot_slab_bytes());
+    fp.index_bytes  = L * NS * MP * Di * 2u;
+    const size_t meta_per_ls =
+        static_cast<size_t>(cfg.hot_kv_len()) * 2u +  // hot_mask
+        R * Di * 4u +                                  // d_idx_raw_ring
+        R * 4u * 4u +                                  // d_idx_raw_pos_ring
+        2u * H * R * D * 2u +                          // d_kv_tail_ring_k/v
+        WP * (4u + 1u + 4u) +                          // slot_to_pool + slot_ref + slot_epoch
+        MP * 4u;                                       // pool_to_slot
+    fp.metadata_bytes = L * NS * meta_per_ls;
+    const size_t cold_kv = L * NS * (2u * H * S * static_cast<size_t>(cfg.host_kv_dim()) + 2u * H * S * 4u);
+    const size_t cold_idx = L * NS * S * Di * 2u + NS * S * 4u * 4u;
+    fp.cold_kv_bytes = cold_kv + cold_idx;
+    fp.total_bytes = fp.hot_kv_bytes + fp.index_bytes + fp.metadata_bytes + fp.cold_kv_bytes;
+    return fp;
+}
+
+OasisMetalQsaMultiSlotPool::OasisMetalQsaMultiSlotPool() : impl_(new OasisMetalQsaMultiSlotImpl()) {}
+OasisMetalQsaMultiSlotPool::~OasisMetalQsaMultiSlotPool() { destroy(); }
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::init(const OasisMetalQsaConfig& cfg, int32_t n_slots, void* mtl_device) {
+    auto& q = *impl_;
+    q.destroy();
+    q.err.clear();
+
+    if (n_slots < 1 || n_slots > kMaxSlots) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "OasisMetalQsaMultiSlotPool: n_slots must be in [1, 256]");
+    }
+    if (!validate_config(cfg, q.err)) return OasisMetalStatus::INVALID_ARGUMENT;
+
+    if (mtl_device != nullptr && !oasis_metal_set_device(mtl_device)) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "OasisMetalQsaMultiSlotPool: failed to bind mtl_device");
+    }
+    if (!cfg.metallib_path.empty()) Ctx::get().set_library_hint(cfg.metallib_path);
+    if (!Ctx::get().ensure_device(q.err)) return OasisMetalStatus::METAL_ERROR;
+
+    q.cfg = cfg;
+    q.n_slots = n_slots;
+
+    if (cfg.host_quant == OasisMetalHostQuant::WHT_INT4) {
+        std::vector<float> h_signs;
+        OasisMetalPool::generate_wht_signs(cfg.head_dim, cfg.wht_seed, h_signs);
+        if (!q.alloc(q.d_wht_signs, static_cast<size_t>(cfg.head_dim) * 4u)) {
+            q.destroy();
+            return OasisMetalStatus::METAL_ERROR;
+        }
+        std::memcpy(q.d_wht_signs.p, h_signs.data(), static_cast<size_t>(cfg.head_dim) * 4u);
+    }
+
+    const size_t L = static_cast<size_t>(cfg.n_full_layers);
+    const size_t ns = static_cast<size_t>(n_slots);
+    const size_t kv_slice_bytes = static_cast<size_t>(cfg.hot_slab_bytes());
+    const size_t mask_slice_bytes = static_cast<size_t>(cfg.hot_kv_len()) * 2u;
+
+    q.stacked_hot_k.resize(L);
+    q.stacked_hot_v.resize(L);
+    q.stacked_hot_mask.resize(L);
+    q.d_layer_new_pool_ids.resize(L);
+
+    for (size_t l = 0; l < L; ++l) {
+        if (!q.alloc(q.stacked_hot_k[l], ns * kv_slice_bytes) ||
+            !q.alloc(q.stacked_hot_v[l], ns * kv_slice_bytes) ||
+            !q.alloc(q.stacked_hot_mask[l], ns * mask_slice_bytes)) {
+            q.destroy();
+            return q.fail(OasisMetalStatus::METAL_ERROR, "init: stacked hot slab allocation failed");
+        }
+    }
+
+    if (!q.alloc(q.d_miss_count, 4u)) {
+        q.destroy();
+        return OasisMetalStatus::METAL_ERROR;
+    }
+
+    const int32_t init_q_cap = std::max<int32_t>(kMaxVerifyTokens, n_slots);
+    const int32_t init_new_cap = std::max<int32_t>(
+        cfg.max_pools() + 1,
+        n_slots * ((kMaxVerifyTokens + cfg.kpool - 1) / cfg.kpool));
+    OasisMetalStatus ws = q.ensure_work_scratch(init_q_cap, init_new_cap);
+    if (ws != OasisMetalStatus::OK) {
+        const std::string e = q.err;
+        q.destroy();
+        q.err = e;
+        return ws;
+    }
+
+    const int32_t init_io_cap = std::max<int32_t>(kMaxVerifyTokens, n_slots);
+    const int32_t n_planes = std::max<int32_t>(1, cfg.n_pos_per_embd);
+    if (!q.alloc(q.d_pooled_raw_buf, static_cast<size_t>(init_io_cap) * static_cast<size_t>(cfg.head_dim_idx) * 4u) ||
+        !q.alloc(q.d_new_pool_pos_buf, static_cast<size_t>(init_io_cap) * static_cast<size_t>(n_planes) * 4u)) {
+        q.destroy();
+        return q.fail(OasisMetalStatus::METAL_ERROR, "init: pool_io_scratch allocation failed");
+    }
+    q.pool_io_cap = init_io_cap;
+
+    q.slots.resize(ns);
+    q.initialized = true;
+
+    ws = q.ensure_slot_allocated(0);
+    if (ws != OasisMetalStatus::OK) {
+        const std::string e = q.err;
+        q.destroy();
+        q.err = e;
+        return ws;
+    }
+    return OasisMetalStatus::OK;
+}
+
+void OasisMetalQsaMultiSlotPool::destroy() {
+    if (impl_) impl_->destroy();
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::reset_slot(int32_t slot_id, void* cmd_buf) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot(slot_id));
+    auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    if (slot.poisoned && cmd_buf != nullptr) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT,
+                      "reset_slot: poisoned slot requires synchronous reset (cmd_buf == nullptr)");
+    }
+    OASIS_SCOPE(q, cmd_buf);
+    if (!slot.allocated) {
+        slot.poisoned = false;
+        return OasisMetalStatus::OK;
+    }
+    OASIS_TRY(q.sync());
+    q.reset_slot_tables_cpu(slot);
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::reset_all(void* cmd_buf) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (cmd_buf != nullptr) {
+        for (const auto& slot : q.slots) {
+            if (slot.poisoned) {
+                return q.fail(OasisMetalStatus::INVALID_ARGUMENT,
+                              "reset_all: poisoned slot requires synchronous reset (cmd_buf == nullptr)");
+            }
+        }
+    }
+    OASIS_SCOPE(q, cmd_buf);
+    OASIS_TRY(q.sync());
+    for (auto& slot : q.slots) {
+        if (slot.allocated) {
+            q.reset_slot_tables_cpu(slot);
+        } else {
+            slot.poisoned = false;
+        }
+    }
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::truncate_slot(int32_t slot_id, int32_t new_seq_len, void* cmd_buf) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot(slot_id));
+    if (new_seq_len < 0) return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "truncate_slot: negative new_seq_len");
+    if (new_seq_len == 0) return reset_slot(slot_id, cmd_buf);
+    OASIS_TRY(q.check_slot_usable(slot_id));
+    auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    if (!slot.allocated) return OasisMetalStatus::OK;
+
+    OASIS_TRY(q.sync());
+    OASIS_SCOPE(q, cmd_buf);
+
+    const int32_t R_raw = OasisMetalQsaConfig::kRecentTailRing;
+    const int32_t need_lo = (new_seq_len / q.cfg.kpool) * q.cfg.kpool;
+
+    auto fail_reset_slot = [&](OasisMetalStatus s) -> OasisMetalStatus {
+        const std::string orig_err = q.err;
+        if (cmd_buf == nullptr) {
+            (void) q.sync();
+            q.reset_slot_tables_cpu(slot);
+        } else {
+            slot.poisoned = true;
+            for (auto& l : slot.layers) l.device_state_dirty = true;
+        }
+        q.err = orig_err;
+        return s;
+    };
+
+    for (auto& st : slot.layers) {
+        const int32_t cur_len = *st.d_seq_len.as<int32_t>();
+        const int32_t cur_rlo = *st.d_ring_lo.as<int32_t>();
+        if (cur_len <= new_seq_len) {
+            st.seq_len = cur_len;
+            st.device_state_dirty = false;
+            continue;
+        }
+        const int32_t eff_rlo = std::max<int32_t>(cur_rlo, cur_len - R_raw);
+
+        OasisKArgs ra = q.base_args();
+        ra.qsa_new_seq_len = new_seq_len;
+        ra.qsa_check_ring_guard = 0;  // unconditional
+        if (OasisMetalStatus s = q.disp("oasis_qsa_rollback", 1, 1, ra,
+                         {st.d_seq_len.p, st.d_ring_lo.p, st.d_slot_to_pool.p, st.d_pool_to_slot.p, st.d_slot_ref.p});
+            s != OasisMetalStatus::OK) {
+            return fail_reset_slot(s);
+        }
+
+        if (eff_rlo > need_lo) {
+            const int32_t restore_cnt = std::min<int32_t>(new_seq_len, R_raw);
+            const int32_t new_rlo = new_seq_len - restore_cnt;
+            if (OasisMetalStatus s = q.dispatch_restore_rings(slot, st, new_seq_len, restore_cnt);
+                s != OasisMetalStatus::OK) {
+                return fail_reset_slot(s);
+            }
+            OasisKArgs aa = q.base_args();
+            aa.qsa_set_abs = 1;
+            aa.qsa_abs_val = new_seq_len;
+            aa.qsa_set_rlo_abs = 1;
+            aa.qsa_rlo_abs_val = new_rlo;
+            if (OasisMetalStatus s = q.disp("oasis_qsa_advance_seq_len", 1, 1, aa, {st.d_seq_len.p, st.d_ring_lo.p});
+                s != OasisMetalStatus::OK) {
+                return fail_reset_slot(s);
+            }
+        }
+        st.seq_len = new_seq_len;
+        st.device_state_dirty = false;
+    }
+
+    if (cmd_buf == nullptr) {
+        if (OasisMetalStatus s = q.sync(); s != OasisMetalStatus::OK) {
+            return fail_reset_slot(s);
+        }
+    }
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::truncate_slot_fast(
+        int32_t slot_id, int32_t new_seq_len, int32_t expected_old_seq_len, void* cmd_buf) {
+    (void)expected_old_seq_len;
+    return truncate_slot(slot_id, new_seq_len, cmd_buf);
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::copy_slot(
+        int32_t src_slot, int32_t dst_slot, int32_t max_copy_len, void* cmd_buf) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot_usable(src_slot));
+    OASIS_TRY(q.check_slot(dst_slot));
+    if (src_slot == dst_slot) {
+        return (max_copy_len >= 0) ? truncate_slot(dst_slot, max_copy_len, cmd_buf) : OasisMetalStatus::OK;
+    }
+    if (!q.slots[static_cast<size_t>(src_slot)].allocated || max_copy_len == 0) {
+        return reset_slot(dst_slot, cmd_buf);
+    }
+    OASIS_TRY(q.check_slot_usable(dst_slot));
+
+    OASIS_TRY(q.sync());
+    OASIS_TRY(q.ensure_slot_allocated(dst_slot));
+    OASIS_SCOPE(q, cmd_buf);
+
+    auto& src = q.slots[static_cast<size_t>(src_slot)];
+    auto& dst = q.slots[static_cast<size_t>(dst_slot)];
+    q.reset_slot_tables_cpu(dst);
+
+    int32_t max_src_len = 0;
+    for (auto& sl : src.layers) {
+        sl.seq_len = *sl.d_seq_len.as<int32_t>();
+        sl.device_state_dirty = false;
+        max_src_len = std::max(max_src_len, sl.seq_len);
+    }
+
+    const int32_t copy_len_raw = (max_copy_len >= 0) ? std::min(max_src_len, max_copy_len) : max_src_len;
+    if (copy_len_raw <= 0) return OasisMetalStatus::OK;
+
+    std::memcpy(dst.host_idx_raw_pos.p, src.host_idx_raw_pos.p, static_cast<size_t>(copy_len_raw) * 4u * 4u);
+
+    const size_t H   = static_cast<size_t>(q.cfg.n_head_kv);
+    const size_t D   = static_cast<size_t>(q.cfg.head_dim);
+    const size_t S   = static_cast<size_t>(q.cfg.max_seq_len);
+    const size_t Di  = static_cast<size_t>(q.cfg.head_dim_idx);
+    const size_t hkd = static_cast<size_t>(q.cfg.host_kv_dim());
+    const int32_t R_raw = OasisMetalQsaConfig::kRecentTailRing;
+    const size_t R = static_cast<size_t>(R_raw);
+
+    auto fail_reset_dst = [&](OasisMetalStatus s) -> OasisMetalStatus {
+        const std::string orig_err = q.err;
+        if (cmd_buf == nullptr) {
+            (void) q.sync();
+            q.reset_slot_tables_cpu(dst);
+        } else {
+            dst.poisoned = true;
+            for (auto& l : dst.layers) l.device_state_dirty = true;
+        }
+        q.err = orig_err;
+        return s;
+    };
+
+    for (size_t l = 0; l < src.layers.size(); ++l) {
+        const auto& sl = src.layers[l];
+        auto& dl = dst.layers[l];
+        const int32_t len = (max_copy_len >= 0) ? std::min(sl.seq_len, max_copy_len) : sl.seq_len;
+        if (len <= 0) continue;
+
+        const int32_t src_rlo = std::max<int32_t>(*sl.d_ring_lo.as<int32_t>(), sl.seq_len - R_raw);
+        const int32_t n_pools = len / q.cfg.kpool;
+        if (n_pools > 0) {
+            std::memcpy(dl.d_idx_pooled.p, sl.d_idx_pooled.p, static_cast<size_t>(n_pools) * Di * 2u);
+        }
+
+        for (size_t h = 0; h < H; ++h) {
+            const size_t off_kv = h * S * hkd;
+            const size_t off_sc = h * S * 4u;
+            std::memcpy(dl.host_k_i8.p + off_kv, sl.host_k_i8.p + off_kv, static_cast<size_t>(len) * hkd);
+            std::memcpy(dl.host_v_i8.p + off_kv, sl.host_v_i8.p + off_kv, static_cast<size_t>(len) * hkd);
+            std::memcpy(dl.host_k_scale.p + off_sc, sl.host_k_scale.p + off_sc, static_cast<size_t>(len) * 4u);
+            std::memcpy(dl.host_v_scale.p + off_sc, sl.host_v_scale.p + off_sc, static_cast<size_t>(len) * 4u);
+        }
+        std::memcpy(dl.host_idx_raw_f16.p, sl.host_idx_raw_f16.p, static_cast<size_t>(len) * Di * 2u);
+
+        const int32_t need_lo = (len / q.cfg.kpool) * q.cfg.kpool;
+        if (src_rlo <= need_lo) {
+            std::memcpy(dl.d_idx_raw_ring.p, sl.d_idx_raw_ring.p, R * Di * 4u);
+            std::memcpy(dl.d_idx_raw_pos_ring.p, sl.d_idx_raw_pos_ring.p, R * 4u * 4u);
+            std::memcpy(dl.d_kv_tail_ring_k.p, sl.d_kv_tail_ring_k.p, H * R * D * 2u);
+            std::memcpy(dl.d_kv_tail_ring_v.p, sl.d_kv_tail_ring_v.p, H * R * D * 2u);
+            const int32_t dst_rlo = std::max<int32_t>(0, src_rlo);
+            *dl.d_seq_len.as<int32_t>() = len;
+            *dl.d_ring_lo.as<int32_t>() = dst_rlo;
+        } else {
+            const int32_t restore_cnt = std::min<int32_t>(len, R_raw);
+            const int32_t dst_rlo = len - restore_cnt;
+            if (OasisMetalStatus s = q.dispatch_restore_rings(dst, dl, len, restore_cnt);
+                s != OasisMetalStatus::OK) {
+                return fail_reset_dst(s);
+            }
+            OasisKArgs aa = q.base_args();
+            aa.qsa_set_abs = 1;
+            aa.qsa_abs_val = len;
+            aa.qsa_set_rlo_abs = 1;
+            aa.qsa_rlo_abs_val = dst_rlo;
+            if (OasisMetalStatus s = q.disp("oasis_qsa_advance_seq_len", 1, 1, aa, {dl.d_seq_len.p, dl.d_ring_lo.p});
+                s != OasisMetalStatus::OK) {
+                return fail_reset_dst(s);
+            }
+        }
+        dl.seq_len = len;
+        dl.device_state_dirty = false;
+    }
+
+    if (cmd_buf == nullptr) {
+        if (OasisMetalStatus s = q.sync(); s != OasisMetalStatus::OK) {
+            return fail_reset_dst(s);
+        }
+    }
+    return OasisMetalStatus::OK;
+}
+
+// ---------------------------------------------------------------------------
+// Portable OKQ1 v1 Export / Import
+// ---------------------------------------------------------------------------
+OasisMetalStatus OasisMetalQsaMultiSlotPool::export_slot_state_size(int32_t slot_id, size_t* out_size) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot_usable(slot_id));
+    if (out_size == nullptr) return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "export_slot_state_size: null out_size");
+    OASIS_TRY(q.sync());
+    const auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    if (!slot.allocated) {
+        *out_size = sizeof(Okq1Header);
+        return OasisMetalStatus::OK;
+    }
+    const int32_t seq = *slot.layers[0].d_seq_len.as<int32_t>();
+    if (seq < 0 || seq > q.cfg.max_seq_len) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "export_slot_state_size: seq_len out of range");
+    }
+    for (size_t l = 1; l < slot.layers.size(); ++l) {
+        if (*slot.layers[l].d_seq_len.as<int32_t>() != seq) {
+            return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "export_slot_state_size: layer seq_len mismatch");
+        }
+    }
+    uint64_t payload = 0u;
+    if (!okq1_expected_payload_bytes(q.cfg, seq, &payload) ||
+        payload > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - sizeof(Okq1Header))) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "export_slot_state_size: payload size overflow");
+    }
+    *out_size = sizeof(Okq1Header) + static_cast<size_t>(payload);
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::export_slot_state_into(
+        int32_t slot_id, uint8_t* out_buf, size_t out_cap, size_t* out_written) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot_usable(slot_id));
+    if (out_buf == nullptr) return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "export_slot_state_into: null out_buf");
+    OASIS_TRY(q.sync());
+
+    const auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    int32_t seq = 0;
+    if (slot.allocated) {
+        seq = *slot.layers[0].d_seq_len.as<int32_t>();
+        if (seq < 0 || seq > q.cfg.max_seq_len) {
+            return q.fail(OasisMetalStatus::OUT_OF_RANGE, "export_slot_state_into: seq_len out of range");
+        }
+        for (size_t l = 1; l < slot.layers.size(); ++l) {
+            if (*slot.layers[l].d_seq_len.as<int32_t>() != seq) {
+                return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "export_slot_state_into: layer seq_len mismatch");
+            }
+        }
+    }
+    const int32_t n_pools = seq / q.cfg.kpool;
+    uint64_t payload = 0u;
+    if (!okq1_expected_payload_bytes(q.cfg, seq, &payload) ||
+        payload > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - sizeof(Okq1Header))) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "export_slot_state_into: payload size overflow");
+    }
+    const size_t total = sizeof(Okq1Header) + static_cast<size_t>(payload);
+    if (out_cap < total) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "export_slot_state_into: buffer too small");
+    }
+
+    uint8_t* w = out_buf + sizeof(Okq1Header);
+    auto emit = [&](const void* src, size_t n) {
+        if (n > 0) {
+            std::memcpy(w, src, n);
+            w += n;
+        }
+    };
+
+    if (seq > 0) {
+        const size_t H   = static_cast<size_t>(q.cfg.n_head_kv);
+        const size_t S   = static_cast<size_t>(q.cfg.max_seq_len);
+        const size_t Di  = static_cast<size_t>(q.cfg.head_dim_idx);
+        const size_t hkd = static_cast<size_t>(q.cfg.host_kv_dim());
+        const size_t su  = static_cast<size_t>(seq);
+        const size_t npu = static_cast<size_t>(n_pools);
+
+        // 1. Shared M-RoPE positions
+        emit(slot.host_idx_raw_pos.p, su * 4u * sizeof(int32_t));
+        // 2. Per-layer pooled indexer keys, raw FP16 indexer keys, per-head cold KV + scales
+        for (size_t l = 0; l < slot.layers.size(); ++l) {
+            const auto& st = slot.layers[l];
+            emit(st.d_idx_pooled.p, npu * Di * 2u);
+            emit(st.host_idx_raw_f16.p, su * Di * 2u);
+            for (size_t h = 0; h < H; ++h) {
+                const size_t off_kv = h * S * hkd;
+                const size_t off_sc = h * S * 4u;
+                emit(st.host_k_i8.p + off_kv, su * hkd);
+                emit(st.host_v_i8.p + off_kv, su * hkd);
+                emit(st.host_k_scale.p + off_sc, su * 4u);
+                emit(st.host_v_scale.p + off_sc, su * 4u);
+            }
+        }
+    }
+
+    if (static_cast<size_t>(w - (out_buf + sizeof(Okq1Header))) != static_cast<size_t>(payload)) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "export_slot_state_into: internal payload size mismatch");
+    }
+
+    Okq1Header hdr{};
+    std::memcpy(hdr.magic, "OKQ1\0\0\0\0", 8);
+    hdr.version        = 1u;
+    hdr.n_full_layers  = q.cfg.n_full_layers;
+    hdr.n_head_kv      = q.cfg.n_head_kv;
+    hdr.head_dim       = q.cfg.head_dim;
+    hdr.kpool          = q.cfg.kpool;
+    hdr.head_dim_idx   = q.cfg.head_dim_idx;
+    hdr.n_pos_per_embd = q.cfg.n_pos_per_embd;
+    hdr.host_quant     = static_cast<int32_t>(q.cfg.host_quant);
+    hdr.kv_dtype       = static_cast<int32_t>(q.cfg.kv_dtype);
+    hdr.seq_len        = seq;
+    hdr.n_pools        = n_pools;
+    hdr.payload_bytes  = payload;
+    hdr.wht_seed       = q.cfg.wht_seed;
+    hdr.reserved       = 0ULL;
+    hdr.payload_crc32  = okvs1_crc32(out_buf + sizeof(Okq1Header), static_cast<size_t>(payload));
+    std::memcpy(out_buf, &hdr, sizeof(hdr));
+    if (out_written != nullptr) *out_written = total;
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::export_slot_state(int32_t slot_id, std::vector<uint8_t>& out_bytes) {
+    size_t sz = 0;
+    OASIS_TRY(export_slot_state_size(slot_id, &sz));
+    out_bytes.resize(sz);
+    size_t written = 0;
+    return export_slot_state_into(slot_id, out_bytes.data(), out_bytes.size(), &written);
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::import_slot_state(int32_t slot_id, const uint8_t* data, size_t size) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot_usable(slot_id));
+    if (data == nullptr || size < sizeof(Okq1Header)) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: buffer too small for OKQ1 header");
+    }
+
+    // Fail-closed validation BEFORE mutating target slot!
+    Okq1Header hdr{};
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "OKQ1\0\0\0\0", 8) != 0) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: invalid OKQ1 magic");
+    }
+    if (hdr.version != 1u) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: unsupported OKQ1 version");
+    }
+    if (hdr.n_full_layers != q.cfg.n_full_layers || hdr.n_head_kv != q.cfg.n_head_kv ||
+        hdr.head_dim != q.cfg.head_dim || hdr.kpool != q.cfg.kpool ||
+        hdr.head_dim_idx != q.cfg.head_dim_idx || hdr.n_pos_per_embd != q.cfg.n_pos_per_embd ||
+        hdr.host_quant != static_cast<int32_t>(q.cfg.host_quant) ||
+        hdr.kv_dtype != static_cast<int32_t>(q.cfg.kv_dtype) ||
+        hdr.wht_seed != q.cfg.wht_seed || hdr.reserved != 0ULL) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: OKQ1 config or quantization mismatch");
+    }
+    if (hdr.seq_len < 0 || hdr.seq_len > q.cfg.max_seq_len) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "import_slot_state: seq_len out of range");
+    }
+    if (hdr.n_pools != hdr.seq_len / q.cfg.kpool) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: n_pools != seq_len / kpool");
+    }
+    const uint64_t avail = static_cast<uint64_t>(size - sizeof(Okq1Header));
+    uint64_t expect = 0u;
+    if (!okq1_expected_payload_bytes(q.cfg, hdr.seq_len, &expect) ||
+        hdr.payload_bytes != avail || hdr.payload_bytes != expect) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: payload size mismatch");
+    }
+    const uint8_t* payload = data + sizeof(Okq1Header);
+    if (okvs1_crc32(payload, static_cast<size_t>(hdr.payload_bytes)) != hdr.payload_crc32) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "import_slot_state: CRC32 mismatch (corrupted OKQ1 payload)");
+    }
+
+    // All validation passed; now apply to target slot.
+    OASIS_TRY(q.sync());
+    OASIS_TRY(q.ensure_slot_allocated(slot_id));
+    auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    q.reset_slot_tables_cpu(slot);
+
+    if (hdr.seq_len == 0) return OasisMetalStatus::OK;
+
+    const uint8_t* r = payload;
+    auto take = [&](void* dst, size_t n) {
+        if (n > 0) {
+            std::memcpy(dst, r, n);
+            r += n;
+        }
+    };
+
+    const size_t H   = static_cast<size_t>(q.cfg.n_head_kv);
+    const size_t S   = static_cast<size_t>(q.cfg.max_seq_len);
+    const size_t Di  = static_cast<size_t>(q.cfg.head_dim_idx);
+    const size_t hkd = static_cast<size_t>(q.cfg.host_kv_dim());
+    const size_t su  = static_cast<size_t>(hdr.seq_len);
+    const size_t npu = static_cast<size_t>(hdr.n_pools);
+    const int32_t R_raw = OasisMetalQsaConfig::kRecentTailRing;
+    const int32_t restore_cnt = std::min<int32_t>(hdr.seq_len, R_raw);
+    const int32_t ring_lo = hdr.seq_len - restore_cnt;
+
+    auto fail_reset_slot = [&](OasisMetalStatus s) -> OasisMetalStatus {
+        const std::string orig_err = q.err;
+        (void) q.sync();
+        q.reset_slot_tables_cpu(slot);
+        q.err = orig_err;
+        return s;
+    };
+
+    take(slot.host_idx_raw_pos.p, su * 4u * sizeof(int32_t));
+    for (size_t l = 0; l < slot.layers.size(); ++l) {
+        auto& st = slot.layers[l];
+        take(st.d_idx_pooled.p, npu * Di * 2u);
+        take(st.host_idx_raw_f16.p, su * Di * 2u);
+        for (size_t h = 0; h < H; ++h) {
+            const size_t off_kv = h * S * hkd;
+            const size_t off_sc = h * S * 4u;
+            take(st.host_k_i8.p + off_kv, su * hkd);
+            take(st.host_v_i8.p + off_kv, su * hkd);
+            take(st.host_k_scale.p + off_sc, su * 4u);
+            take(st.host_v_scale.p + off_sc, su * 4u);
+        }
+        if (OasisMetalStatus s = q.dispatch_restore_rings(slot, st, hdr.seq_len, restore_cnt);
+            s != OasisMetalStatus::OK) {
+            return fail_reset_slot(s);
+        }
+        OasisKArgs aa = q.base_args();
+        aa.qsa_set_abs = 1;
+        aa.qsa_abs_val = hdr.seq_len;
+        aa.qsa_set_rlo_abs = 1;
+        aa.qsa_rlo_abs_val = ring_lo;
+        if (OasisMetalStatus s = q.disp("oasis_qsa_advance_seq_len", 1, 1, aa, {st.d_seq_len.p, st.d_ring_lo.p});
+            s != OasisMetalStatus::OK) {
+            return fail_reset_slot(s);
+        }
+        st.seq_len = hdr.seq_len;
+        st.device_state_dirty = false;
+    }
+    if (OasisMetalStatus s = q.sync(); s != OasisMetalStatus::OK) {
+        return fail_reset_slot(s);
+    }
+    return OasisMetalStatus::OK;
+}
+
+// ---------------------------------------------------------------------------
+// Views & Scratch Allocation
+// ---------------------------------------------------------------------------
+OasisMetalStatus OasisMetalQsaMultiSlotPool::get_hot_kv_ptrs(int32_t layer, OasisMetalHotKvView* out_view) const {
+    const auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    if (out_view == nullptr) return OasisMetalStatus::INVALID_ARGUMENT;
+
+    const size_t li = static_cast<size_t>(layer);
+    const size_t elem_sz = 2u;
+    const int64_t D = q.cfg.head_dim;
+    const int64_t N = q.cfg.hot_kv_len();
+    const int64_t H = q.cfg.n_head_kv;
+
+    *out_view = OasisMetalHotKvView{};
+    out_view->k_data        = q.stacked_hot_k[li].p;
+    out_view->v_data        = q.stacked_hot_v[li].p;
+    out_view->mask_f16_data = q.stacked_hot_mask[li].p;
+    out_view->rel_pos_data  = nullptr;
+
+    auto& ctx = Ctx::get();
+    ctx.resolve(out_view->k_data, &out_view->k_mtl_buffer, &out_view->k_offset);
+    ctx.resolve(out_view->v_data, &out_view->v_mtl_buffer, &out_view->v_offset);
+    ctx.resolve(out_view->mask_f16_data, &out_view->mask_mtl_buffer, &out_view->mask_offset);
+
+    out_view->ne[0] = D;
+    out_view->ne[1] = N;
+    out_view->ne[2] = H;
+    out_view->ne[3] = q.n_slots;
+    out_view->nb[0] = elem_sz;
+    out_view->nb[1] = static_cast<size_t>(D) * elem_sz;
+    out_view->nb[2] = static_cast<size_t>(D) * static_cast<size_t>(N) * elem_sz;
+    out_view->nb[3] = static_cast<size_t>(D) * static_cast<size_t>(N) * static_cast<size_t>(H) * elem_sz;
+
+    out_view->mask_ne[0] = N;
+    out_view->mask_ne[1] = 1;
+    out_view->mask_ne[2] = 1;
+    out_view->mask_ne[3] = q.n_slots;
+    out_view->mask_nb[0] = elem_sz;
+    out_view->mask_nb[1] = static_cast<size_t>(N) * elem_sz;
+    out_view->mask_nb[2] = static_cast<size_t>(N) * elem_sz;
+    out_view->mask_nb[3] = static_cast<size_t>(N) * elem_sz;
+
+    out_view->logical_seq_len = q.slots[0].allocated ? q.slots[0].layers[li].seq_len : 0;
+    out_view->hot_kv_len      = static_cast<int32_t>(N);
+    out_view->dtype           = q.cfg.kv_dtype;
+    out_view->layout          = OasisMetalLayout::GGML_HND;
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::ensure_decode_gather(
+        void** out_k, void** out_v, void** out_mask, size_t* out_kv_bytes, size_t* out_mask_bytes) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    const size_t kv_bytes = static_cast<size_t>(q.n_slots) * static_cast<size_t>(q.cfg.hot_slab_bytes());
+    const size_t mask_bytes = static_cast<size_t>(q.n_slots) * static_cast<size_t>(q.cfg.hot_kv_len()) * 2u;
+    if (q.decode_gather_k.p == nullptr) {
+        if (!q.alloc(q.decode_gather_k, kv_bytes) ||
+            !q.alloc(q.decode_gather_v, kv_bytes) ||
+            !q.alloc(q.decode_gather_mask, mask_bytes)) {
+            q.release(q.decode_gather_k);
+            q.release(q.decode_gather_v);
+            q.release(q.decode_gather_mask);
+            return q.fail(OasisMetalStatus::METAL_ERROR, "ensure_decode_gather: allocation failed");
+        }
+    }
+    if (out_k)          *out_k          = q.decode_gather_k.p;
+    if (out_v)          *out_v          = q.decode_gather_v.p;
+    if (out_mask)       *out_mask       = q.decode_gather_mask.p;
+    if (out_kv_bytes)   *out_kv_bytes   = kv_bytes;
+    if (out_mask_bytes) *out_mask_bytes = mask_bytes;
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::ensure_verify_scratch(
+        int32_t n_batch_slots, int32_t verify_tokens_per_seq,
+        void** out_k, void** out_v, void** out_mask,
+        size_t* out_kv_bytes, size_t* out_mask_bytes, int32_t* out_kv_len) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (n_batch_slots < 1 || n_batch_slots > q.n_slots ||
+        verify_tokens_per_seq < 2 || verify_tokens_per_seq > kMaxVerifyTokens) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_verify_scratch: invalid batch_slots or verify_tokens_per_seq");
+    }
+
+    const int32_t v_pages = std::min<int32_t>(q.cfg.max_pools(), verify_tokens_per_seq * q.cfg.n_top_pool());
+    const int32_t raw_kv  = v_pages * q.cfg.kpool + q.cfg.kpool + verify_tokens_per_seq;
+    const int32_t kv_len  = ((raw_kv + 255) / 256) * 256;
+
+    const int32_t req_q = n_batch_slots * verify_tokens_per_seq;
+    const int32_t req_new = n_batch_slots * ((verify_tokens_per_seq + q.cfg.kpool - 1) / q.cfg.kpool);
+    OASIS_TRY(q.ensure_work_scratch(req_q, req_new));
+
+    if (q.verify_k.p == nullptr || n_batch_slots > q.verify_cap_slots ||
+        verify_tokens_per_seq > q.verify_cap_k || kv_len > q.verify_cap_kv_len) {
+        q.release_verify_scratch();
+        const size_t kv_bytes   = static_cast<size_t>(n_batch_slots) * static_cast<size_t>(q.cfg.n_head_kv) *
+                                  static_cast<size_t>(kv_len) * static_cast<size_t>(q.cfg.head_dim) * 2u;
+        const size_t mask_bytes = static_cast<size_t>(n_batch_slots) * static_cast<size_t>(verify_tokens_per_seq) *
+                                  static_cast<size_t>(kv_len) * 2u;
+        const size_t mp         = static_cast<size_t>(q.cfg.max_pools());
+
+        if (!q.alloc(q.verify_k, kv_bytes) ||
+            !q.alloc(q.verify_v, kv_bytes) ||
+            !q.alloc(q.verify_mask, mask_bytes) ||
+            !q.alloc(q.d_verify_union_pools, static_cast<size_t>(n_batch_slots) * static_cast<size_t>(v_pages) * 4u) ||
+            !q.alloc(q.d_verify_union_count, static_cast<size_t>(n_batch_slots) * 4u) ||
+            !q.alloc(q.d_verify_pool_epoch,  static_cast<size_t>(n_batch_slots) * mp * 4u) ||
+            !q.alloc(q.d_verify_pool_u,      static_cast<size_t>(n_batch_slots) * mp * 4u) ||
+            !q.alloc(q.d_verify_cur_epoch,   static_cast<size_t>(n_batch_slots) * 4u)) {
+            q.release_verify_scratch();
+            return q.fail(OasisMetalStatus::METAL_ERROR, "ensure_verify_scratch: allocation failed");
+        }
+        q.verify_kv_bytes    = kv_bytes;
+        q.verify_mask_bytes  = mask_bytes;
+        q.verify_cap_kv_len  = kv_len;
+        q.verify_cap_v_pages = v_pages;
+        q.verify_cap_k       = verify_tokens_per_seq;
+        q.verify_cap_slots   = n_batch_slots;
+    }
+
+    if (out_k)          *out_k          = q.verify_k.p;
+    if (out_v)          *out_v          = q.verify_v.p;
+    if (out_mask)       *out_mask       = q.verify_mask.p;
+    if (out_kv_bytes)   *out_kv_bytes   = q.verify_kv_bytes;
+    if (out_mask_bytes) *out_mask_bytes = q.verify_mask_bytes;
+    if (out_kv_len)     *out_kv_len     = q.verify_cap_kv_len;
+    return OasisMetalStatus::OK;
+}
+
+void OasisMetalQsaMultiSlotPool::release_verify_scratch() {
+    if (impl_ && impl_->initialized) impl_->release_verify_scratch();
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::ensure_pool_io_scratch(
+        int32_t min_new_cap, void** out_pooled_raw, void** out_new_pool_pos,
+        size_t* out_raw_bytes, size_t* out_pos_bytes, int32_t* out_cap_new) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (min_new_cap < 1) min_new_cap = 1;
+    if (min_new_cap > q.work_new_cap) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "ensure_pool_io_scratch: min_new_cap exceeds max_pools");
+    }
+    const int32_t n_planes = std::max<int32_t>(1, q.cfg.n_pos_per_embd);
+    if (min_new_cap > q.pool_io_cap) {
+        OASIS_TRY(q.sync());
+        q.release(q.d_pooled_raw_buf);
+        q.release(q.d_new_pool_pos_buf);
+        q.pool_io_cap = 0;
+        if (!q.alloc(q.d_pooled_raw_buf, static_cast<size_t>(min_new_cap) * static_cast<size_t>(q.cfg.head_dim_idx) * 4u) ||
+            !q.alloc(q.d_new_pool_pos_buf, static_cast<size_t>(min_new_cap) * static_cast<size_t>(n_planes) * 4u)) {
+            q.release(q.d_pooled_raw_buf);
+            q.release(q.d_new_pool_pos_buf);
+            return q.fail(OasisMetalStatus::METAL_ERROR, "ensure_pool_io_scratch: allocation failed");
+        }
+        q.pool_io_cap = min_new_cap;
+    }
+    if (out_pooled_raw)   *out_pooled_raw   = q.d_pooled_raw_buf.p;
+    if (out_new_pool_pos) *out_new_pool_pos = q.d_new_pool_pos_buf.p;
+    if (out_raw_bytes)    *out_raw_bytes    = static_cast<size_t>(q.pool_io_cap) * static_cast<size_t>(q.cfg.head_dim_idx) * 4u;
+    if (out_pos_bytes)    *out_pos_bytes    = static_cast<size_t>(q.pool_io_cap) * static_cast<size_t>(n_planes) * 4u;
+    if (out_cap_new)      *out_cap_new      = q.pool_io_cap;
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::ensure_prefill_scratch(
+        int32_t n_tokens, int32_t q_tile,
+        void** out_k, void** out_v, void** out_mask,
+        size_t* out_kv_bytes, size_t* out_mask_bytes,
+        int32_t* out_kv_len, int32_t* out_p_cap) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (n_tokens < 1 || q_tile < 1) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "ensure_prefill_scratch: invalid n_tokens or q_tile");
+    }
+
+    const int32_t p_cap  = q.cfg.prefill_cache_pages();
+    const int32_t mask_q = std::max<int32_t>(q_tile, 128);
+    const int32_t raw_kv = p_cap * q.cfg.kpool + q.cfg.kpool + n_tokens;
+    const int32_t kv_len = ((raw_kv + 255) / 256) * 256;
+
+    const int32_t req_new = (n_tokens + q.cfg.kpool - 1) / q.cfg.kpool;
+    if (req_new > q.work_new_cap) {
+        return q.fail(OasisMetalStatus::OUT_OF_RANGE, "ensure_prefill_scratch: n_tokens exceeds max_seq_len pools");
+    }
+
+    if (q.prefill_k.p == nullptr || q.d_pf_scores_scratch.p == nullptr ||
+        n_tokens > q.prefill_cap_tokens || mask_q > q.prefill_cap_q_tile ||
+        mask_q > q.pf_work_q_cap || kv_len > q.prefill_cap_kv_len || p_cap > q.pf_p_cap) {
+        q.release_prefill_scratch();
+        const size_t kv_bytes   = static_cast<size_t>(q.cfg.n_head_kv) * static_cast<size_t>(kv_len) *
+                                  static_cast<size_t>(q.cfg.head_dim) * 2u;
+        const size_t mask_bytes = static_cast<size_t>(mask_q) * static_cast<size_t>(kv_len) * 2u;
+        const size_t mp         = static_cast<size_t>(q.cfg.max_pools());
+        const size_t ntp        = static_cast<size_t>(q.cfg.n_top_pool());
+
+        if (!q.alloc(q.prefill_k, kv_bytes) ||
+            !q.alloc(q.prefill_v, kv_bytes) ||
+            !q.alloc(q.prefill_mask, mask_bytes) ||
+            !q.alloc(q.d_pf_scores_scratch, static_cast<size_t>(mask_q) * mp * 4u) ||
+            !q.alloc(q.d_pf_topk_scratch,   static_cast<size_t>(mask_q) * ntp * 4u) ||
+            !q.alloc(q.d_pf_slot_to_pool,   static_cast<size_t>(p_cap) * 4u) ||
+            !q.alloc(q.d_pf_pool_to_slot,   mp * 4u) ||
+            !q.alloc(q.d_pf_pool_gen,       mp * 4u) ||
+            !q.alloc(q.d_pf_slot_ref,       static_cast<size_t>(p_cap)) ||
+            !q.alloc(q.d_pf_slot_epoch,     static_cast<size_t>(p_cap) * 4u) ||
+            !q.alloc(q.d_pf_clock_hand,     4u) ||
+            !q.alloc(q.d_pf_cur_epoch,      4u) ||
+            !q.alloc(q.d_pf_gen,            4u) ||
+            !q.alloc(q.d_pf_last_topk,      ntp * 4u)) {
+            q.release_prefill_scratch();
+            return q.fail(OasisMetalStatus::METAL_ERROR, "ensure_prefill_scratch: allocation failed");
+        }
+        q.prefill_kv_bytes   = kv_bytes;
+        q.prefill_mask_bytes = mask_bytes;
+        q.prefill_cap_kv_len = kv_len;
+        q.prefill_cap_tokens = n_tokens;
+        q.prefill_cap_q_tile = mask_q;
+        q.pf_work_q_cap      = mask_q;
+        q.pf_p_cap           = p_cap;
+    }
+
+    if (out_k)          *out_k          = q.prefill_k.p;
+    if (out_v)          *out_v          = q.prefill_v.p;
+    if (out_mask)       *out_mask       = q.prefill_mask.p;
+    if (out_kv_bytes)   *out_kv_bytes   = q.prefill_kv_bytes;
+    if (out_mask_bytes) *out_mask_bytes = q.prefill_mask_bytes;
+    if (out_kv_len)     *out_kv_len     = q.prefill_cap_kv_len;
+    if (out_p_cap)      *out_p_cap      = q.pf_p_cap;
+    return OasisMetalStatus::OK;
+}
+
+void OasisMetalQsaMultiSlotPool::release_prefill_scratch() {
+    if (impl_ && impl_->initialized) impl_->release_prefill_scratch();
+}
+
+// ---------------------------------------------------------------------------
+// Execution Stage 1: pool_raw_mean_f32
+// ---------------------------------------------------------------------------
+OasisMetalStatus OasisMetalQsaMultiSlotPool::pool_raw_mean_f32(
+        int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+        int32_t b_seq, int32_t k_per_seq, int32_t n_new_cap, bool is_graph,
+        const float* k_raw_dev, const int32_t* inp_pos_dev,
+        float* out_pooled_raw_dev, int32_t* out_new_pool_pos_dev, void* cmd_buf) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    if (b_seq < 1 || k_per_seq < 1 || n_new_cap < 1 || !k_raw_dev || !inp_pos_dev ||
+        !out_pooled_raw_dev || !out_new_pool_pos_dev) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "pool_raw_mean_f32: invalid arguments");
+    }
+    if (is_graph && b_seq != 1) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "pool_raw_mean_f32: graph mode requires b_seq == 1");
+    }
+    const int32_t m_per_slot = (k_per_seq + q.cfg.kpool - 1) / q.cfg.kpool;
+    if (b_seq * m_per_slot > n_new_cap || n_new_cap > q.work_new_cap) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "pool_raw_mean_f32: invalid n_new_cap");
+    }
+
+    for (int32_t b = 0; b < b_seq; ++b) {
+        const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
+        OASIS_TRY(q.ensure_slot_allocated(sid));
+    }
+
+    OASIS_SCOPE(q, cmd_buf);
+    void* d_new_ids = q.d_layer_new_pool_ids[static_cast<size_t>(layer)].p;
+
+    for (int32_t b = 0; b < b_seq; ++b) {
+        const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
+        auto& slot = q.slots[static_cast<size_t>(sid)];
+        auto& st = slot.layers[static_cast<size_t>(layer)];
+        const int32_t eager_pos = is_graph ? 0 : (start_positions ? start_positions[b] : st.seq_len);
+
+        OasisKArgs a = q.base_args();
+        a.qsa_read_dev_len = is_graph ? 1 : 0;
+        a.qsa_eager_pos = eager_pos;
+        a.qsa_slot_batch_idx = b;
+        a.qsa_b_seq = b_seq;
+        a.qsa_k_per_seq = k_per_seq;
+        a.qsa_m_per_slot = m_per_slot;
+        a.qsa_n_new_cap = n_new_cap;
+
+        OASIS_TRY(q.disp("oasis_qsa_compute_pool_means", static_cast<uint32_t>((m_per_slot + 7) / 8), 1, a,
+                         {k_raw_dev, inp_pos_dev, st.d_idx_raw_ring.p, st.d_idx_raw_pos_ring.p,
+                          st.d_seq_len.p, out_pooled_raw_dev, out_new_pool_pos_dev, d_new_ids}));
+
+        a.qsa_has_host_pos = (layer == 0) ? 1 : 0;
+        OASIS_TRY(q.disp("oasis_qsa_store_raw_idx", static_cast<uint32_t>((k_per_seq + 7) / 8), 1, a,
+                         {k_raw_dev, inp_pos_dev, st.d_idx_raw_ring.p, st.d_idx_raw_pos_ring.p,
+                          st.host_idx_raw_f16.p, (layer == 0) ? slot.host_idx_raw_pos.p : nullptr,
+                          st.d_seq_len.p}));
+    }
+    return OasisMetalStatus::OK;
+}
+
+// ---------------------------------------------------------------------------
+// Execution Stage 2a: decode_prepare_f32 (K=1 per slot)
+// ---------------------------------------------------------------------------
+OasisMetalStatus OasisMetalQsaMultiSlotPool::decode_prepare_f32(
+        int32_t layer, const int32_t* slot_ids, const int32_t* positions,
+        int32_t b_dec, int32_t n_new_cap, bool is_graph,
+        const float* pooled_new_dev, const float* q_idx_dev,
+        const float* k_cur_dev, const float* v_cur_dev,
+        void* gather_k, void* gather_v, void* gather_mask, void* cmd_buf) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    if (b_dec < 1 || b_dec > q.n_slots || (is_graph && b_dec != 1) ||
+        b_dec > q.work_q_cap || b_dec > q.work_new_cap ||
+        !pooled_new_dev || !q_idx_dev || !k_cur_dev || !v_cur_dev) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "decode_prepare_f32: invalid arguments");
+    }
+    (void)n_new_cap;
+
+    for (int32_t b = 0; b < b_dec; ++b) {
+        const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
+        OASIS_TRY(q.ensure_slot_allocated(sid));
+        const auto& st = q.slots[static_cast<size_t>(sid)].layers[static_cast<size_t>(layer)];
+        const int32_t eager_pos = is_graph ? 0 : (positions ? positions[b] : st.seq_len);
+        if (!is_graph && (eager_pos < 0 || eager_pos >= q.cfg.max_seq_len)) {
+            return q.fail(OasisMetalStatus::OUT_OF_RANGE, "decode_prepare_f32: position out of range");
+        }
+    }
+
+    OASIS_SCOPE(q, cmd_buf);
+    void* d_new_ids = q.d_layer_new_pool_ids[static_cast<size_t>(layer)].p;
+    const int32_t N_hot = q.cfg.hot_kv_len();
+    const size_t kv_slice_bytes = static_cast<size_t>(q.cfg.hot_slab_bytes());
+    const size_t mask_slice_bytes = static_cast<size_t>(N_hot) * 2u;
+
+    for (int32_t b = 0; b < b_dec; ++b) {
+        const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
+        auto& st = q.slots[static_cast<size_t>(sid)].layers[static_cast<size_t>(layer)];
+        const int32_t eager_pos = is_graph ? 0 : (positions ? positions[b] : st.seq_len);
+
+        // 1. Scatter newly completed pooled key
+        {
+            OasisKArgs a = q.base_args();
+            a.qsa_out_offset = b;
+            a.qsa_m_per_slot = 1;
+            OASIS_TRY(q.disp("oasis_qsa_scatter_pooled_keys", 1, 1, a,
+                             {pooled_new_dev, d_new_ids, st.d_idx_pooled.p}));
+        }
+
+        // 2. Append KV token + advance d_seq_len / d_ring_lo
+        OASIS_TRY(q.dispatch_append_kv(st, k_cur_dev, v_cur_dev, eager_pos, is_graph, true, b, 1));
+
+        // 3. Causal lightning-indexer score
+        {
+            const int32_t vis_est = is_graph ? q.cfg.max_pools() : ((eager_pos + 1) / q.cfg.kpool);
+            const int32_t gx = std::max<int32_t>(1, std::min<int32_t>(32, (vis_est + 7) / 8));
+            OasisKArgs a = q.base_args();
+            a.qsa_read_dev_len = 1;
+            a.qsa_eager_pos = eager_pos + 1;
+            a.qsa_q_base_off = b;
+            a.qsa_n_q = 1;
+            a.causal = 1;
+            a.qsa_grid_x = gx;
+            OASIS_TRY(q.disp("oasis_qsa_score_pools", static_cast<uint32_t>(gx), 1, a,
+                             {q_idx_dev, st.d_idx_pooled.p, q.d_scores_scratch.p, st.d_seq_len.p}));
+        }
+
+        // 4. Exact 3-pass radix Top-K
+        {
+            OasisKArgs a = q.base_args();
+            a.qsa_read_dev_len = 1;
+            a.qsa_eager_pos = eager_pos;
+            a.qsa_n_q = 1;
+            a.causal = 1;
+            OASIS_TRY(q.disp("oasis_qsa_radix_topk", 1, 1, a,
+                             {q.d_scores_scratch.p, q.d_topk_scratch.p, st.d_seq_len.p}));
+        }
+
+        // 5. CLOCK hit/miss planner
+        {
+            OasisKArgs a = q.base_args();
+            OASIS_TRY(q.disp("oasis_qsa_clock_plan_decode", 1, 1, a,
+                             {q.d_topk_scratch.p, st.d_slot_to_pool.p, st.d_pool_to_slot.p,
+                              st.d_slot_ref.p, st.d_slot_epoch.p, st.d_clock_hand.p, st.d_cur_epoch.p,
+                              st.d_hit_counter.p, st.d_miss_counter.p,
+                              q.d_miss_pools.p, q.d_miss_slots.p, q.d_miss_count.p}));
+        }
+
+        // 6. Miss-only fill into CLOCK hot slab
+        const int32_t fill_gx = std::min<int32_t>(64, std::max<int32_t>(1, (q.cfg.n_top_pool() + 1) / 2));
+        OASIS_TRY(q.dispatch_fill_miss(st, true, true, eager_pos + 1, st.hot_k, st.hot_v, fill_gx, N_hot));
+
+        // 7. Open-tail copy + compact FP16 decode mask
+        {
+            OasisKArgs a = q.base_args();
+            OASIS_TRY(q.disp("oasis_qsa_decode_tail_and_mask", 1, 1, a,
+                             {st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                              st.hot_k, st.hot_v, st.hot_mask,
+                              q.d_topk_scratch.p, st.d_pool_to_slot.p, st.d_seq_len.p}));
+        }
+
+        // Optional gather for non-contiguous multi-slot decode
+        if (gather_k && gather_v && gather_mask) {
+            const size_t bi = static_cast<size_t>(b);
+            OASIS_TRY(q.copy_u16(static_cast<uint8_t*>(gather_k) + bi * kv_slice_bytes, st.hot_k, kv_slice_bytes / 2u));
+            OASIS_TRY(q.copy_u16(static_cast<uint8_t*>(gather_v) + bi * kv_slice_bytes, st.hot_v, kv_slice_bytes / 2u));
+            OASIS_TRY(q.copy_u16(static_cast<uint8_t*>(gather_mask) + bi * mask_slice_bytes, st.hot_mask, mask_slice_bytes / 2u));
+        }
+
+        if (is_graph) {
+            st.device_state_dirty = true;
+        } else {
+            st.seq_len = eager_pos + 1;
+            st.device_state_dirty = false;
+        }
+    }
+    return OasisMetalStatus::OK;
+}
+
+// ---------------------------------------------------------------------------
+// Execution Stage 2b: verify_prepare_f32 (K=2..32 MTP verify)
+// ---------------------------------------------------------------------------
+OasisMetalStatus OasisMetalQsaMultiSlotPool::verify_prepare_f32(
+        int32_t layer, const int32_t* slot_ids, const int32_t* start_positions,
+        int32_t b_seq, int32_t k_per_seq, int32_t n_new_cap,
+        int32_t verify_kv_len, bool causal, bool is_graph,
+        const float* pooled_new_dev, const float* q_idx_dev,
+        const float* k_cur_dev, const float* v_cur_dev,
+        void* dst_k_dev, void* dst_v_dev, void* dst_mask_dev, void* cmd_buf) {
+    auto& q = *impl_;
+    if (!q.initialized) return OasisMetalStatus::NOT_INITIALIZED;
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    const int32_t m_per_slot = (k_per_seq + q.cfg.kpool - 1) / q.cfg.kpool;
+    const int32_t MP = q.cfg.max_pools();
+    const int32_t V_pages = std::min<int32_t>(MP, k_per_seq * q.cfg.n_top_pool());
+    const int32_t min_verify_kv = V_pages * q.cfg.kpool + q.cfg.kpool + k_per_seq;
+    if (b_seq < 1 || b_seq > q.verify_cap_slots || (is_graph && b_seq != 1) ||
+        k_per_seq < 2 || k_per_seq > q.verify_cap_k ||
+        verify_kv_len < min_verify_kv || verify_kv_len > q.verify_cap_kv_len ||
+        b_seq * k_per_seq > q.work_q_cap || b_seq * m_per_slot > q.work_new_cap ||
+        !pooled_new_dev || !q_idx_dev || !k_cur_dev || !v_cur_dev ||
+        !dst_k_dev || !dst_v_dev || !dst_mask_dev) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "verify_prepare_f32: invalid arguments or verify scratch not sized");
+    }
+    (void)n_new_cap;
+
+    for (int32_t b = 0; b < b_seq; ++b) {
+        const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
+        OASIS_TRY(q.ensure_slot_allocated(sid));
+        const auto& st = q.slots[static_cast<size_t>(sid)].layers[static_cast<size_t>(layer)];
+        const int32_t eager_pos = is_graph ? 0 : (start_positions ? start_positions[b] : st.seq_len);
+        if (!is_graph && (eager_pos < 0 || eager_pos + k_per_seq > q.cfg.max_seq_len)) {
+            return q.fail(OasisMetalStatus::OUT_OF_RANGE, "verify_prepare_f32: range out of bounds");
+        }
+    }
+
+    OASIS_SCOPE(q, cmd_buf);
+    void* d_new_ids = q.d_layer_new_pool_ids[static_cast<size_t>(layer)].p;
+    const size_t v_kv_slice   = static_cast<size_t>(q.cfg.n_head_kv) * static_cast<size_t>(verify_kv_len) *
+                                static_cast<size_t>(q.cfg.head_dim) * 2u;
+    const size_t v_mask_slice = static_cast<size_t>(k_per_seq) * static_cast<size_t>(verify_kv_len) * 2u;
+
+    for (int32_t b = 0; b < b_seq; ++b) {
+        const int32_t sid = is_graph ? 0 : (slot_ids ? slot_ids[b] : 0);
+        auto& st = q.slots[static_cast<size_t>(sid)].layers[static_cast<size_t>(layer)];
+        const int32_t eager_pos = is_graph ? 0 : (start_positions ? start_positions[b] : st.seq_len);
+
+        void* vk_b = static_cast<uint8_t*>(dst_k_dev) + static_cast<size_t>(b) * v_kv_slice;
+        void* vv_b = static_cast<uint8_t*>(dst_v_dev) + static_cast<size_t>(b) * v_kv_slice;
+        void* vm_b = static_cast<uint8_t*>(dst_mask_dev) + static_cast<size_t>(b) * v_mask_slice;
+
+        int32_t*  u_pools_b = q.d_verify_union_pools.as<int32_t>() + static_cast<size_t>(b) * static_cast<size_t>(q.verify_cap_v_pages);
+        int32_t*  u_cnt_b   = q.d_verify_union_count.as<int32_t>() + b;
+        uint32_t* p_ep_b    = q.d_verify_pool_epoch.as<uint32_t>() + static_cast<size_t>(b) * static_cast<size_t>(MP);
+        int32_t*  p_u_b     = q.d_verify_pool_u.as<int32_t>()      + static_cast<size_t>(b) * static_cast<size_t>(MP);
+        uint32_t* cur_ep_b  = q.d_verify_cur_epoch.as<uint32_t>()  + b;
+
+        // 1. Scatter newly completed pooled keys
+        {
+            OasisKArgs a = q.base_args();
+            a.qsa_out_offset = b * m_per_slot;
+            a.qsa_m_per_slot = m_per_slot;
+            OASIS_TRY(q.disp("oasis_qsa_scatter_pooled_keys", static_cast<uint32_t>((m_per_slot + 7) / 8), 1, a,
+                             {pooled_new_dev, d_new_ids, st.d_idx_pooled.p}));
+        }
+
+        // 2. Append K tokens + advance d_seq_len / d_ring_lo
+        OASIS_TRY(q.dispatch_append_kv(st, k_cur_dev, v_cur_dev, eager_pos, is_graph, true, b, k_per_seq));
+
+        // 3. Score K queries against d_idx_pooled
+        {
+            const int32_t vis_est = is_graph ? MP : ((eager_pos + k_per_seq) / q.cfg.kpool);
+            const int32_t gx = std::max<int32_t>(1, std::min<int32_t>(32, (vis_est + 7) / 8));
+            OasisKArgs a = q.base_args();
+            a.qsa_read_dev_len = 1;
+            a.qsa_eager_pos = eager_pos + k_per_seq;
+            a.qsa_q_base_off = b * k_per_seq;
+            a.qsa_n_q = k_per_seq;
+            a.causal = causal ? 1 : 0;
+            a.qsa_grid_x = gx;
+            OASIS_TRY(q.disp("oasis_qsa_score_pools", static_cast<uint32_t>(gx), static_cast<uint32_t>(k_per_seq), a,
+                             {q_idx_dev, st.d_idx_pooled.p, q.d_scores_scratch.p, st.d_seq_len.p}));
+        }
+
+        // 4. Exact 3-pass radix Top-K for all K queries
+        {
+            OasisKArgs a = q.base_args();
+            a.qsa_read_dev_len = 1;
+            a.qsa_eager_pos = eager_pos;
+            a.qsa_n_q = k_per_seq;
+            a.causal = causal ? 1 : 0;
+            OASIS_TRY(q.disp("oasis_qsa_radix_topk", static_cast<uint32_t>(k_per_seq), 1, a,
+                             {q.d_scores_scratch.p, q.d_topk_scratch.p, st.d_seq_len.p}));
+        }
+
+        // 5. Deduplicate prior-pool union + plan CLOCK warmup for last verify token
+        {
+            OasisKArgs a = q.base_args();
+            a.qsa_k_per_seq = k_per_seq;
+            a.qsa_V_pages = V_pages;
+            OASIS_TRY(q.disp("oasis_qsa_verify_union_plan", 1, 1, a,
+                             {q.d_topk_scratch.p, st.d_seq_len.p, p_ep_b, p_u_b, cur_ep_b, u_pools_b, u_cnt_b,
+                              st.d_slot_to_pool.p, st.d_pool_to_slot.p, st.d_slot_ref.p, st.d_slot_epoch.p,
+                              st.d_clock_hand.p, st.d_cur_epoch.p, st.d_hit_counter.p, st.d_miss_counter.p,
+                              q.d_miss_pools.p, q.d_miss_slots.p, q.d_miss_count.p}));
+        }
+
+        // 6. Fill CLOCK misses first
+        const int32_t fill_gx = std::min<int32_t>(64, std::max<int32_t>(1, (q.cfg.n_top_pool() + 1) / 2));
+        OASIS_TRY(q.dispatch_fill_miss(st, true, true, eager_pos + k_per_seq, st.hot_k, st.hot_v, fill_gx, q.cfg.hot_kv_len()));
+
+        // 7. Assemble exact deduplicated union into verify_k/v
+        {
+            const int32_t gx = std::min<int32_t>(64, std::max<int32_t>(1, (V_pages + 3) / 4));
+            OasisKArgs a = q.base_args();
+            a.qsa_verify_kv_len = verify_kv_len;
+            a.qsa_grid_x = gx;
+            if (q.cfg.host_quant == OasisMetalHostQuant::WHT_INT4) {
+                OASIS_TRY(q.disp("oasis_qsa_verify_fill_union_wht4", static_cast<uint32_t>(gx), static_cast<uint32_t>(q.cfg.n_head_kv), a,
+                                 {u_pools_b, u_cnt_b, st.d_pool_to_slot.p, st.d_slot_to_pool.p,
+                                  st.hot_k, st.hot_v, st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                                  st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                                  q.d_wht_signs.p, st.d_seq_len.p, st.d_ring_lo.p, vk_b, vv_b}));
+            } else {
+                OASIS_TRY(q.disp("oasis_qsa_verify_fill_union_int8", static_cast<uint32_t>(gx), static_cast<uint32_t>(q.cfg.n_head_kv), a,
+                                 {u_pools_b, u_cnt_b, st.d_pool_to_slot.p, st.d_slot_to_pool.p,
+                                  st.hot_k, st.hot_v, st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                                  st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                                  st.d_seq_len.p, st.d_ring_lo.p, vk_b, vv_b}));
+            }
+        }
+
+        // 8. Copy boundary + K new tokens and build exact causal FP16 verify mask
+        {
+            OasisKArgs a = q.base_args();
+            a.qsa_k_per_seq = k_per_seq;
+            a.qsa_verify_kv_len = verify_kv_len;
+            a.qsa_V_pages = V_pages;
+            a.causal = causal ? 1 : 0;
+            OASIS_TRY(q.disp("oasis_qsa_verify_tail_and_mask", static_cast<uint32_t>(k_per_seq), 1, a,
+                             {st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p, vk_b, vv_b, vm_b,
+                              q.d_topk_scratch.p, p_u_b, st.d_seq_len.p}));
+        }
+
+        if (is_graph) {
+            st.device_state_dirty = true;
+        } else {
+            st.seq_len = eager_pos + k_per_seq;
+            st.device_state_dirty = false;
+        }
+    }
+    return OasisMetalStatus::OK;
+}
+
+// ---------------------------------------------------------------------------
+// Execution Stage 2c: Tier-2 Block-Union Sparse Prefill (Setup / Tile / Commit)
+// ---------------------------------------------------------------------------
+OasisMetalStatus OasisMetalQsaMultiSlotPool::prefill_setup_f32(
+        int32_t slot_id, int32_t layer, int32_t start_pos, int32_t n_tokens,
+        int32_t n_new_cap, int32_t prefill_kv_len,
+        const float* pooled_new_dev, const float* k_cur_dev, const float* v_cur_dev,
+        void* dst_k_dev, void* dst_v_dev, void* cmd_buf) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot(slot_id));
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    if (start_pos < 0 || n_tokens < 1 || start_pos + n_tokens > q.cfg.max_seq_len ||
+        n_new_cap < 1 || n_new_cap > q.work_new_cap ||
+        q.prefill_k.p == nullptr || n_tokens > q.prefill_cap_tokens || prefill_kv_len > q.prefill_cap_kv_len ||
+        !pooled_new_dev || !k_cur_dev || !v_cur_dev || !dst_k_dev || !dst_v_dev) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "prefill_setup_f32: invalid arguments or prefill scratch not sized");
+    }
+
+    const int32_t prior_pools = (start_pos > 0) ? (start_pos / q.cfg.kpool) : 0;
+    const bool direct_map = (prior_pools <= q.pf_p_cap);
+    const int32_t eff_p_cap = direct_map ? prior_pools : q.pf_p_cap;
+    const int32_t base_chunk = (start_pos > 0) ? (eff_p_cap * q.cfg.kpool + q.cfg.kpool) : 0;
+    if (prefill_kv_len < base_chunk + n_tokens) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "prefill_setup_f32: prefill_kv_len too small for chunk");
+    }
+
+    OASIS_TRY(q.ensure_slot_allocated(slot_id));
+    OASIS_SCOPE(q, cmd_buf);
+
+    auto& st = q.slots[static_cast<size_t>(slot_id)].layers[static_cast<size_t>(layer)];
+    void* d_new_ids = q.d_layer_new_pool_ids[static_cast<size_t>(layer)].p;
+
+    // 1. Scatter newly completed pooled keys
+    {
+        OasisKArgs a = q.base_args();
+        a.qsa_out_offset = 0;
+        a.qsa_m_per_slot = n_new_cap;
+        OASIS_TRY(q.disp("oasis_qsa_scatter_pooled_keys", static_cast<uint32_t>((n_new_cap + 7) / 8), 1, a,
+                         {pooled_new_dev, d_new_ids, st.d_idx_pooled.p}));
+    }
+
+    // 2. Reset 1-layer stateful prefill page cache
+    {
+        OasisKArgs a = q.base_args();
+        a.qsa_P_cap = q.pf_p_cap;
+        a.qsa_direct_map = direct_map ? 1 : 0;
+        OASIS_TRY(q.disp("oasis_qsa_prefill_cache_reset", 1, 1, a,
+                         {q.d_pf_slot_to_pool.p, q.d_pf_slot_ref.p, q.d_pf_slot_epoch.p,
+                          q.d_pf_clock_hand.p, q.d_pf_cur_epoch.p, q.d_pf_gen.p, q.d_pf_pool_gen.p}));
+    }
+
+    // 3. Copy boundary tokens + current chunk K/V into prefill slab
+    {
+        const int32_t bnd_tail = (start_pos > 0) ? (start_pos % q.cfg.kpool) : 0;
+        const uint32_t gx = static_cast<uint32_t>((bnd_tail + n_tokens + 7) / 8);
+        const uint32_t gy = static_cast<uint32_t>(q.cfg.n_head_kv);
+        OasisKArgs a = q.base_args();
+        a.start_pos = start_pos;
+        a.n_tokens = n_tokens;
+        a.qsa_base_chunk = base_chunk;
+        a.qsa_prefill_kv_len = prefill_kv_len;
+        if (q.cfg.host_quant == OasisMetalHostQuant::WHT_INT4) {
+            OASIS_TRY(q.disp("oasis_qsa_prefill_copy_chunk_wht4", gx, gy, a,
+                             {k_cur_dev, v_cur_dev, st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                              st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                              q.d_wht_signs.p, dst_k_dev, dst_v_dev, st.d_seq_len.p, st.d_ring_lo.p}));
+        } else {
+            OASIS_TRY(q.disp("oasis_qsa_prefill_copy_chunk_int8", gx, gy, a,
+                             {k_cur_dev, v_cur_dev, st.d_kv_tail_ring_k.p, st.d_kv_tail_ring_v.p,
+                              st.host_k_i8.p, st.host_v_i8.p, st.host_k_scale.p, st.host_v_scale.p,
+                              dst_k_dev, dst_v_dev, st.d_seq_len.p, st.d_ring_lo.p}));
+        }
+    }
+
+    // 4. Archive current chunk into host archive & tail ring (prefill_commit advances d_seq_len!)
+    return q.dispatch_append_kv(st, k_cur_dev, v_cur_dev, start_pos, false, false, 0, n_tokens);
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::prefill_tile_prepare_f32(
+        int32_t slot_id, int32_t layer, int32_t start_pos, int32_t n_tokens,
+        int32_t tile_offset, int32_t tile_tokens, int32_t prefill_kv_len,
+        bool is_last_tile, bool is_final_prefill_chunk,
+        const float* q_idx_tile_dev, void* prefill_k_dev, void* prefill_v_dev,
+        void* dst_mask_dev, void* cmd_buf) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot(slot_id));
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    if (q.prefill_k.p == nullptr || q.d_pf_scores_scratch.p == nullptr || q.d_pf_topk_scratch.p == nullptr ||
+        start_pos < 0 || n_tokens < 1 || tile_offset < 0 || tile_tokens < 1 ||
+        tile_offset + tile_tokens > n_tokens ||
+        tile_tokens > q.prefill_cap_q_tile || tile_tokens > q.pf_work_q_cap ||
+        prefill_kv_len > q.prefill_cap_kv_len ||
+        !q_idx_tile_dev || !prefill_k_dev || !prefill_v_dev || !dst_mask_dev) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "prefill_tile_prepare_f32: invalid arguments or prefill scratch not sized");
+    }
+
+    const int32_t tile_start_pos = start_pos + tile_offset;
+    const int32_t max_vis = (tile_start_pos + tile_tokens) / q.cfg.kpool;
+    const int32_t prior_pools = (start_pos > 0) ? (start_pos / q.cfg.kpool) : 0;
+    const bool direct_map = (prior_pools <= q.pf_p_cap);
+    const int32_t eff_p_cap = direct_map ? prior_pools : q.pf_p_cap;
+    const int32_t base_chunk = (start_pos > 0) ? (eff_p_cap * q.cfg.kpool + q.cfg.kpool) : 0;
+    if (prefill_kv_len < base_chunk + n_tokens) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "prefill_tile_prepare_f32: prefill_kv_len too small for chunk");
+    }
+    if (!direct_map && static_cast<int64_t>(tile_tokens) * q.cfg.n_top_pool() > q.pf_p_cap) {
+        return q.fail(OasisMetalStatus::INVALID_ARGUMENT, "prefill_tile_prepare_f32: CLOCK mode requires tile_tokens * n_top_pool <= pf_p_cap");
+    }
+
+    OASIS_TRY(q.ensure_slot_allocated(slot_id));
+    OASIS_SCOPE(q, cmd_buf);
+    auto& st = q.slots[static_cast<size_t>(slot_id)].layers[static_cast<size_t>(layer)];
+
+    // 1. Score tile_tokens queries against d_idx_pooled[0..max_vis-1]
+    if (max_vis > q.cfg.n_top_pool()) {
+        if (tile_tokens >= 8) {
+            const uint32_t gx = static_cast<uint32_t>((max_vis + 31) / 32);
+            const uint32_t gy = static_cast<uint32_t>((tile_tokens + 7) / 8);
+            OasisKArgs a = q.base_args();
+            a.qsa_eager_pos = tile_start_pos;
+            a.qsa_n_q = tile_tokens;
+            OASIS_TRY(q.disp("oasis_qsa_score_pools_tile", gx, gy, a,
+                             {q_idx_tile_dev, st.d_idx_pooled.p, q.d_pf_scores_scratch.p}));
+        } else {
+            const int32_t gx = std::max<int32_t>(1, std::min<int32_t>(64, (max_vis + 7) / 8));
+            OasisKArgs a = q.base_args();
+            a.qsa_read_dev_len = 0;
+            a.qsa_eager_pos = tile_start_pos + tile_tokens;
+            a.qsa_q_base_off = 0;
+            a.qsa_n_q = tile_tokens;
+            a.causal = 1;
+            a.qsa_grid_x = gx;
+            OASIS_TRY(q.disp("oasis_qsa_score_pools", static_cast<uint32_t>(gx), static_cast<uint32_t>(tile_tokens), a,
+                             {q_idx_tile_dev, st.d_idx_pooled.p, q.d_pf_scores_scratch.p, nullptr}));
+        }
+    }
+
+    // 2. Exact 3-pass radix Top-K for all tile_tokens queries
+    {
+        OasisKArgs a = q.base_args();
+        a.qsa_read_dev_len = 0;
+        a.qsa_eager_pos = tile_start_pos;
+        a.qsa_n_q = tile_tokens;
+        a.causal = 1;
+        OASIS_TRY(q.disp("oasis_qsa_radix_topk", static_cast<uint32_t>(tile_tokens), 1, a,
+                         {q.d_pf_scores_scratch.p, q.d_pf_topk_scratch.p, nullptr}));
+    }
+
+    // 3. Plan hits/misses in the 1-layer prefill page cache
+    {
+        const bool save_last = is_last_tile && is_final_prefill_chunk;
+        OasisKArgs a = q.base_args();
+        a.qsa_tile_tokens = tile_tokens;
+        a.qsa_prior_pools = prior_pools;
+        a.qsa_P_cap = eff_p_cap;
+        a.qsa_direct_map = direct_map ? 1 : 0;
+        a.qsa_has_last_topk = save_last ? 1 : 0;
+        OASIS_TRY(q.disp("oasis_qsa_prefill_tile_plan", 1, 1, a,
+                         {q.d_pf_topk_scratch.p, q.d_pf_slot_to_pool.p, q.d_pf_pool_to_slot.p,
+                          q.d_pf_pool_gen.p, q.d_pf_slot_ref.p, q.d_pf_slot_epoch.p,
+                          q.d_pf_clock_hand.p, q.d_pf_cur_epoch.p, q.d_pf_gen.p,
+                          q.d_miss_pools.p, q.d_miss_slots.p, q.d_miss_count.p,
+                          save_last ? q.d_pf_last_topk.p : nullptr}));
+    }
+
+    // 4. Fill ONLY misses from host archive into prefill_k/v
+    if (prior_pools > 0) {
+        const int32_t fill_gx = std::min<int32_t>(64, std::max<int32_t>(1, (eff_p_cap + 3) / 4));
+        OASIS_TRY(q.dispatch_fill_miss(st, false, false, 0, prefill_k_dev, prefill_v_dev, fill_gx, prefill_kv_len));
+    }
+
+    // 5. Build compact FP16 tile mask [tile_tokens, prefill_kv_len]
+    {
+        OasisKArgs a = q.base_args();
+        a.start_pos = start_pos;
+        a.qsa_tile_offset = tile_offset;
+        a.qsa_tile_tokens = tile_tokens;
+        a.qsa_prefill_kv_len = prefill_kv_len;
+        a.qsa_base_chunk = base_chunk;
+        a.qsa_P_cap = eff_p_cap;
+        OASIS_TRY(q.disp("oasis_qsa_prefill_tile_mask", static_cast<uint32_t>((tile_tokens + 7) / 8), 1, a,
+                         {dst_mask_dev, q.d_pf_topk_scratch.p, q.d_pf_pool_to_slot.p,
+                          q.d_pf_pool_gen.p, q.d_pf_gen.p}));
+    }
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::prefill_commit_f32(
+        int32_t slot_id, int32_t layer, int32_t start_pos, int32_t n_tokens,
+        int32_t prefill_kv_len, bool is_final_prefill_chunk,
+        const void* prefill_k_dev, const void* prefill_v_dev, void* cmd_buf) {
+    auto& q = *impl_;
+    OASIS_TRY(q.check_slot(slot_id));
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return OasisMetalStatus::OUT_OF_RANGE;
+    OASIS_TRY(q.ensure_slot_allocated(slot_id));
+    OASIS_SCOPE(q, cmd_buf);
+
+    auto& st = q.slots[static_cast<size_t>(slot_id)].layers[static_cast<size_t>(layer)];
+    const int32_t new_len = start_pos + n_tokens;
+
+    // 1. Commit d_seq_len and monotonic d_ring_lo
+    {
+        OasisKArgs aa = q.base_args();
+        aa.qsa_set_abs = 1;
+        aa.qsa_abs_val = new_len;
+        aa.qsa_set_rlo_abs = 0;
+        aa.qsa_rlo_abs_val = 0;
+        OASIS_TRY(q.disp("oasis_qsa_advance_seq_len", 1, 1, aa, {st.d_seq_len.p, st.d_ring_lo.p}));
+    }
+    st.seq_len = new_len;
+    st.device_state_dirty = false;
+
+    // 2. If final prefill chunk, warm CLOCK hot slab from d_pf_last_topk
+    if (is_final_prefill_chunk && prefill_k_dev && prefill_v_dev && new_len >= q.cfg.kpool) {
+        const int32_t WP = q.cfg.hot_pages();
+        const int32_t ntp = q.cfg.n_top_pool();
+        const int32_t prior_pools = (start_pos > 0) ? (start_pos / q.cfg.kpool) : 0;
+        const int32_t eff_p_cap = (prior_pools <= q.pf_p_cap) ? prior_pools : q.pf_p_cap;
+        const int32_t base_chunk = (start_pos > 0) ? (eff_p_cap * q.cfg.kpool + q.cfg.kpool) : 0;
+
+        OasisKArgs a = q.base_args();
+        a.start_pos = start_pos;
+        a.qsa_base_chunk = base_chunk;
+        a.qsa_prefill_kv_len = prefill_kv_len;
+        a.qsa_P_cap = eff_p_cap;
+        OASIS_TRY(q.disp("oasis_qsa_warm_clock_bind", 1, 1, a,
+                         {q.d_pf_last_topk.p, q.d_pf_pool_to_slot.p, q.d_pf_pool_gen.p, q.d_pf_gen.p,
+                          st.d_slot_to_pool.p, st.d_pool_to_slot.p, st.d_slot_ref.p, st.d_slot_epoch.p,
+                          st.d_clock_hand.p, st.d_cur_epoch.p}));
+
+        const uint32_t gx = static_cast<uint32_t>((std::min(ntp, WP) + 7) / 8);
+        const uint32_t gy = static_cast<uint32_t>(q.cfg.n_head_kv);
+        OASIS_TRY(q.disp("oasis_qsa_warm_clock_from_prefill", gx, gy, a,
+                         {q.d_pf_last_topk.p, q.d_pf_pool_to_slot.p, q.d_pf_pool_gen.p, q.d_pf_gen.p,
+                          prefill_k_dev, prefill_v_dev, st.hot_k, st.hot_v, st.d_slot_to_pool.p}));
+    }
+    return OasisMetalStatus::OK;
+}
+
+OasisMetalStatus OasisMetalQsaMultiSlotPool::synchronize() { return oasis_metal_synchronize(); }
+
+int32_t OasisMetalQsaMultiSlotPool::logical_seq_len(int32_t slot_id, int32_t layer) {
+    auto& q = *impl_;
+    if (q.check_slot(slot_id) != OasisMetalStatus::OK) return -1;
+    if (layer < 0 || layer >= q.cfg.n_full_layers) return -1;
+    auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    if (!slot.allocated) return 0;
+    if (q.sync() != OasisMetalStatus::OK) return -1;
+    auto& st = slot.layers[static_cast<size_t>(layer)];
+    st.seq_len = *st.d_seq_len.as<int32_t>();
+    st.device_state_dirty = false;
+    return st.seq_len;
+}
+
+uint64_t OasisMetalQsaMultiSlotPool::cumulative_hits(int32_t slot_id, int32_t layer) const {
+    const auto& q = *impl_;
+    if (q.check_slot(slot_id) != OasisMetalStatus::OK || layer < 0 || layer >= q.cfg.n_full_layers) return 0;
+    const auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    if (!slot.allocated) return 0;
+    if (tl_ext_depth == 0) {
+        std::string ignored;
+        (void)Ctx::get().synchronize(ignored);
+    }
+    return *slot.layers[static_cast<size_t>(layer)].d_hit_counter.as<const uint64_t>();
+}
+
+uint64_t OasisMetalQsaMultiSlotPool::cumulative_misses(int32_t slot_id, int32_t layer) const {
+    const auto& q = *impl_;
+    if (q.check_slot(slot_id) != OasisMetalStatus::OK || layer < 0 || layer >= q.cfg.n_full_layers) return 0;
+    const auto& slot = q.slots[static_cast<size_t>(slot_id)];
+    if (!slot.allocated) return 0;
+    if (tl_ext_depth == 0) {
+        std::string ignored;
+        (void)Ctx::get().synchronize(ignored);
+    }
+    return *slot.layers[static_cast<size_t>(layer)].d_miss_counter.as<const uint64_t>();
+}
+
+bool OasisMetalQsaMultiSlotPool::is_initialized() const noexcept { return impl_ && impl_->initialized; }
+bool OasisMetalQsaMultiSlotPool::is_slot_allocated(int32_t slot_id) const noexcept {
+    return impl_ && impl_->initialized && slot_id >= 0 && slot_id < impl_->n_slots &&
+           impl_->slots[static_cast<size_t>(slot_id)].allocated;
+}
+int32_t OasisMetalQsaMultiSlotPool::allocated_slot_count() const noexcept {
+    if (!impl_ || !impl_->initialized) return 0;
+    int32_t c = 0;
+    for (const auto& s : impl_->slots) c += s.allocated ? 1 : 0;
+    return c;
+}
+int32_t OasisMetalQsaMultiSlotPool::n_slots() const noexcept { return impl_ ? impl_->n_slots : 0; }
+const OasisMetalQsaConfig& OasisMetalQsaMultiSlotPool::config() const noexcept { return impl_->cfg; }
+const std::string& OasisMetalQsaMultiSlotPool::last_error() const noexcept { return impl_ ? impl_->err : err_fallback_; }
 
 }  // namespace oasiskv

@@ -36,9 +36,9 @@ Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)*
 | Platform / GPU backend | `llama.cpp` | SGLang | vLLM V1 (Mode 1) | Extent & notes |
 |---|---|---|---|---|
 | **Linux + NVIDIA CUDA** (`sm_75` to `sm_120`) | **Live-verified** | **Live-verified** | **Live-verified** | Primary target. Full sparse offload, UVA + non-UVA staging fallback, CUDA graphs, `-np 1..256`, `OKVS1`/`OKVP1` RAM/NVMe caches, and native MTP / speculative decoding in both `llama.cpp` (`draft-mtp`, `ngram-*`, etc.) and SGLang (`NEXTN`). Verified on T4, L4, A100, and H100. |
-| **macOS + Apple Silicon (Metal)** | **Live-verified** | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8` and `Sphere+WHT4`, `-np 1..256`, `OKVS1` prompt cache, and sparse MTP/speculative verify (API v8). Verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 standalone Metal tests; sparse verify verified in CPU MSL emulator; bare-metal Apple7+ M1/M2/M3/M4/M5 needed for on-GPU Metal FlashAttention). |
+| **macOS + Apple Silicon (Metal)** | **Live-verified** (QSA emulator-verified) | Not supported | Not supported | Native `ggml-metal` backend (`-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON`), unified memory, F16 KV, `Quest+INT8`, `Sphere+WHT4`, `-np 1..256`, `OKVS1`/`OKQ1` prompt cache, sparse MTP verify, and 27 MSL 2.4 QSA kernels (API v11, `<= 24,576 B` TG mem). Standard Metal live-verified on Apple Silicon (`llama-cli` + `llama-server -np 4`, 6,204/6,204 tests); QSA + `OKQ1` verified in CPU MSL emulator (`20/20` tests, `6,178+` checks, 0 failures; bare-metal Apple7+ QSA run pending). |
 | **Windows + NVIDIA CUDA (MSVC)** | **Experimental** | Not supported | Not supported | Uses the same CUDA core (`oasiskv_ggml_cuda.cu`, no POSIX-only APIs; MSVC `<stdexcept>` header fix included). Not yet CI-tested or benchmarked by us on Windows; bug reports welcome. |
-| **Linux + AMD ROCm / HIP** (`gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`) | **Compile-verified** | Not supported | Not supported | HIP backend (`oasiskv_gpu_compat.cuh`, `hipcc`) compiles cleanly across all 5 wave64/wave32 targets with zero OasisKV warnings and zero register spills; live AMD GPU hardware testing is pending. |
+| **Linux + AMD ROCm / HIP** (`gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`) | **Live-verified** (`MI300X gfx942`) | Not supported | Not supported | Live-verified on real AMD Instinct MI300X (`gfx942`, ROCm 7.15): 20/20 standalone HIP tests pass (UVA & non-UVA), live `Qwen4-35B-A3B` 256K hits `76.3 t/s` (`INT8`, 96.8%) and `81.2 t/s` (`WHT-INT4`, **102.9% of stock**), `-6.0 GiB` VRAM, `+29.5%` MTP, and `32.8x-75x` `OKQ1` RAM/NVMe prompt cache. Compile-verified across all 5 wave64/wave32 targets with zero warnings and zero QSA spills. |
 | **Vulkan / SYCL / CPU-only** | Not supported | Not supported | Not supported | Rejected at init (`--oasiskv` requires a CUDA, HIP, or Metal GPU backend). |
 
 ---
@@ -72,10 +72,11 @@ cmake --build /tmp/llama.cpp/build-cuda --target llama-server llama-bench llama-
 The same preset works for the other live-verified GGUF families. Swap the model and context:
 
 ```bash
-# Qwen4-35B-A3B (GDN + native QSA hybrid, API v11 CUDA/ROCm) at 256K (~23.5 GiB peak VRAM; INT8 recommended)
+# Qwen4-35B-A3B (GDN + native QSA hybrid, API v11 CUDA/ROCm/Metal) at 256K (~22.9 GiB peak A100; INT8 recommended; OKQ1 cache + MTP)
 /tmp/llama.cpp/build-cuda/bin/llama-server \
   -m Qwen4-35B-A3B-UD-Q4_K_M.gguf -ngl 99 -c 262144 -b 2048 -ub 2048 -fa on -np 1 \
-  --oasiskv --oasiskv-kv-quant int8 --spec-type draft-mtp --spec-draft-n-max 3
+  --oasiskv --oasiskv-kv-quant int8 --oasiskv-cache-mode mixed --oasiskv-cache-dir /tmp/basinkv_cache --cache-ram 8192 \
+  --spec-type draft-mtp --spec-draft-n-max 3
 
 # Gemma 4 26B-A4B (SWA + D = 512 global layers; Gemma 4 31B and Gemma 3 27B use the same flags), 128K
 /tmp/llama.cpp/build-cuda/bin/llama-server \
@@ -171,7 +172,7 @@ Full matrix with per-checkpoint evidence: [`docs/SUPPORTED_MODELS.md`](docs/SUPP
 | **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`) | Live-verified | Live-verified (incl. `OKVP1` `ram`/`nvme`/`mixed` on paged `SWAKVPool`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
 | **Shared-KV tail layers** (`num_kv_shared_layers > 0`) | Gemma 4 E4B / E2B, Gemma 3n | Live-verified on E4B | Live-verified on E4B | Architecturally supported (`SupportsHMA`) |
 | **Looped ShortConv + SWA + relative bias** | Inkling 2 Mini (`D = 128`, `rel_extent = 1024`) | Live-verified | Wired and kernel-tested (`cache_mode = "off"`) | Planned |
-| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp`, 30 GDN + 10 QSA) | Live-verified (CUDA/ROCm API v11; Metal rejects QSA) | Planned | Planned |
+| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Planned | Planned |
 | **Multi-head latent attention (MLA)** | DeepSeek-V3/R1, GLM-5, Kimi K2 | Rejected at init | Rejected at init | Rejected at init |
 
 ---
@@ -184,7 +185,8 @@ Every number below comes from [`docs/summaries/benchmark-track-a-oasiskv.md`](do
 
 | Model & context | Hardware | Stock baseline | **BasinKV** | Quality check |
 |---|---|---|---|---|
-| `Qwen4-35B-A3B` UD-Q4_K_M (GDN + QSA) @ 256K | A100-SXM4-80GB | 73.1 tok/s (`30.8 GiB` peak), 12/18 coding | **67.9 tok/s**, **`23.5 GiB`** (`-7.20 GiB`), `2,428 tok/s` WMMA pp; **109.7 tok/s** MTP @ 27K | **12/12 (100%)** 256K RULER (6 tasks); **15/18 (83.3%)** coding (`INT8`, 0 stale traps) |
+| `Qwen4-35B-A3B` UD-Q4_K_M (GDN + QSA) @ 256K | A100-SXM4-80GB / L4 24 GB | A100: 73.1 t/s (`30.1 GiB`), 12/18 coding; L4: OOM @ 32K | A100: **67.9 t/s**, **`22.9 GiB`** (`-7.2 GiB`), `2,428` WMMA pp, **109.7 t/s** MTP; L4: **`21.8 GiB`** flat 1K-256K | **12/12 (100%)** 256K RULER; **15/18 (83.3%)** coding (`INT8`); exact 256K L4 RULER + 2-hop QA |
+| `Qwen4-35B-A3B` UD-Q4_K_M (GDN + QSA) @ 256K | AMD Instinct MI300X (`gfx942`, ROCm 7.15) | 78.9 t/s (`29.8 GiB` peak) | **76.3 t/s** (`INT8`, 96.8%) / **81.2 t/s** (`WHT-INT4`, **102.9% of stock**), **`23.8 GiB`** (`-6.0 GiB`), **119.0 t/s** MTP (+29.5%) | 20/20 HIP tests; exact 32K/128K/256K recall; `OKQ1` **`32.8x` RAM / `75x` NVMe** TTFT + restart parity |
 | `Qwen3.6-35B-A3B` Q4_K_M @ 256K | NVIDIA L4 (24 GB) | CUDA OOM (from 64K) | **67.12 tok/s**, `84.8 MiB` GPU KV+idx (`21.4 GiB` peak) | Live 64K & 203K passkeys: **PASS** |
 | `Qwen3.6-35B-A3B` Q4_K_M @ 256K | A100-80GB PCIe | 95.01 tok/s (`31.5 GiB`) | **141.12 tok/s (1.49x)**, `22.4 GiB` (`-8.91 GiB`) | 18/18 iterative coding; 96.2% retrieval @ 240K |
 | `Qwen3-8B` Q4_K_M @ 128K | A100-80GB PCIe | 54.28 tok/s | **124.29 tok/s (2.29x)** | 16/18 coding (`W = 4,096`) |

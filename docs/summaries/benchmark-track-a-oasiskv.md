@@ -1123,3 +1123,50 @@ Rebased, hardened, and folded community PR #3 (`zellige-ai/basinkv#3`, `@Benzidr
 | **Inline ON + `--spec-type ngram-simple`** (`14,850` tok) | n/a | **`72.6 t/s`** tg (`100/176` accepted, 56.8%), passkey recalled | **PASS** |
 
 - **Batch position validation regressions (`test_oasis_batch_validation`, A100-SXM4-80GB, 24/24 PASS):** Verified clean rejection of `[0, 0]`, `[0, INT32_MAX]`, `[INT32_MAX-255, INT32_MAX-254]`, and `[INT32_MAX-257, INT32_MAX-256]` followed by intact contiguous prefill `[0,1,2,3]` and decode `[4]` on both `Inkling-2-Mini-UD-Q4_K_M` and `gemma-4-E4B-it-Q4_K_M`, in both `np=1` and `np=2` modes.
+
+### 8.27 Native QSA-Guided BasinKV (`Qwen4-35B-A3B` Path 2b, API v11.2), Real AMD Instinct MI300X (`gfx942`), `OKQ1` v1 Prompt Cache, Metal QSA & Multimodal `mtmd` (`2026-12-04`)
+
+Implemented native QSA-guided KV offloading (`OasisQsaMultiSlotPool` / `OasisMetalQsaMultiSlotPool`, `GGML_OASISKV_API_VERSION = 11u`, `GGML_OASISKV_CAP_QSA`) for `Qwen4-35B-A3B` (`LLM_ARCH_QWEN4EXP`, 30 GDN + 10 QSA layers, `kpool = 4`, top-`2048` selected tokens), portable 80-byte IEEE 802.3 CRC32-protected `OKQ1` v1 prompt-cache snapshots shared across CUDA/HIP and Metal, lock-free HIP 32-event `main_done_events` ring + AMDGPU rounding barrier in `dequant_i8_to_hot`, full 27-kernel Apple Silicon Metal QSA, and multimodal (`mtmd`) embedding batch support (`batch.embd != nullptr`).
+
+#### A. NVIDIA A100-SXM4-80GB (`Qwen4-35B-A3B-UD-Q4_K_M`, `-c 262144 -b 2048 -ub 2048 -fa on -np 1`)
+- **Standalone CUDA suite (`test_oasiskv_ggml` Tests 1-20 incl. Test 20 Part E `OKQ1`):** **ALL TESTS PASSED** (`7.51 s`).
+- **Paired 256K RULER (`12` items across `6` tasks) + 18-turn hidden-`pytest` coding (`enable_thinking=True`) + CUDA-graphed MTP (`draft-mtp -n 3`):**
+
+| Mode (A100-80GB, `-c 262144`) | 256K Peak VRAM | 256K Prefill / Decode | 256K RULER (12 items) | 18-Turn Coding (16K/32K) | Code 27K MTP (`-n 3`) | Code 54K MTP (`-n 3`) |
+|---|---:|---:|---|---|---|---|
+| **Stock QSA (FP16)** | `30,849 MiB` (`30.1 GiB`) | `4,276` pp / `73.1` tg | `12/12` (`100%`) | `12/18` (`66.7%`, 0 stale) | `97.7 -> 116.1 t/s` (`47.2%` acc) | `94.5 -> 113.1 t/s` (`47.2%` acc) |
+| **BasinKV Path 2b `INT8` (rec.)** | **`23,481 MiB` (`22.9 GiB`, `-7.20 GiB`)** | **`2,428` pp** (`4.5x` WMMA) / **`67.9` tg** | **`12/12` (`100%`)** | **`15/18` (`83.3%`, 4/6 exact, 0 stale)** | **`88.0 -> 109.7 t/s` (`+24.7%`, `46.9%` acc)** | **`86.7 -> 100.3 t/s` (`+15.7%`, `42.4%` acc)** |
+| **BasinKV Path 2b `WHT-INT4`** | `23,479 MiB` (`22.9 GiB`, `-7.20 GiB`) | `2,468` pp / `64.8` tg | `12/12` (`100%`) | `6/18` (`33.3%`, 0 stale) | `88.7 -> 116.6 t/s` (`51.4%` acc) | `86.8 -> 105.2 t/s` (`44.2%` acc) |
+
+#### B. NVIDIA L4 24 GB (`22,611 MiB` ECC-usable, `Qwen4-35B-A3B-UD-Q4_K_M`, `-c 262144 -b 512 -ub 512 -fa on --n-cpu-moe 1`)
+- **Stock QSA** fits `-c 16384` (`36.3 t/s`, `22,232 MiB`) and hits **CUDA OOM at 32K** (even with `--n-cpu-moe 1`).
+- **BasinKV Path 2b `INT8`** loads `-ngl 99` in `22,578 MiB` idle (fits consumer non-ECC 24.0 GiB RTX 3090/4090) and locks VRAM flat at **`22,316-22,317 MiB` (`21.8 GiB`)** from 1K to 256K with `--n-cpu-moe 1`:
+  - Passkeys (`1K / 32K / 64K`): **`44.4 / 43.8 / 42.9 t/s`**, `1,798-1,858 t/s` pp, **EXACT**.
+  - Realistic non-repetitive RULER (`niah_multikey_3` 36-char UUID & 2-hop `qa_2` `"Coimbra"`):
+    - `128K niah_multikey_3` (`128,045` tok): **`41.85 t/s`** uncontended (`1,212 t/s` pp) / `24.21 t/s` post-preempt container (`1,405 t/s` pp), `22,316 MiB`, **EXACT**.
+    - `256K niah_multikey_3` (`256,044` tok): **`22.03 t/s`** (`1,198 t/s` pp, `-9%` vs same-host 128K), `22,316 MiB`, **EXACT**.
+    - `256K qa_2` (`256,047` tok): **`21.67 t/s`** (`1,173 t/s` pp), `22,316 MiB`, **EXACT** (`"Coimbra"`).
+  - Telemetry diagnostic confirmed the `41.85` vs `24.21 t/s` swing on the identical 128K prompt at `2040 MHz` GPU clocks came from shared cloud vCPU contention on the 1 CPU MoE layer (`--n-cpu-moe 2` dropped further to `13.56-15.04 t/s`). Combining `-c 262144` with `draft-mtp` adds ~`1.0 GiB` for the 1-layer draft KV + indexer cache (requires `--n-cpu-moe 3` or `-c 131072` on ECC L4).
+
+#### C. Real AMD Instinct MI300X (`gfx942`, 192 GB HBM3, ROCm 7.15, DigitalOcean `gpu-mi300x1-192gb`)
+- **Standalone HIP suite (`hipcc`, Tests 1-20 incl. Test 20 Part E `OKQ1`):** **ALL TESTS PASSED** under BOTH default UVA (`9.16 s`) and `OASISKV_DISABLE_UVA=1` (`9.57 s`). Microbench: `Qwen3.6-35B-A3B` 256K SphereIndex **`0.246 ms/layer`** lookahead, **`9.7 us/layer/tok`** decode append (**60.9x VRAM reduction**); `Qwen3-8B` 128K `0.180 ms/layer`; `Qwen3.8-27B` 128K `0.174 ms/layer`.
+- **ROCm 6.4 cross-arch compile gate (`gfx942;gfx1100`):** 0 warnings, 0 QSA register spills across 696 kernel-arch instances.
+- **Live `llama-server -DGGML_HIP=ON -DGPU_TARGETS=gfx942` (`Qwen4-35B-A3B-UD-Q4_K_M`, `-ngl 99 -c 262144 -b 2048 -ub 512 -fa on -np 1`):**
+
+| Mode (MI300X `gfx942`) | 32K (29K tok) pp / tg | 128K (120K tok) pp / tg | 256K (240K tok) pp / tg | 256K Peak VRAM | Recall |
+|---|---:|---:|---:|---:|---|
+| **Stock QSA (FP16)** | `5,255` / `99.10 t/s` | `4,820` / `88.09 t/s` | `3,598` / `78.87 t/s` | `30,530 MiB` (`29.8 GiB`) | Exact @ 128K/256K |
+| **BasinKV QSA `INT8`** | `4,842` / `97.07 t/s` (`98.0%`) | `3,823` / `83.89 t/s` (`95.2%`) | `3,038` / **`76.35 t/s` (`96.8%`)** | **`24,421 MiB` (`-6.0 GiB`)** | Exact @ 128K/256K |
+| **BasinKV QSA `WHT-INT4`** | `4,892` / `95.84 t/s` (`96.7%`) | `3,947` / **`88.90 t/s` (`100.9%`)** | `3,156` / **`81.15 t/s` (`102.9%`)** | **`24,422 MiB` (`-6.0 GiB`)** | **3/3 EXACT** (32K/128K/256K) |
+
+- **Live ROCm MTP (`--spec-type draft-mtp --spec-draft-n-max 3`, `INT8`):**
+  - `32K` (`31,650` tok): `97.07 -> 117.57 t/s` (**`+21.1%`**, `154/298 = 51.7%` acc, **EXACT**).
+  - `64K` (`63,550` tok): `91.91 -> 119.00 t/s` (**`+29.5%`**, `161/280 = 57.5%` acc, **EXACT**).
+- **Live `OKQ1` v1 QSA Prompt Cache on MI300X (`INT8`):**
+  - **RAM warm hit (`28,582` cached / `29,098` tok):** `6,035.6 ms -> 184.1 ms` (**`32.8x` TTFT speedup**), **EXACT**.
+  - **NVMe auto-evict & reload (`--oasiskv-cache-mode nvme`, `14,180` cached):** `3,872.6 ms -> 51.7 ms` (**`75x` TTFT speedup**), character-identical output to live decode.
+  - **Cross-process disk save/restore (`/slots/0?action=save|restore`, `392 MB`):** `366.3 ms` save (verified `OKQ1` magic + CRC32) -> server restart -> `299.1 ms` restore, token-for-token identical output.
+
+#### D. Apple Silicon Metal QSA (`metal/`, API v11)
+- Added all **27 MSL 2.4 QSA kernels** (`<= 24,576 B` threadgroup memory across all 48 Metal kernels <= `32 KiB` limit), `OasisMetalQsaMultiSlotPool`, `OKQ1` v1 (identical wire format to CUDA/HIP), and wired `ggml-metal/oasiskv.mm` (`GGML_OASISKV_CAP_QSA`, `g++ -Wall -Wextra -Werror` clean).
+- CPU MSL emulator suite passes **20/20 tests (`6,178+ checks, 0 failures`)** including Test 20 Parts A-F (chunked tiled prefill, CLOCK decode, MTP verify union, monotonic stale-ring rollback, `OKQ1` round-trip/CRC32/corruption rejection, and injected dispatch-failure fail-closed recovery + poisoned caller-`cmd_buf` slot guard). Bare-metal macOS QSA hardware execution pending macOS Apple7+ hardware access.

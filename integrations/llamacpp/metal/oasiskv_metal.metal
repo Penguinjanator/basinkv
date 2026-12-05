@@ -79,6 +79,17 @@ struct OasisKArgs {
     int32_t total_kv_len, full_prefix_tokens, open_slot, open_valid;
     int32_t max_valid_blk, n_items, causal, src_off;
     int32_t dst_off, pad0, pad1, pad2;
+    // QSA (Path 2b) geometry & per-dispatch parameters
+    int32_t qsa_kpool, qsa_H_idx, qsa_D_idx, qsa_n_top_pool;
+    int32_t qsa_n_pos_planes, qsa_W_pages, qsa_max_pools, qsa_R_raw;
+    int32_t qsa_hot_kv_len, qsa_slot_batch_idx, qsa_b_seq, qsa_k_per_seq;
+    int32_t qsa_m_per_slot, qsa_n_new_cap, qsa_eager_pos, qsa_read_dev_len;
+    int32_t qsa_set_abs, qsa_abs_val, qsa_set_rlo_abs, qsa_rlo_abs_val;
+    int32_t qsa_q_base_off, qsa_n_q, qsa_V_pages, qsa_verify_kv_len;
+    int32_t qsa_P_cap, qsa_prior_pools, qsa_direct_map, qsa_base_chunk;
+    int32_t qsa_tile_offset, qsa_tile_tokens, qsa_prefill_kv_len, qsa_restore_count;
+    int32_t qsa_new_seq_len, qsa_check_ring_guard, qsa_has_host_pos, qsa_has_last_topk;
+    int32_t qsa_has_ring, qsa_grid_x, qsa_dst_kv_len, qsa_out_offset;
 };
 #endif  // OASIS_METAL_KARGS_DEFINED
 
@@ -2059,6 +2070,2055 @@ kernel void oasis_verify_mask_relpos(
             }
             dst_r_row[j] = val;
         }
+    }
+}
+
+// ============================================================================
+// 16. Native QSA-Guided BasinKV (Path 2b, API v11) Kernels
+// ============================================================================
+
+inline uint oasis_qsa_score_to_u32(float s) {
+    const uint u = as_type<uint>(s);
+    // Reject negative, -0.0, +0.0, and NaN via pure bit tests (math-mode independent).
+    if ((u & 0x80000000u) != 0u || (u & 0x7fffffffu) > 0x7f800000u || u == 0u) return 0u;
+    return u;
+}
+
+inline void oasis_qsa_add_u64(device uint* counter_lo_hi, uint add) {
+    const uint lo = counter_lo_hi[0];
+    const uint nlo = lo + add;
+    counter_lo_hi[0] = nlo;
+    if (nlo < lo) counter_lo_hi[1] += 1u;
+}
+
+// 16.1 Compute raw k-pool means & member-0 M-RoPE positions before overwriting ring.
+// 1 SIMD-group per pool (8 pools per TG). Grid: (ceil(m_per_slot / 8), 1). TG budget: 0 B.
+kernel void oasis_qsa_compute_pool_means(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const float* k_raw       [[buffer(1)]],
+    device const int*   inp_pos     [[buffer(2)]],
+    device const float* idx_raw_ring [[buffer(3)]],
+    device const int*   idx_pos_ring [[buffer(4)]],
+    device const int*   d_seq_len   [[buffer(5)]],
+    device float*       out_pooled  [[buffer(6)]],
+    device int*         out_pos     [[buffer(7)]],
+    device int*         out_ids     [[buffer(8)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int j = int(tgpig.x) * OASIS_NSG + sg;
+    if (j >= a.qsa_m_per_slot) return;
+    const int out_i = a.qsa_slot_batch_idx * a.qsa_m_per_slot + j;
+    if (out_i >= a.qsa_n_new_cap) return;
+
+    const int kpool = a.qsa_kpool;
+    const int D_idx = a.qsa_D_idx;
+    const int R_raw = a.qsa_R_raw;
+    const int n_planes = a.qsa_n_pos_planes;
+    const int n_new_cap = a.qsa_n_new_cap;
+
+    const int seq_len = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int p_start = seq_len / kpool;
+    const int p_end = (seq_len + a.qsa_k_per_seq) / kpool;
+    const int n_new = p_end - p_start;
+    const int total_toks = a.qsa_b_seq * a.qsa_k_per_seq;
+    const int batch_tok_base = a.qsa_slot_batch_idx * a.qsa_k_per_seq;
+
+    if (j >= n_new) {
+        for (int d = lane; d < D_idx; d += 32) {
+            out_pooled[long(out_i) * D_idx + d] = 0.0f;
+        }
+        if (lane == 0) {
+            out_ids[out_i] = -1;
+            for (int plane = 0; plane < n_planes; ++plane) {
+                out_pos[long(plane) * n_new_cap + out_i] = 0;
+            }
+        }
+        return;
+    }
+
+    const int p = p_start + j;
+    const int first_pos = p * kpool;
+    const float inv_kpool = 1.0f / float(kpool);
+
+    for (int d = lane; d < D_idx; d += 32) {
+        float acc = 0.0f;
+        for (int c = 0; c < kpool; ++c) {
+            const int tok_pos = first_pos + c;
+            if (tok_pos >= seq_len) {
+                const int local_t = batch_tok_base + (tok_pos - seq_len);
+                acc += k_raw[long(local_t) * D_idx + d];
+            } else {
+                const int r_idx = tok_pos % R_raw;
+                acc += idx_raw_ring[long(r_idx) * D_idx + d];
+            }
+        }
+        out_pooled[long(out_i) * D_idx + d] = acc * inv_kpool;
+    }
+
+    if (lane == 0) {
+        out_ids[out_i] = p;
+        if (first_pos >= seq_len) {
+            const int local_t = batch_tok_base + (first_pos - seq_len);
+            for (int plane = 0; plane < n_planes; ++plane) {
+                out_pos[long(plane) * n_new_cap + out_i] = inp_pos[long(plane) * total_toks + local_t];
+            }
+        } else {
+            const int r_idx = first_pos % R_raw;
+            for (int plane = 0; plane < n_planes; ++plane) {
+                const int p_col = (plane < 4) ? plane : 0;
+                out_pos[long(plane) * n_new_cap + out_i] = idx_pos_ring[long(r_idx) * 4 + p_col];
+            }
+        }
+    }
+}
+
+// 16.2 Store raw indexer keys & M-RoPE positions into GPU ring + host archive.
+// 1 SIMD-group per token (8 tokens per TG). Grid: (ceil(k_per_seq / 8), 1). TG budget: 0 B.
+kernel void oasis_qsa_store_raw_idx(
+    constant OasisKArgs& a        [[buffer(0)]],
+    device const float* k_raw     [[buffer(1)]],
+    device const int*   inp_pos   [[buffer(2)]],
+    device float*       idx_raw_ring [[buffer(3)]],
+    device int*         idx_pos_ring [[buffer(4)]],
+    device half*        host_raw_f16 [[buffer(5)]],
+    device int*         host_pos_i32 [[buffer(6)]],
+    device const int*   d_seq_len [[buffer(7)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int t = int(tgpig.x) * OASIS_NSG + sg;
+    if (t >= a.qsa_k_per_seq) return;
+    const int seq_len = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int pos = seq_len + t;
+    if (pos < 0 || pos >= a.max_seq_len) return;
+
+    const int D_idx = a.qsa_D_idx;
+    const int R_raw = a.qsa_R_raw;
+    const int total_toks = a.qsa_b_seq * a.qsa_k_per_seq;
+    const int local_t = a.qsa_slot_batch_idx * a.qsa_k_per_seq + t;
+    const bool write_ring = (t >= a.qsa_k_per_seq - R_raw);
+
+    device const float* src = k_raw + long(local_t) * D_idx;
+    device half* dst_h = host_raw_f16 + long(pos) * D_idx;
+    device float* dst_r = write_ring ? (idx_raw_ring + long(pos % R_raw) * D_idx) : nullptr;
+
+    for (int d = lane; d < D_idx; d += 32) {
+        const float v = src[d];
+        dst_h[d] = half(v);
+        if (write_ring) dst_r[d] = v;
+    }
+
+    if (lane == 0) {
+        int p4[4];
+        if (a.qsa_n_pos_planes >= 4) {
+            p4[0] = inp_pos[long(0) * total_toks + local_t];
+            p4[1] = inp_pos[long(1) * total_toks + local_t];
+            p4[2] = inp_pos[long(2) * total_toks + local_t];
+            p4[3] = inp_pos[long(3) * total_toks + local_t];
+        } else {
+            const int p0 = inp_pos[local_t];
+            p4[0] = p0; p4[1] = p0; p4[2] = p0; p4[3] = p0;
+        }
+        if (write_ring) {
+            device int* pr = idx_pos_ring + long(pos % R_raw) * 4;
+            pr[0] = p4[0]; pr[1] = p4[1]; pr[2] = p4[2]; pr[3] = p4[3];
+        }
+        if (a.qsa_has_host_pos != 0) {
+            device int* ph = host_pos_i32 + long(pos) * 4;
+            ph[0] = p4[0]; ph[1] = p4[1]; ph[2] = p4[2]; ph[3] = p4[3];
+        }
+    }
+}
+
+// 16.3 Scatter newly completed pooled indexer keys (F32 -> F16) into d_idx_pooled.
+// 1 SIMD-group per pool (8 pools per TG). Grid: (ceil(m_per_slot / 8), 1). TG budget: 0 B.
+kernel void oasis_qsa_scatter_pooled_keys(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const float* pooled_new  [[buffer(1)]],
+    device const int*   new_pool_ids [[buffer(2)]],
+    device half*        d_idx_pooled [[buffer(3)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int j = int(tgpig.x) * OASIS_NSG + sg;
+    if (j >= a.qsa_m_per_slot) return;
+    const int out_i = a.qsa_out_offset + j;
+    const int p = new_pool_ids[out_i];
+    if (p < 0 || p >= a.qsa_max_pools) return;
+
+    const int D_idx = a.qsa_D_idx;
+    device const float* src = pooled_new + long(out_i) * D_idx;
+    device half* dst = d_idx_pooled + long(p) * D_idx;
+    for (int d = lane; d < D_idx; d += 32) {
+        dst[d] = half(src[d]);
+    }
+}
+
+// 16.4a Append K/V tokens to FP16 tail ring + INT8 host archive (1 SIMD-group per token).
+// Grid: (ceil(k_per_seq / 8), H_kv). TG budget: 0 B.
+kernel void oasis_qsa_append_kv_int8(
+    constant OasisKArgs& a       [[buffer(0)]],
+    device const float* k_cur    [[buffer(1)]],
+    device const float* v_cur    [[buffer(2)]],
+    device half*  kv_ring_k      [[buffer(3)]],
+    device half*  kv_ring_v      [[buffer(4)]],
+    device char*  host_k_i8      [[buffer(5)]],
+    device char*  host_v_i8      [[buffer(6)]],
+    device float* host_k_scale   [[buffer(7)]],
+    device float* host_v_scale   [[buffer(8)]],
+    device const int* d_seq_len  [[buffer(9)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int t = int(tgpig.x) * OASIS_NSG + sg;
+    const int h = int(tgpig.y);
+    if (t >= a.qsa_k_per_seq || h >= a.H_kv) return;
+
+    const int seq_len = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int pos = seq_len + t;
+    if (pos < 0 || pos >= a.max_seq_len) return;
+
+    const int D = a.D;
+    const int R_raw = a.qsa_R_raw;
+    const int local_t = a.qsa_slot_batch_idx * a.qsa_k_per_seq + t;
+    device const float* tk = k_cur + (long(local_t) * a.H_kv + h) * D;
+    device const float* tv = v_cur + (long(local_t) * a.H_kv + h) * D;
+
+    if (t >= a.qsa_k_per_seq - R_raw) {
+        const int r_idx = pos % R_raw;
+        device half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+        device half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+        for (int d = lane; d < D; d += 32) {
+            rk[d] = half(tk[d]);
+            rv[d] = half(tv[d]);
+        }
+    }
+
+    const long host_tok_idx = long(h) * a.max_seq_len + pos;
+    const long byte_off = host_tok_idx * D;
+    oasis_quant_token_int8(tk, tv, host_k_i8 + byte_off, host_v_i8 + byte_off,
+                           host_k_scale + host_tok_idx, host_v_scale + host_tok_idx, D, lane);
+}
+
+// 16.4b Append K/V tokens to FP16 tail ring + WHT-INT4 host archive (1 SIMD-group per token).
+// Grid: (ceil(k_per_seq / 8), H_kv). TG budget: 0 B.
+kernel void oasis_qsa_append_kv_wht4(
+    constant OasisKArgs& a       [[buffer(0)]],
+    device const float* k_cur    [[buffer(1)]],
+    device const float* v_cur    [[buffer(2)]],
+    device half*  kv_ring_k      [[buffer(3)]],
+    device half*  kv_ring_v      [[buffer(4)]],
+    device uchar* host_k_i4      [[buffer(5)]],
+    device uchar* host_v_i4      [[buffer(6)]],
+    device float* host_k_scale   [[buffer(7)]],
+    device float* host_v_scale   [[buffer(8)]],
+    device const float* signs    [[buffer(9)]],
+    device const int* d_seq_len  [[buffer(10)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int t = int(tgpig.x) * OASIS_NSG + sg;
+    const int h = int(tgpig.y);
+    if (t >= a.qsa_k_per_seq || h >= a.H_kv) return;
+
+    const int seq_len = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int pos = seq_len + t;
+    if (pos < 0 || pos >= a.max_seq_len) return;
+
+    const int D = FC_D;
+    const int R_raw = a.qsa_R_raw;
+    const int local_t = a.qsa_slot_batch_idx * a.qsa_k_per_seq + t;
+    device const float* tk = k_cur + (long(local_t) * a.H_kv + h) * D;
+    device const float* tv = v_cur + (long(local_t) * a.H_kv + h) * D;
+
+    if (t >= a.qsa_k_per_seq - R_raw) {
+        const int r_idx = pos % R_raw;
+        device half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+        device half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+        for (int d = lane; d < D; d += 32) {
+            rk[d] = half(tk[d]);
+            rv[d] = half(tv[d]);
+        }
+    }
+
+    const long host_tok_idx = long(h) * a.max_seq_len + pos;
+    const long byte_off = host_tok_idx * (D / 2);
+    oasis_quant_vec_wht4(tk, signs, host_k_i4 + byte_off, host_k_scale + host_tok_idx, lane, D);
+    oasis_quant_vec_wht4(tv, signs, host_v_i4 + byte_off, host_v_scale + host_tok_idx, lane, D);
+}
+
+// 16.5 Advance d_seq_len and monotonic d_ring_lo. Grid: (1, 1). TG budget: 0 B.
+kernel void oasis_qsa_advance_seq_len(
+    constant OasisKArgs& a    [[buffer(0)]],
+    device int* d_seq_len     [[buffer(1)]],
+    device int* d_ring_lo     [[buffer(2)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    if (tgpig.x == 0 && tpitg.x == 0) {
+        const int new_len = (a.qsa_set_abs != 0) ? a.qsa_abs_val : (d_seq_len[0] + a.qsa_k_per_seq);
+        d_seq_len[0] = new_len;
+        if (a.qsa_set_rlo_abs != 0) {
+            d_ring_lo[0] = a.qsa_rlo_abs_val;
+        } else {
+            const int min_lo = new_len - a.qsa_R_raw;
+            if (min_lo > d_ring_lo[0]) d_ring_lo[0] = min_lo;
+        }
+    }
+}
+
+// 16.6a Causal lightning-indexer scorer (decode / verify / small prefill tile).
+// Exact Qwen4 math: sum_{h=0..H_idx-1} max(0, q_h . k_p) / sqrt(D_idx).
+// Grid: (grid_x, n_q). TG budget: 4 * 256 * 4 = 4096 B.
+kernel void oasis_qsa_score_pools(
+    constant OasisKArgs& a         [[buffer(0)]],
+    device const float* q_idx      [[buffer(1)]],
+    device const half*  d_idx_pool [[buffer(2)]],
+    device float*       scores_out [[buffer(3)]],
+    device const int*   d_seq_len  [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG float s_q[1024];  // 4 heads * 256 max D_idx
+    (void)ntg;
+
+    const int qi = int(tgpig.y);
+    if (qi >= a.qsa_n_q) return;
+
+    const int seq_after = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int start_pos = seq_after - a.qsa_n_q;
+    const int q_pos = (a.causal != 0) ? (start_pos + qi) : (seq_after - 1);
+    const int vis_pools = (q_pos >= 0) ? ((q_pos + 1) / a.qsa_kpool) : 0;
+    if (vis_pools <= 0) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int H_idx = a.qsa_H_idx;
+    const int D_idx = a.qsa_D_idx;
+    const int max_pools = a.qsa_max_pools;
+    const float scale = 1.0f / sqrt(float(D_idx));
+    const int step = a.qsa_grid_x * OASIS_NSG;
+
+    device const float* q_row = q_idx + long(a.qsa_q_base_off + qi) * H_idx * D_idx;
+    device float* dst_row = scores_out + long(qi) * max_pools;
+
+    if (H_idx <= 4 && D_idx == 128) {
+        const int d0 = lane * 4;
+        float q0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float q1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float q2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float q3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < 4; ++j) {
+            if (H_idx > 0) q0[j] = q_row[d0 + j];
+            if (H_idx > 1) q1[j] = q_row[128 + d0 + j];
+            if (H_idx > 2) q2[j] = q_row[256 + d0 + j];
+            if (H_idx > 3) q3[j] = q_row[384 + d0 + j];
+        }
+        for (int p = int(tgpig.x) * OASIS_NSG + sg; p < vis_pools; p += step) {
+            device const half* kp = d_idx_pool + long(p) * 128 + d0;
+            const float k0 = float(kp[0]);
+            const float k1 = float(kp[1]);
+            const float k2 = float(kp[2]);
+            const float k3 = float(kp[3]);
+            float dot0 = fma(k0, q0[0], fma(k1, q0[1], fma(k2, q0[2], k3 * q0[3])));
+            float dot1 = (H_idx > 1) ? fma(k0, q1[0], fma(k1, q1[1], fma(k2, q1[2], k3 * q1[3]))) : 0.0f;
+            float dot2 = (H_idx > 2) ? fma(k0, q2[0], fma(k1, q2[1], fma(k2, q2[2], k3 * q2[3]))) : 0.0f;
+            float dot3 = (H_idx > 3) ? fma(k0, q3[0], fma(k1, q3[1], fma(k2, q3[2], k3 * q3[3]))) : 0.0f;
+            dot0 = oasis_simd_sum(dot0);
+            if (H_idx > 1) dot1 = oasis_simd_sum(dot1);
+            if (H_idx > 2) dot2 = oasis_simd_sum(dot2);
+            if (H_idx > 3) dot3 = oasis_simd_sum(dot3);
+            if (lane == 0) {
+                float sc = fmax(dot0, 0.0f);
+                if (H_idx > 1) sc += fmax(dot1, 0.0f);
+                if (H_idx > 2) sc += fmax(dot2, 0.0f);
+                if (H_idx > 3) sc += fmax(dot3, 0.0f);
+                dst_row[p] = sc * scale;
+            }
+        }
+    } else if (H_idx <= 4) {
+        for (int i = tid; i < H_idx * D_idx; i += OASIS_TPB) {
+            s_q[(i / D_idx) * 256 + (i % D_idx)] = q_row[i];
+        }
+        OASIS_TG_BARRIER();
+        for (int p = int(tgpig.x) * OASIS_NSG + sg; p < vis_pools; p += step) {
+            device const half* kp = d_idx_pool + long(p) * D_idx;
+            float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+            for (int d = lane; d < D_idx; d += 32) {
+                const float kv = float(kp[d]);
+                if (H_idx > 0) dot0 = fma(kv, s_q[d], dot0);
+                if (H_idx > 1) dot1 = fma(kv, s_q[256 + d], dot1);
+                if (H_idx > 2) dot2 = fma(kv, s_q[512 + d], dot2);
+                if (H_idx > 3) dot3 = fma(kv, s_q[768 + d], dot3);
+            }
+            dot0 = oasis_simd_sum(dot0);
+            if (H_idx > 1) dot1 = oasis_simd_sum(dot1);
+            if (H_idx > 2) dot2 = oasis_simd_sum(dot2);
+            if (H_idx > 3) dot3 = oasis_simd_sum(dot3);
+            if (lane == 0) {
+                float sc = fmax(dot0, 0.0f);
+                if (H_idx > 1) sc += fmax(dot1, 0.0f);
+                if (H_idx > 2) sc += fmax(dot2, 0.0f);
+                if (H_idx > 3) sc += fmax(dot3, 0.0f);
+                dst_row[p] = sc * scale;
+            }
+        }
+    } else {
+        for (int p = int(tgpig.x) * OASIS_NSG + sg; p < vis_pools; p += step) {
+            if (lane == 0) dst_row[p] = 0.0f;
+        }
+        for (int h0 = 0; h0 < H_idx; h0 += 4) {
+            const int hc = min(H_idx - h0, 4);
+            for (int i = tid; i < hc * D_idx; i += OASIS_TPB) {
+                const int lh = i / D_idx;
+                const int d = i - lh * D_idx;
+                s_q[lh * 256 + d] = q_row[long(h0 + lh) * D_idx + d];
+            }
+            OASIS_TG_BARRIER();
+            for (int p = int(tgpig.x) * OASIS_NSG + sg; p < vis_pools; p += step) {
+                device const half* kp = d_idx_pool + long(p) * D_idx;
+                float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int d = lane; d < D_idx; d += 32) {
+                    const float kv = float(kp[d]);
+                    for (int h = 0; h < hc; ++h) dot[h] = fma(kv, s_q[h * 256 + d], dot[h]);
+                }
+                for (int h = 0; h < hc; ++h) dot[h] = oasis_simd_sum(dot[h]);
+                if (lane == 0) {
+                    float sc = 0.0f;
+                    for (int h = 0; h < hc; ++h) sc += fmax(dot[h], 0.0f);
+                    dst_row[p] += sc * scale;
+                }
+            }
+            OASIS_TG_BARRIER();
+        }
+    }
+}
+
+// 16.6b Tiled causal lightning-indexer scorer for prefill (32 keys x 8 queries per TG).
+// Grid: (ceil(max_vis / 32), ceil(n_q / 8)). TG budget: 32*256*2 + 8*256*4 = 24576 B.
+kernel void oasis_qsa_score_pools_tile(
+    constant OasisKArgs& a         [[buffer(0)]],
+    device const float* q_idx      [[buffer(1)]],
+    device const half*  d_idx_pool [[buffer(2)]],
+    device float*       scores_out [[buffer(3)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG half  s_k[8192];  // 32 * 256
+    OASIS_TG float s_q[2048];  // 8 * 256
+    (void)ntg;
+
+    const int kKTile = 32;
+    const int kQTile = 8;
+    const int p0 = int(tgpig.x) * kKTile;
+    const int q0 = int(tgpig.y) * kQTile;
+    const int q_cnt = min(a.qsa_n_q - q0, kQTile);
+    if (q_cnt <= 0) return;
+
+    const int max_vis = (a.qsa_eager_pos + q0 + q_cnt) / a.qsa_kpool;
+    if (p0 >= max_vis) return;
+
+    const int tid = int(tpitg.x);
+    const int H_idx = a.qsa_H_idx;
+    const int D_idx = a.qsa_D_idx;
+    const float scale = 1.0f / sqrt(float(D_idx));
+
+    for (int i = tid; i < kKTile * D_idx; i += OASIS_TPB) {
+        const int kp = i / D_idx;
+        const int d = i - kp * D_idx;
+        const int p = p0 + kp;
+        s_k[kp * D_idx + d] = (p < max_vis) ? d_idx_pool[long(p) * D_idx + d] : half(0.0f);
+    }
+
+    const int q_local = tid / kKTile;
+    const int k_local = tid % kKTile;
+    float acc_score = 0.0f;
+
+    for (int h = 0; h < H_idx; ++h) {
+        OASIS_TG_BARRIER();
+        for (int i = tid; i < q_cnt * D_idx; i += OASIS_TPB) {
+            const int ql = i / D_idx;
+            const int d = i - ql * D_idx;
+            s_q[i] = q_idx[(long(q0 + ql) * H_idx + h) * D_idx + d];
+        }
+        OASIS_TG_BARRIER();
+        if (q_local < q_cnt && p0 + k_local < max_vis) {
+            float dot = 0.0f;
+            const int q_off = q_local * D_idx;
+            const int k_off = k_local * D_idx;
+            for (int d = 0; d < D_idx; ++d) {
+                dot = fma(float(s_k[k_off + d]), s_q[q_off + d], dot);
+            }
+            acc_score += fmax(dot, 0.0f);
+        }
+    }
+
+    if (q_local < q_cnt) {
+        const int p = p0 + k_local;
+        const int vis_q = (a.qsa_eager_pos + q0 + q_local + 1) / a.qsa_kpool;
+        if (p < vis_q) {
+            scores_out[long(q0 + q_local) * a.qsa_max_pools + p] = acc_score * scale;
+        }
+    }
+}
+
+// 16.7 Exact 3-pass radix Top-K with deterministic lowest-pool-index tie-breaking.
+// Covers all 31 non-negative float bits in 3 passes (10 + 11 + 10 bits).
+// Grid: (n_q, 1). TG budget: 2048*4 + 16*4 + 8*4 + 8*4 + 4 = 8324 B.
+kernel void oasis_qsa_radix_topk(
+    constant OasisKArgs& a       [[buffer(0)]],
+    device const float* scores   [[buffer(1)]],
+    device int*         topk_out [[buffer(2)]],
+    device const int*   d_seq_len [[buffer(3)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG atomic_uint s_hist[2048];
+    OASIS_TG uint        s_chunk_sum[16];
+    OASIS_TG uint        s_warp_cnt[OASIS_NSG];
+    OASIS_TG uint        s_scalars[8];  // 0:prefix, 1:rem, 2:strict_cnt, 3:tie_quota, 4:eq_base
+    OASIS_TG atomic_uint s_gt_cnt[1];
+    (void)ntg;
+
+    const int qi = int(tgpig.x);
+    if (qi >= a.qsa_n_q) return;
+
+    int vis_pools = 0;
+    if (a.qsa_read_dev_len != 0) {
+        const int seq_after = d_seq_len[0];
+        const int start_pos = seq_after - a.qsa_n_q;
+        const int q_pos = (a.causal != 0) ? (start_pos + qi) : (seq_after - 1);
+        vis_pools = (q_pos >= 0) ? ((q_pos + 1) / a.qsa_kpool) : 0;
+    } else {
+        const int q_pos = (a.causal != 0) ? (a.qsa_eager_pos + qi) : (a.qsa_eager_pos + a.qsa_n_q - 1);
+        vis_pools = (q_pos >= 0) ? ((q_pos + 1) / a.qsa_kpool) : 0;
+    }
+
+    const int tid = int(tpitg.x);
+    const int n_top_pool = a.qsa_n_top_pool;
+    device int* out_row = topk_out + long(qi) * n_top_pool;
+
+    if (vis_pools <= n_top_pool) {
+        for (int i = tid; i < n_top_pool; i += OASIS_TPB) {
+            out_row[i] = (i < vis_pools) ? i : -1;
+        }
+        return;
+    }
+
+    device const float* score_row = scores + long(qi) * a.qsa_max_pools;
+
+    if (tid == 0) {
+        s_scalars[0] = 0u;
+        s_scalars[1] = uint(n_top_pool);
+    }
+    OASIS_TG_BARRIER();
+
+    const uint shifts[3] = {21u, 10u, 0u};
+    const uint nbins[3]  = {1024u, 2048u, 1024u};
+    const uint bmasks[3] = {0x3FFu, 0x7FFu, 0x3FFu};
+    const uint pmasks[3] = {0x00000000u, 0xFFE00000u, 0xFFFFFC00u};
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const uint nb = nbins[pass];
+        const uint sh = shifts[pass];
+        const uint bm = bmasks[pass];
+        const uint pm = pmasks[pass];
+        const uint pref = s_scalars[0];
+
+        for (uint b = uint(tid); b < nb; b += uint(OASIS_TPB)) {
+            atomic_store_explicit(&s_hist[b], 0u, memory_order_relaxed);
+        }
+        OASIS_TG_BARRIER();
+
+        for (int p = tid; p < vis_pools; p += OASIS_TPB) {
+            const uint u = oasis_qsa_score_to_u32(score_row[p]);
+            if ((u & pm) == pref) {
+                atomic_fetch_add_explicit(&s_hist[(u >> sh) & bm], 1u, memory_order_relaxed);
+            }
+        }
+        OASIS_TG_BARRIER();
+
+        const uint chunk_sz = nb >> 4;
+        if (tid < 16) {
+            uint sum = 0u;
+            const uint b_lo = uint(tid) * chunk_sz;
+            for (uint k = 0; k < chunk_sz; ++k) {
+                sum += atomic_load_explicit(&s_hist[b_lo + k], memory_order_relaxed);
+            }
+            s_chunk_sum[tid] = sum;
+        }
+        OASIS_TG_BARRIER();
+
+        if (tid == 0) {
+            uint rem = s_scalars[1];
+            int chosen_chunk = 0;
+            for (int c = 15; c >= 0; --c) {
+                if (s_chunk_sum[c] >= rem) {
+                    chosen_chunk = c;
+                    break;
+                }
+                rem -= s_chunk_sum[c];
+            }
+            const uint b_lo = uint(chosen_chunk) * chunk_sz;
+            uint chosen_b = b_lo;
+            for (int k = int(chunk_sz) - 1; k >= 0; --k) {
+                const uint cnt = atomic_load_explicit(&s_hist[b_lo + uint(k)], memory_order_relaxed);
+                if (cnt >= rem) {
+                    chosen_b = b_lo + uint(k);
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_scalars[0] = pref | (chosen_b << sh);
+            s_scalars[1] = rem;
+        }
+        OASIS_TG_BARRIER();
+    }
+
+    if (tid == 0) {
+        const uint tie_q = s_scalars[1];
+        s_scalars[3] = tie_q;
+        s_scalars[2] = uint(n_top_pool) - tie_q;
+        s_scalars[4] = 0u;
+        atomic_store_explicit(&s_gt_cnt[0], 0u, memory_order_relaxed);
+    }
+    OASIS_TG_BARRIER();
+
+    const uint thresh = s_scalars[0];
+    const uint strict_cnt = s_scalars[2];
+    const uint tie_quota = s_scalars[3];
+
+    for (int p = tid; p < vis_pools; p += OASIS_TPB) {
+        const uint u = oasis_qsa_score_to_u32(score_row[p]);
+        if (u > thresh) {
+            const uint pos = atomic_fetch_add_explicit(&s_gt_cnt[0], 1u, memory_order_relaxed);
+            if (pos < strict_cnt) out_row[pos] = p;
+        }
+    }
+
+    if (tie_quota > 0u) {
+        const int sg = tid >> 5;
+        const int lane = tid & 31;
+        const uint low_mask = (lane == 0) ? 0u : ((1u << uint(lane)) - 1u);
+        for (int base = 0; base < vis_pools; base += OASIS_TPB) {
+            const uint already = s_scalars[4];
+            if (already >= tie_quota) break;
+            const int p = base + tid;
+            const bool is_eq = (p < vis_pools) && (oasis_qsa_score_to_u32(score_row[p]) == thresh);
+            const uint mask = uint((ulong)((simd_vote::vote_t)simd_ballot(is_eq)));
+            if (lane == 0) s_warp_cnt[sg] = uint(popcount(mask));
+            OASIS_TG_BARRIER();
+            if (tid == 0) {
+                uint acc = 0u;
+                for (int w = 0; w < OASIS_NSG; ++w) {
+                    const uint c = s_warp_cnt[w];
+                    s_warp_cnt[w] = acc;
+                    acc += c;
+                }
+                s_scalars[4] = already + acc;
+            }
+            OASIS_TG_BARRIER();
+            if (is_eq) {
+                const uint eq_rank = already + s_warp_cnt[sg] + uint(popcount(mask & low_mask));
+                if (eq_rank < tie_quota) out_row[strict_cnt + eq_rank] = p;
+            }
+            OASIS_TG_BARRIER();
+        }
+    }
+}
+
+// 16.8 Decode CLOCK hit/miss planner. Grid: (1, 1). TG budget: 12 B.
+kernel void oasis_qsa_clock_plan_decode(
+    constant OasisKArgs& a        [[buffer(0)]],
+    device const int* topk        [[buffer(1)]],
+    device int*       slot_to_pool [[buffer(2)]],
+    device int*       pool_to_slot [[buffer(3)]],
+    device uchar*     slot_ref    [[buffer(4)]],
+    device uint*      slot_epoch  [[buffer(5)]],
+    device int*       d_clock_hand [[buffer(6)]],
+    device uint*      d_cur_epoch [[buffer(7)]],
+    device uint*      d_hit_cnt   [[buffer(8)]],
+    device uint*      d_miss_cnt  [[buffer(9)]],
+    device int*       miss_pools  [[buffer(10)]],
+    device int*       miss_slots  [[buffer(11)]],
+    device int*       d_miss_count [[buffer(12)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG uint        s_ep[1];
+    OASIS_TG atomic_uint s_cnt[2];  // 0: n_miss, 1: n_hit
+    (void)tgpig;
+    (void)ntg;
+
+    const int tid = int(tpitg.x);
+    const int W_pages = a.qsa_W_pages;
+    const int max_pools = a.qsa_max_pools;
+    const int n_top_pool = a.qsa_n_top_pool;
+
+    if (tid == 0) {
+        uint ep = d_cur_epoch[0] + 1u;
+        if (ep == 0u) ep = 1u;
+        d_cur_epoch[0] = ep;
+        s_ep[0] = ep;
+        atomic_store_explicit(&s_cnt[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&s_cnt[1], 0u, memory_order_relaxed);
+    }
+    OASIS_TG_BARRIER();
+
+    const uint ep = s_ep[0];
+    if (ep == 1u) {
+        for (int w = tid; w < W_pages; w += OASIS_TPB) slot_epoch[w] = 0u;
+        OASIS_BARRIER();
+    }
+
+    for (int i = tid; i < n_top_pool; i += OASIS_TPB) {
+        const int p = topk[i];
+        if (p < 0 || p >= max_pools) continue;
+        const int w = pool_to_slot[p];
+        if (w >= 0 && w < W_pages && slot_to_pool[w] == p) {
+            slot_ref[w] = uchar(1);
+            slot_epoch[w] = ep;
+            atomic_fetch_add_explicit(&s_cnt[1], 1u, memory_order_relaxed);
+        } else {
+            const uint idx = atomic_fetch_add_explicit(&s_cnt[0], 1u, memory_order_relaxed);
+            miss_pools[idx] = p;
+        }
+    }
+    OASIS_BARRIER();
+
+    if (tid == 0) {
+        const uint n_miss = atomic_load_explicit(&s_cnt[0], memory_order_relaxed);
+        const uint n_hit = atomic_load_explicit(&s_cnt[1], memory_order_relaxed);
+        int hand = d_clock_hand[0];
+        if (hand < 0 || hand >= W_pages) hand = 0;
+
+        for (uint m = 0u; m < n_miss; ++m) {
+            const int p = miss_pools[m];
+            const int existing = pool_to_slot[p];
+            if (existing >= 0 && existing < W_pages && slot_to_pool[existing] == p) {
+                miss_slots[m] = -1;
+                continue;
+            }
+            int victim = -1;
+            for (int scan = 0; scan < 2 * W_pages + 2; ++scan) {
+                const int w = hand;
+                hand = (hand + 1 == W_pages) ? 0 : (hand + 1);
+                if (slot_epoch[w] == ep) continue;
+                if (slot_to_pool[w] < 0) { victim = w; break; }
+                if (slot_ref[w] != uchar(0)) { slot_ref[w] = uchar(0); continue; }
+                victim = w;
+                break;
+            }
+            if (victim >= 0) {
+                const int old_p = slot_to_pool[victim];
+                if (old_p >= 0 && old_p < max_pools && pool_to_slot[old_p] == victim) {
+                    pool_to_slot[old_p] = -1;
+                }
+                slot_to_pool[victim] = p;
+                pool_to_slot[p] = victim;
+                slot_ref[victim] = uchar(1);
+                slot_epoch[victim] = ep;
+            }
+            miss_slots[m] = victim;
+        }
+        d_clock_hand[0] = hand;
+        d_miss_count[0] = int(n_miss);
+        oasis_qsa_add_u64(d_hit_cnt, n_hit);
+        oasis_qsa_add_u64(d_miss_cnt, n_miss);
+    }
+}
+
+// 16.9a Fill miss pages (INT8 host archive or FP16 tail ring -> FP16 slab).
+// Grid: (grid_x, H_kv). TG budget: 0 B.
+kernel void oasis_qsa_fill_miss_int8(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const int*   miss_pools  [[buffer(1)]],
+    device const int*   miss_slots  [[buffer(2)]],
+    device const int*   d_miss_cnt  [[buffer(3)]],
+    device const int*   d_seq_len   [[buffer(4)]],
+    device const int*   d_ring_lo   [[buffer(5)]],
+    device const half*  kv_ring_k   [[buffer(6)]],
+    device const half*  kv_ring_v   [[buffer(7)]],
+    device const char*  host_k_i8   [[buffer(8)]],
+    device const char*  host_v_i8   [[buffer(9)]],
+    device const float* host_k_sc   [[buffer(10)]],
+    device const float* host_v_sc   [[buffer(11)]],
+    device half*        dst_k       [[buffer(12)]],
+    device half*        dst_v       [[buffer(13)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int n_miss = d_miss_cnt[0];
+    const int h = int(tgpig.y);
+    if (h >= a.H_kv || n_miss <= 0) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int D = a.D;
+    const int kpool = a.qsa_kpool;
+    const int R_raw = a.qsa_R_raw;
+    const int dst_kv_len = a.qsa_dst_kv_len;
+
+    const int ring_end = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int raw_lo = ring_end - R_raw;
+    const int dev_lo = (a.qsa_has_ring != 0) ? d_ring_lo[0] : raw_lo;
+    const int ring_lo = max(dev_lo, raw_lo);
+
+    for (int m = int(tgpig.x); m < n_miss; m += a.qsa_grid_x) {
+        const int p = miss_pools[m];
+        const int w = miss_slots[m];
+        if (p < 0 || w < 0) continue;
+        for (int c = sg; c < kpool; c += OASIS_NSG) {
+            const int tok_pos = p * kpool + c;
+            if (tok_pos < 0 || tok_pos >= a.max_seq_len) continue;
+            const int dst_col = w * kpool + c;
+            if (dst_col >= dst_kv_len) continue;
+            device half* dk = dst_k + (long(h) * dst_kv_len + dst_col) * D;
+            device half* dv = dst_v + (long(h) * dst_kv_len + dst_col) * D;
+            if (a.qsa_has_ring != 0 && tok_pos >= ring_lo && tok_pos < ring_end) {
+                const int r_idx = tok_pos % R_raw;
+                device const half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+                device const half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+                for (int d = lane; d < D; d += 32) {
+                    dk[d] = rk[d];
+                    dv[d] = rv[d];
+                }
+            } else {
+                const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+                const float sk = host_k_sc[host_tok_idx];
+                const float sv = host_v_sc[host_tok_idx];
+                device const char* hk = host_k_i8 + host_tok_idx * D;
+                device const char* hv = host_v_i8 + host_tok_idx * D;
+                for (int d = lane; d < D; d += 32) {
+                    dk[d] = half(float(hk[d]) * sk);
+                    dv[d] = half(float(hv[d]) * sv);
+                }
+            }
+        }
+    }
+}
+
+// 16.9b Fill miss pages (WHT-INT4 host archive or FP16 tail ring -> FP16 slab).
+// Grid: (grid_x, H_kv). TG budget: 0 B.
+kernel void oasis_qsa_fill_miss_wht4(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const int*   miss_pools  [[buffer(1)]],
+    device const int*   miss_slots  [[buffer(2)]],
+    device const int*   d_miss_cnt  [[buffer(3)]],
+    device const int*   d_seq_len   [[buffer(4)]],
+    device const int*   d_ring_lo   [[buffer(5)]],
+    device const half*  kv_ring_k   [[buffer(6)]],
+    device const half*  kv_ring_v   [[buffer(7)]],
+    device const uchar* host_k_i4   [[buffer(8)]],
+    device const uchar* host_v_i4   [[buffer(9)]],
+    device const float* host_k_sc   [[buffer(10)]],
+    device const float* host_v_sc   [[buffer(11)]],
+    device const float* signs       [[buffer(12)]],
+    device half*        dst_k       [[buffer(13)]],
+    device half*        dst_v       [[buffer(14)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int n_miss = d_miss_cnt[0];
+    const int h = int(tgpig.y);
+    if (h >= a.H_kv || n_miss <= 0) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int D = FC_D;
+    const int kpool = a.qsa_kpool;
+    const int R_raw = a.qsa_R_raw;
+    const int dst_kv_len = a.qsa_dst_kv_len;
+
+    const int ring_end = (a.qsa_read_dev_len != 0) ? d_seq_len[0] : a.qsa_eager_pos;
+    const int raw_lo = ring_end - R_raw;
+    const int dev_lo = (a.qsa_has_ring != 0) ? d_ring_lo[0] : raw_lo;
+    const int ring_lo = max(dev_lo, raw_lo);
+
+    for (int m = int(tgpig.x); m < n_miss; m += a.qsa_grid_x) {
+        const int p = miss_pools[m];
+        const int w = miss_slots[m];
+        if (p < 0 || w < 0) continue;
+        for (int c = sg; c < kpool; c += OASIS_NSG) {
+            const int tok_pos = p * kpool + c;
+            if (tok_pos < 0 || tok_pos >= a.max_seq_len) continue;
+            const int dst_col = w * kpool + c;
+            if (dst_col >= dst_kv_len) continue;
+            device half* dk = dst_k + (long(h) * dst_kv_len + dst_col) * D;
+            device half* dv = dst_v + (long(h) * dst_kv_len + dst_col) * D;
+            if (a.qsa_has_ring != 0 && tok_pos >= ring_lo && tok_pos < ring_end) {
+                const int r_idx = tok_pos % R_raw;
+                device const half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+                device const half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+                for (int d = lane; d < D; d += 32) {
+                    dk[d] = rk[d];
+                    dv[d] = rv[d];
+                }
+            } else {
+                const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+                const long byte_off = host_tok_idx * (D / 2);
+                oasis_dequant_vec_wht4(host_k_i4 + byte_off, host_k_sc[host_tok_idx], signs, dk, lane, D);
+                oasis_dequant_vec_wht4(host_v_i4 + byte_off, host_v_sc[host_tok_idx], signs, dv, lane, D);
+            }
+        }
+    }
+}
+
+// 16.10 Copy open tail + write compact FP16 decode mask. Grid: (1, 1). TG budget: 0 B.
+kernel void oasis_qsa_decode_tail_and_mask(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const half* kv_ring_k    [[buffer(1)]],
+    device const half* kv_ring_v    [[buffer(2)]],
+    device half*       hot_k        [[buffer(3)]],
+    device half*       hot_v        [[buffer(4)]],
+    device half*       hot_mask     [[buffer(5)]],
+    device const int*  topk         [[buffer(6)]],
+    device const int*  pool_to_slot [[buffer(7)]],
+    device const int*  d_seq_len    [[buffer(8)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)tgpig;
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int seq_len = d_seq_len[0];
+    const int kpool = a.qsa_kpool;
+    const int n_tail = seq_len % kpool;
+    const int tail_base_pos = seq_len - n_tail;
+    const int W_pages = a.qsa_W_pages;
+    const int hot_kv_len = a.qsa_hot_kv_len;
+    const int D = a.D;
+    const int R_raw = a.qsa_R_raw;
+    const int tail_col_base = W_pages * kpool;
+
+    const int total_tail_elems = a.H_kv * n_tail * D;
+    for (int idx = tid; idx < total_tail_elems; idx += OASIS_TPB) {
+        const int d = idx % D;
+        const int tmp = idx / D;
+        const int c = tmp % n_tail;
+        const int h = tmp / n_tail;
+        const int r_idx = (tail_base_pos + c) % R_raw;
+        const long src_off = (long(h) * R_raw + r_idx) * D + d;
+        const long dst_off = (long(h) * hot_kv_len + tail_col_base + c) * D + d;
+        hot_k[dst_off] = kv_ring_k[src_off];
+        hot_v[dst_off] = kv_ring_v[src_off];
+    }
+
+    const half h_ninf = half(-INFINITY);
+    const half h_zero = half(0.0f);
+    for (int col = tid; col < hot_kv_len; col += OASIS_TPB) {
+        hot_mask[col] = h_ninf;
+    }
+    OASIS_BARRIER();
+
+    for (int i = tid; i < a.qsa_n_top_pool; i += OASIS_TPB) {
+        const int p = topk[i];
+        if (p >= 0 && p < a.qsa_max_pools) {
+            const int w = pool_to_slot[p];
+            if (w >= 0 && w < W_pages) {
+                const int c0 = w * kpool;
+                for (int c = 0; c < kpool; ++c) hot_mask[c0 + c] = h_zero;
+            }
+        }
+    }
+    if (tid < n_tail) {
+        hot_mask[tail_col_base + tid] = h_zero;
+    }
+}
+
+// 16.11 MTP Verify union deduplication + CLOCK warmup plan. Grid: (1, 1). TG budget: 20 B.
+kernel void oasis_qsa_verify_union_plan(
+    constant OasisKArgs& a             [[buffer(0)]],
+    device const int*   topk           [[buffer(1)]],
+    device const int*   d_seq_len      [[buffer(2)]],
+    device atomic_uint* ver_pool_epoch [[buffer(3)]],
+    device int*         ver_pool_u     [[buffer(4)]],
+    device uint*        d_ver_cur_ep   [[buffer(5)]],
+    device int*         ver_union_pools [[buffer(6)]],
+    device int*         d_ver_union_cnt [[buffer(7)]],
+    device int*         slot_to_pool   [[buffer(8)]],
+    device int*         pool_to_slot   [[buffer(9)]],
+    device uchar*       slot_ref       [[buffer(10)]],
+    device uint*        slot_epoch     [[buffer(11)]],
+    device int*         d_clock_hand   [[buffer(12)]],
+    device uint*        d_cur_epoch    [[buffer(13)]],
+    device uint*        d_hit_cnt      [[buffer(14)]],
+    device uint*        d_miss_cnt     [[buffer(15)]],
+    device int*         miss_pools     [[buffer(16)]],
+    device int*         miss_slots     [[buffer(17)]],
+    device int*         d_miss_count   [[buffer(18)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG uint        s_ep[2];   // 0: vep, 1: cep
+    OASIS_TG atomic_uint s_cnt[3];  // 0: u_cnt, 1: n_miss, 2: n_hit
+    (void)tgpig;
+    (void)ntg;
+
+    const int tid = int(tpitg.x);
+    const int K = a.qsa_k_per_seq;
+    const int n_top_pool = a.qsa_n_top_pool;
+    const int kpool = a.qsa_kpool;
+    const int max_pools = a.qsa_max_pools;
+    const int V_pages = a.qsa_V_pages;
+    const int W_pages = a.qsa_W_pages;
+
+    const int seq_after = d_seq_len[0];
+    const int start_pos = seq_after - K;
+    const int prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+
+    if (tid == 0) {
+        uint vep = d_ver_cur_ep[0] + 1u;
+        if (vep == 0u) vep = 1u;
+        d_ver_cur_ep[0] = vep;
+        s_ep[0] = vep;
+
+        uint cep = d_cur_epoch[0] + 1u;
+        if (cep == 0u) cep = 1u;
+        d_cur_epoch[0] = cep;
+        s_ep[1] = cep;
+
+        atomic_store_explicit(&s_cnt[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&s_cnt[1], 0u, memory_order_relaxed);
+        atomic_store_explicit(&s_cnt[2], 0u, memory_order_relaxed);
+    }
+    OASIS_TG_BARRIER();
+
+    const uint vep = s_ep[0];
+    if (vep == 1u) {
+        for (int p = tid; p < max_pools; p += OASIS_TPB) {
+            atomic_store_explicit(&ver_pool_epoch[p], 0u, memory_order_relaxed);
+        }
+        OASIS_BARRIER();
+    }
+    const uint cep = s_ep[1];
+    if (cep == 1u) {
+        for (int w = tid; w < W_pages; w += OASIS_TPB) slot_epoch[w] = 0u;
+        OASIS_BARRIER();
+    }
+
+    const int total_entries = K * n_top_pool;
+    for (int idx = tid; idx < total_entries; idx += OASIS_TPB) {
+        const int p = topk[idx];
+        if (p < 0 || p >= prior_pools) continue;
+        if (atomic_exchange_explicit(&ver_pool_epoch[p], vep, memory_order_relaxed) != vep) {
+            const uint u = atomic_fetch_add_explicit(&s_cnt[0], 1u, memory_order_relaxed);
+            if (int(u) < V_pages) {
+                ver_union_pools[u] = p;
+                ver_pool_u[p] = int(u);
+            }
+        }
+    }
+    OASIS_BARRIER();
+
+    device const int* last_topk = topk + long(K - 1) * n_top_pool;
+    for (int i = tid; i < n_top_pool; i += OASIS_TPB) {
+        const int p = last_topk[i];
+        if (p < 0 || p >= prior_pools) continue;
+        const int w = pool_to_slot[p];
+        if (w >= 0 && w < W_pages && slot_to_pool[w] == p) {
+            slot_ref[w] = uchar(1);
+            slot_epoch[w] = cep;
+            atomic_fetch_add_explicit(&s_cnt[2], 1u, memory_order_relaxed);
+        } else {
+            const uint m_idx = atomic_fetch_add_explicit(&s_cnt[1], 1u, memory_order_relaxed);
+            miss_pools[m_idx] = p;
+        }
+    }
+    OASIS_BARRIER();
+
+    if (tid == 0) {
+        const uint u_cnt = atomic_load_explicit(&s_cnt[0], memory_order_relaxed);
+        const uint n_miss = atomic_load_explicit(&s_cnt[1], memory_order_relaxed);
+        const uint n_hit = atomic_load_explicit(&s_cnt[2], memory_order_relaxed);
+        d_ver_union_cnt[0] = (int(u_cnt) < V_pages) ? int(u_cnt) : V_pages;
+
+        int hand = d_clock_hand[0];
+        if (hand < 0 || hand >= W_pages) hand = 0;
+
+        for (uint m = 0u; m < n_miss; ++m) {
+            const int p = miss_pools[m];
+            const int existing = pool_to_slot[p];
+            if (existing >= 0 && existing < W_pages && slot_to_pool[existing] == p) {
+                miss_slots[m] = -1;
+                continue;
+            }
+            int victim = -1;
+            for (int scan = 0; scan < 2 * W_pages + 2; ++scan) {
+                const int w = hand;
+                hand = (hand + 1 == W_pages) ? 0 : (hand + 1);
+                if (slot_epoch[w] == cep) continue;
+                if (slot_to_pool[w] < 0) { victim = w; break; }
+                if (slot_ref[w] != uchar(0)) { slot_ref[w] = uchar(0); continue; }
+                victim = w;
+                break;
+            }
+            if (victim >= 0) {
+                const int old_p = slot_to_pool[victim];
+                if (old_p >= 0 && old_p < max_pools && pool_to_slot[old_p] == victim) {
+                    pool_to_slot[old_p] = -1;
+                }
+                slot_to_pool[victim] = p;
+                pool_to_slot[p] = victim;
+                slot_ref[victim] = uchar(1);
+                slot_epoch[victim] = cep;
+            }
+            miss_slots[m] = victim;
+        }
+        d_clock_hand[0] = hand;
+        d_miss_count[0] = int(n_miss);
+        oasis_qsa_add_u64(d_hit_cnt, n_hit);
+        oasis_qsa_add_u64(d_miss_cnt, n_miss);
+    }
+}
+
+// 16.12a Assemble verify scratch union (INT8 fallback). Grid: (grid_x, H_kv). TG budget: 0 B.
+kernel void oasis_qsa_verify_fill_union_int8(
+    constant OasisKArgs& a             [[buffer(0)]],
+    device const int*   ver_union_pools [[buffer(1)]],
+    device const int*   d_ver_union_cnt [[buffer(2)]],
+    device const int*   pool_to_slot   [[buffer(3)]],
+    device const int*   slot_to_pool   [[buffer(4)]],
+    device const half*  hot_k          [[buffer(5)]],
+    device const half*  hot_v          [[buffer(6)]],
+    device const half*  kv_ring_k      [[buffer(7)]],
+    device const half*  kv_ring_v      [[buffer(8)]],
+    device const char*  host_k_i8      [[buffer(9)]],
+    device const char*  host_v_i8      [[buffer(10)]],
+    device const float* host_k_sc      [[buffer(11)]],
+    device const float* host_v_sc      [[buffer(12)]],
+    device const int*   d_seq_len      [[buffer(13)]],
+    device const int*   d_ring_lo      [[buffer(14)]],
+    device half*        verify_k       [[buffer(15)]],
+    device half*        verify_v       [[buffer(16)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int U = d_ver_union_cnt[0];
+    const int h = int(tgpig.y);
+    if (h >= a.H_kv || U <= 0) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int D = a.D;
+    const int kpool = a.qsa_kpool;
+    const int R_raw = a.qsa_R_raw;
+    const int W_pages = a.qsa_W_pages;
+    const int hot_kv_len = a.qsa_hot_kv_len;
+    const int verify_kv_len = a.qsa_verify_kv_len;
+
+    const int seq_after = d_seq_len[0];
+    const int raw_lo = seq_after - R_raw;
+    const int ring_lo = max(d_ring_lo[0], raw_lo);
+
+    for (int u = int(tgpig.x); u < U; u += a.qsa_grid_x) {
+        const int p = ver_union_pools[u];
+        const int w = pool_to_slot[p];
+        const bool hot_hit = (w >= 0 && w < W_pages && slot_to_pool[w] == p);
+        for (int c = sg; c < kpool; c += OASIS_NSG) {
+            const int dst_col = u * kpool + c;
+            device half* dk = verify_k + (long(h) * verify_kv_len + dst_col) * D;
+            device half* dv = verify_v + (long(h) * verify_kv_len + dst_col) * D;
+            if (hot_hit) {
+                const int src_col = w * kpool + c;
+                device const half* sk = hot_k + (long(h) * hot_kv_len + src_col) * D;
+                device const half* sv = hot_v + (long(h) * hot_kv_len + src_col) * D;
+                for (int d = lane; d < D; d += 32) {
+                    dk[d] = sk[d];
+                    dv[d] = sv[d];
+                }
+            } else {
+                const int tok_pos = p * kpool + c;
+                if (tok_pos >= ring_lo && tok_pos < seq_after) {
+                    const int r_idx = tok_pos % R_raw;
+                    device const half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+                    device const half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+                    for (int d = lane; d < D; d += 32) {
+                        dk[d] = rk[d];
+                        dv[d] = rv[d];
+                    }
+                } else {
+                    const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+                    const float sk = host_k_sc[host_tok_idx];
+                    const float sv = host_v_sc[host_tok_idx];
+                    device const char* hk = host_k_i8 + host_tok_idx * D;
+                    device const char* hv = host_v_i8 + host_tok_idx * D;
+                    for (int d = lane; d < D; d += 32) {
+                        dk[d] = half(float(hk[d]) * sk);
+                        dv[d] = half(float(hv[d]) * sv);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 16.12b Assemble verify scratch union (WHT-INT4 fallback). Grid: (grid_x, H_kv). TG budget: 0 B.
+kernel void oasis_qsa_verify_fill_union_wht4(
+    constant OasisKArgs& a             [[buffer(0)]],
+    device const int*   ver_union_pools [[buffer(1)]],
+    device const int*   d_ver_union_cnt [[buffer(2)]],
+    device const int*   pool_to_slot   [[buffer(3)]],
+    device const int*   slot_to_pool   [[buffer(4)]],
+    device const half*  hot_k          [[buffer(5)]],
+    device const half*  hot_v          [[buffer(6)]],
+    device const half*  kv_ring_k      [[buffer(7)]],
+    device const half*  kv_ring_v      [[buffer(8)]],
+    device const uchar* host_k_i4      [[buffer(9)]],
+    device const uchar* host_v_i4      [[buffer(10)]],
+    device const float* host_k_sc      [[buffer(11)]],
+    device const float* host_v_sc      [[buffer(12)]],
+    device const float* signs          [[buffer(13)]],
+    device const int*   d_seq_len      [[buffer(14)]],
+    device const int*   d_ring_lo      [[buffer(15)]],
+    device half*        verify_k       [[buffer(16)]],
+    device half*        verify_v       [[buffer(17)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int U = d_ver_union_cnt[0];
+    const int h = int(tgpig.y);
+    if (h >= a.H_kv || U <= 0) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int D = FC_D;
+    const int kpool = a.qsa_kpool;
+    const int R_raw = a.qsa_R_raw;
+    const int W_pages = a.qsa_W_pages;
+    const int hot_kv_len = a.qsa_hot_kv_len;
+    const int verify_kv_len = a.qsa_verify_kv_len;
+
+    const int seq_after = d_seq_len[0];
+    const int raw_lo = seq_after - R_raw;
+    const int ring_lo = max(d_ring_lo[0], raw_lo);
+
+    for (int u = int(tgpig.x); u < U; u += a.qsa_grid_x) {
+        const int p = ver_union_pools[u];
+        const int w = pool_to_slot[p];
+        const bool hot_hit = (w >= 0 && w < W_pages && slot_to_pool[w] == p);
+        for (int c = sg; c < kpool; c += OASIS_NSG) {
+            const int dst_col = u * kpool + c;
+            device half* dk = verify_k + (long(h) * verify_kv_len + dst_col) * D;
+            device half* dv = verify_v + (long(h) * verify_kv_len + dst_col) * D;
+            if (hot_hit) {
+                const int src_col = w * kpool + c;
+                device const half* sk = hot_k + (long(h) * hot_kv_len + src_col) * D;
+                device const half* sv = hot_v + (long(h) * hot_kv_len + src_col) * D;
+                for (int d = lane; d < D; d += 32) {
+                    dk[d] = sk[d];
+                    dv[d] = sv[d];
+                }
+            } else {
+                const int tok_pos = p * kpool + c;
+                if (tok_pos >= ring_lo && tok_pos < seq_after) {
+                    const int r_idx = tok_pos % R_raw;
+                    device const half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+                    device const half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+                    for (int d = lane; d < D; d += 32) {
+                        dk[d] = rk[d];
+                        dv[d] = rv[d];
+                    }
+                } else {
+                    const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+                    const long byte_off = host_tok_idx * (D / 2);
+                    oasis_dequant_vec_wht4(host_k_i4 + byte_off, host_k_sc[host_tok_idx], signs, dk, lane, D);
+                    oasis_dequant_vec_wht4(host_v_i4 + byte_off, host_v_sc[host_tok_idx], signs, dv, lane, D);
+                }
+            }
+        }
+    }
+}
+
+// 16.13 Copy verify open/new tail + build exact causal FP16 verify mask.
+// Grid: (K, 1). TG budget: 0 B.
+kernel void oasis_qsa_verify_tail_and_mask(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const half* kv_ring_k    [[buffer(1)]],
+    device const half* kv_ring_v    [[buffer(2)]],
+    device half*       verify_k     [[buffer(3)]],
+    device half*       verify_v     [[buffer(4)]],
+    device half*       verify_mask  [[buffer(5)]],
+    device const int*  topk         [[buffer(6)]],
+    device const int*  ver_pool_u   [[buffer(7)]],
+    device const int*  d_seq_len    [[buffer(8)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int t = int(tgpig.x);
+    const int K = a.qsa_k_per_seq;
+    if (t >= K) return;
+    const int tid = int(tpitg.x);
+
+    const int kpool = a.qsa_kpool;
+    const int D = a.D;
+    const int R_raw = a.qsa_R_raw;
+    const int verify_kv_len = a.qsa_verify_kv_len;
+    const int seq_after = d_seq_len[0];
+    const int start_pos = seq_after - K;
+    const int bnd_tail = (start_pos > 0) ? (start_pos % kpool) : 0;
+    const int prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+    const int base_tail = a.qsa_V_pages * kpool + kpool;
+
+    if (t == 0) {
+        const int total_copy_toks = bnd_tail + K;
+        const int total_elems = a.H_kv * total_copy_toks * D;
+        for (int idx = tid; idx < total_elems; idx += OASIS_TPB) {
+            const int d = idx % D;
+            const int tmp = idx / D;
+            const int ct = tmp % total_copy_toks;
+            const int h = tmp / total_copy_toks;
+            const int tok_pos = (start_pos - bnd_tail) + ct;
+            const int r_idx = tok_pos % R_raw;
+            const int dst_col = (base_tail - bnd_tail) + ct;
+            const long src_off = (long(h) * R_raw + r_idx) * D + d;
+            const long dst_off = (long(h) * verify_kv_len + dst_col) * D + d;
+            verify_k[dst_off] = kv_ring_k[src_off];
+            verify_v[dst_off] = kv_ring_v[src_off];
+        }
+    }
+
+    device half* mask_row = verify_mask + long(t) * verify_kv_len;
+    const half h_ninf = half(-INFINITY);
+    const half h_zero = half(0.0f);
+    for (int col = tid; col < verify_kv_len; col += OASIS_TPB) mask_row[col] = h_ninf;
+    OASIS_BARRIER();
+
+    device const int* topk_row = topk + long(t) * a.qsa_n_top_pool;
+    for (int i = tid; i < a.qsa_n_top_pool; i += OASIS_TPB) {
+        const int p = topk_row[i];
+        if (p < 0) continue;
+        const int col0 = (p < prior_pools) ? (ver_pool_u[p] * kpool) : (base_tail + (p * kpool - start_pos));
+        if (col0 >= 0 && col0 + kpool <= verify_kv_len) {
+            for (int c = 0; c < kpool; ++c) mask_row[col0 + c] = h_zero;
+        }
+    }
+
+    const int q_pos = (a.causal != 0) ? (start_pos + t) : (seq_after - 1);
+    const int n_tail = (q_pos >= 0) ? ((q_pos + 1) % kpool) : 0;
+    const int tail_start = (q_pos + 1) - n_tail;
+    if (tid < n_tail) {
+        const int col = base_tail + (tail_start + tid - start_pos);
+        if (col >= 0 && col < verify_kv_len) mask_row[col] = h_zero;
+    }
+}
+
+// 16.14 Reset 1-layer prefill page cache. Grid: (1, 1). TG budget: 4 B.
+kernel void oasis_qsa_prefill_cache_reset(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device int*   pf_slot_to_pool   [[buffer(1)]],
+    device uchar* pf_slot_ref       [[buffer(2)]],
+    device uint*  pf_slot_epoch     [[buffer(3)]],
+    device int*   pf_clock_hand     [[buffer(4)]],
+    device uint*  pf_cur_epoch      [[buffer(5)]],
+    device uint*  pf_gen            [[buffer(6)]],
+    device uint*  pf_pool_gen       [[buffer(7)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG uint s_gen[1];
+    (void)tgpig;
+    (void)ntg;
+
+    const int tid = int(tpitg.x);
+    if (tid == 0) {
+        uint g = pf_gen[0] + 2u;
+        if (g < 2u || g >= 0xFFFFFFFEu) g = 2u;
+        pf_gen[0] = g;
+        pf_clock_hand[0] = 0;
+        pf_cur_epoch[0] = 0u;
+        s_gen[0] = g;
+    }
+    OASIS_TG_BARRIER();
+
+    if (s_gen[0] == 2u) {
+        for (int p = tid; p < a.qsa_max_pools; p += OASIS_TPB) pf_pool_gen[p] = 0u;
+    }
+    if (a.qsa_direct_map == 0) {
+        for (int w = tid; w < a.qsa_P_cap; w += OASIS_TPB) {
+            pf_slot_to_pool[w] = -1;
+            pf_slot_ref[w] = uchar(0);
+            pf_slot_epoch[w] = 0u;
+        }
+    }
+}
+
+// 16.15a Prefill setup: copy boundary tokens (ring or INT8 archive) + chunk KV -> prefill slab.
+// Grid: (ceil((bnd_tail + n_tokens) / 8), H_kv). TG budget: 0 B.
+kernel void oasis_qsa_prefill_copy_chunk_int8(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const float* k_cur       [[buffer(1)]],
+    device const float* v_cur       [[buffer(2)]],
+    device const half*  kv_ring_k   [[buffer(3)]],
+    device const half*  kv_ring_v   [[buffer(4)]],
+    device const char*  host_k_i8   [[buffer(5)]],
+    device const char*  host_v_i8   [[buffer(6)]],
+    device const float* host_k_sc   [[buffer(7)]],
+    device const float* host_v_sc   [[buffer(8)]],
+    device half*        prefill_k   [[buffer(9)]],
+    device half*        prefill_v   [[buffer(10)]],
+    device const int*   d_prev_seq  [[buffer(11)]],
+    device const int*   d_ring_lo   [[buffer(12)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int idx = int(tgpig.x) * OASIS_NSG + sg;
+    const int h = int(tgpig.y);
+    if (h >= a.H_kv) return;
+
+    const int start_pos = a.start_pos;
+    const int n_tokens = a.n_tokens;
+    const int kpool = a.qsa_kpool;
+    const int D = a.D;
+    const int R_raw = a.qsa_R_raw;
+    const int base_chunk = a.qsa_base_chunk;
+    const int pf_kv_len = a.qsa_prefill_kv_len;
+    const int bnd_tail = (start_pos > 0) ? (start_pos % kpool) : 0;
+
+    if (idx < bnd_tail) {
+        const int tok_pos = (start_pos - bnd_tail) + idx;
+        const int dst_col = (base_chunk - bnd_tail) + idx;
+        device half* dk = prefill_k + (long(h) * pf_kv_len + dst_col) * D;
+        device half* dv = prefill_v + (long(h) * pf_kv_len + dst_col) * D;
+        const int ring_end = d_prev_seq[0];
+        const int ring_lo = max(d_ring_lo[0], ring_end - R_raw);
+        if (tok_pos >= ring_lo && tok_pos < ring_end) {
+            const int r_idx = tok_pos % R_raw;
+            device const half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+            device const half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+            for (int d = lane; d < D; d += 32) {
+                dk[d] = rk[d];
+                dv[d] = rv[d];
+            }
+        } else {
+            const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+            const float sk = host_k_sc[host_tok_idx];
+            const float sv = host_v_sc[host_tok_idx];
+            device const char* hk = host_k_i8 + host_tok_idx * D;
+            device const char* hv = host_v_i8 + host_tok_idx * D;
+            for (int d = lane; d < D; d += 32) {
+                dk[d] = half(float(hk[d]) * sk);
+                dv[d] = half(float(hv[d]) * sv);
+            }
+        }
+    } else if (idx < bnd_tail + n_tokens) {
+        const int t = idx - bnd_tail;
+        const int dst_col = base_chunk + t;
+        device const float* tk = k_cur + (long(t) * a.H_kv + h) * D;
+        device const float* tv = v_cur + (long(t) * a.H_kv + h) * D;
+        device half* dk = prefill_k + (long(h) * pf_kv_len + dst_col) * D;
+        device half* dv = prefill_v + (long(h) * pf_kv_len + dst_col) * D;
+        for (int d = lane; d < D; d += 32) {
+            dk[d] = half(tk[d]);
+            dv[d] = half(tv[d]);
+        }
+    }
+}
+
+// 16.15b Prefill setup: copy boundary tokens (ring or WHT-INT4 archive) + chunk KV -> prefill slab.
+// Grid: (ceil((bnd_tail + n_tokens) / 8), H_kv). TG budget: 0 B.
+kernel void oasis_qsa_prefill_copy_chunk_wht4(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const float* k_cur       [[buffer(1)]],
+    device const float* v_cur       [[buffer(2)]],
+    device const half*  kv_ring_k   [[buffer(3)]],
+    device const half*  kv_ring_v   [[buffer(4)]],
+    device const uchar* host_k_i4   [[buffer(5)]],
+    device const uchar* host_v_i4   [[buffer(6)]],
+    device const float* host_k_sc   [[buffer(7)]],
+    device const float* host_v_sc   [[buffer(8)]],
+    device const float* signs       [[buffer(9)]],
+    device half*        prefill_k   [[buffer(10)]],
+    device half*        prefill_v   [[buffer(11)]],
+    device const int*   d_prev_seq  [[buffer(12)]],
+    device const int*   d_ring_lo   [[buffer(13)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int idx = int(tgpig.x) * OASIS_NSG + sg;
+    const int h = int(tgpig.y);
+    if (h >= a.H_kv) return;
+
+    const int start_pos = a.start_pos;
+    const int n_tokens = a.n_tokens;
+    const int kpool = a.qsa_kpool;
+    const int D = FC_D;
+    const int R_raw = a.qsa_R_raw;
+    const int base_chunk = a.qsa_base_chunk;
+    const int pf_kv_len = a.qsa_prefill_kv_len;
+    const int bnd_tail = (start_pos > 0) ? (start_pos % kpool) : 0;
+
+    if (idx < bnd_tail) {
+        const int tok_pos = (start_pos - bnd_tail) + idx;
+        const int dst_col = (base_chunk - bnd_tail) + idx;
+        device half* dk = prefill_k + (long(h) * pf_kv_len + dst_col) * D;
+        device half* dv = prefill_v + (long(h) * pf_kv_len + dst_col) * D;
+        const int ring_end = d_prev_seq[0];
+        const int ring_lo = max(d_ring_lo[0], ring_end - R_raw);
+        if (tok_pos >= ring_lo && tok_pos < ring_end) {
+            const int r_idx = tok_pos % R_raw;
+            device const half* rk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+            device const half* rv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+            for (int d = lane; d < D; d += 32) {
+                dk[d] = rk[d];
+                dv[d] = rv[d];
+            }
+        } else {
+            const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+            const long byte_off = host_tok_idx * (D / 2);
+            oasis_dequant_vec_wht4(host_k_i4 + byte_off, host_k_sc[host_tok_idx], signs, dk, lane, D);
+            oasis_dequant_vec_wht4(host_v_i4 + byte_off, host_v_sc[host_tok_idx], signs, dv, lane, D);
+        }
+    } else if (idx < bnd_tail + n_tokens) {
+        const int t = idx - bnd_tail;
+        const int dst_col = base_chunk + t;
+        device const float* tk = k_cur + (long(t) * a.H_kv + h) * D;
+        device const float* tv = v_cur + (long(t) * a.H_kv + h) * D;
+        device half* dk = prefill_k + (long(h) * pf_kv_len + dst_col) * D;
+        device half* dv = prefill_v + (long(h) * pf_kv_len + dst_col) * D;
+        for (int d = lane; d < D; d += 32) {
+            dk[d] = half(tk[d]);
+            dv[d] = half(tv[d]);
+        }
+    }
+}
+
+// 16.16 Prefill tile hit/miss planner (direct-map + parallel 2-sweep CLOCK).
+// Grid: (1, 1). TG budget: 24 B.
+kernel void oasis_qsa_prefill_tile_plan(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const int*   topk        [[buffer(1)]],
+    device int*         pf_s2p      [[buffer(2)]],
+    device int*         pf_p2s      [[buffer(3)]],
+    device atomic_uint* pf_pool_gen [[buffer(4)]],
+    device uchar*       pf_slot_ref [[buffer(5)]],
+    device atomic_uint* pf_slot_ep  [[buffer(6)]],
+    device int*         pf_hand     [[buffer(7)]],
+    device uint*        pf_cur_ep   [[buffer(8)]],
+    device const uint*  pf_gen      [[buffer(9)]],
+    device int*         miss_pools  [[buffer(10)]],
+    device int*         miss_slots  [[buffer(11)]],
+    device int*         d_miss_cnt  [[buffer(12)]],
+    device int*         pf_last_topk [[buffer(13)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    OASIS_TG uint        s_scalars[4];   // 0:ep, 1:gen, 2:hand
+    OASIS_TG atomic_uint s_counters[2];  // 0:n_miss, 1:alloc
+    (void)tgpig;
+    (void)ntg;
+
+    const int tid = int(tpitg.x);
+    const int tile_tokens = a.qsa_tile_tokens;
+    const int n_top_pool = a.qsa_n_top_pool;
+    const int prior_pools = a.qsa_prior_pools;
+    const int P_cap = a.qsa_P_cap;
+    const int max_pools = a.qsa_max_pools;
+
+    if (tid == 0) {
+        uint ep = pf_cur_ep[0] + 1u;
+        if (ep == 0u) ep = 1u;
+        pf_cur_ep[0] = ep;
+        s_scalars[0] = ep;
+        s_scalars[1] = pf_gen[0];
+        atomic_store_explicit(&s_counters[0], 0u, memory_order_relaxed);
+    }
+    OASIS_TG_BARRIER();
+
+    const uint ep = s_scalars[0];
+    const uint gen = s_scalars[1];
+
+    if (a.qsa_has_last_topk != 0) {
+        device const int* last_row = topk + long(tile_tokens - 1) * n_top_pool;
+        for (int i = tid; i < n_top_pool; i += OASIS_TPB) pf_last_topk[i] = last_row[i];
+    }
+
+    if (prior_pools <= 0) {
+        if (tid == 0) d_miss_cnt[0] = 0;
+        return;
+    }
+
+    const int total = tile_tokens * n_top_pool;
+    if (a.qsa_direct_map != 0) {
+        for (int idx = tid; idx < total; idx += OASIS_TPB) {
+            const int p = topk[idx];
+            if (p < 0 || p >= prior_pools) continue;
+            if (atomic_exchange_explicit(&pf_pool_gen[p], gen, memory_order_relaxed) != gen) {
+                pf_p2s[p] = p;
+                const uint m_idx = atomic_fetch_add_explicit(&s_counters[0], 1u, memory_order_relaxed);
+                if (int(m_idx) < P_cap) {
+                    miss_pools[m_idx] = p;
+                    miss_slots[m_idx] = p;
+                }
+            }
+        }
+        OASIS_BARRIER();
+        if (tid == 0) {
+            const uint nm = atomic_load_explicit(&s_counters[0], memory_order_relaxed);
+            d_miss_cnt[0] = (int(nm) < P_cap) ? int(nm) : P_cap;
+        }
+        return;
+    }
+
+    const uint gen_pend = gen + 1u;
+    for (int idx = tid; idx < total; idx += OASIS_TPB) {
+        const int p = topk[idx];
+        if (p < 0 || p >= prior_pools) continue;
+        const uint cur_g = atomic_load_explicit(&pf_pool_gen[p], memory_order_relaxed);
+        if (cur_g == gen) {
+            const int w = pf_p2s[p];
+            if (w >= 0 && w < P_cap && pf_s2p[w] == p) {
+                if (atomic_exchange_explicit(&pf_slot_ep[w], ep, memory_order_relaxed) != ep) {
+                    pf_slot_ref[w] = uchar(1);
+                }
+            }
+        } else if (cur_g != gen_pend) {
+            if (atomic_exchange_explicit(&pf_pool_gen[p], gen_pend, memory_order_relaxed) != gen_pend) {
+                const uint m_idx = atomic_fetch_add_explicit(&s_counters[0], 1u, memory_order_relaxed);
+                if (int(m_idx) < P_cap) miss_pools[m_idx] = p;
+            }
+        }
+    }
+    OASIS_BARRIER();
+
+    const uint n_miss_raw = atomic_load_explicit(&s_counters[0], memory_order_relaxed);
+    const uint n_miss = (int(n_miss_raw) < P_cap) ? n_miss_raw : uint(P_cap);
+    if (n_miss == 0u) {
+        if (tid == 0) d_miss_cnt[0] = 0;
+        return;
+    }
+
+    if (tid == 0) {
+        int h = pf_hand[0];
+        if (h < 0 || h >= P_cap) h = 0;
+        s_scalars[2] = uint(h);
+        atomic_store_explicit(&s_counters[1], 0u, memory_order_relaxed);
+    }
+    OASIS_TG_BARRIER();
+
+    const int hand = int(s_scalars[2]);
+    // Sweep 1: claim non-pinned empty or ref==0 slots; clear ref=1 -> 0 on others
+    for (int i = tid; i < P_cap; i += OASIS_TPB) {
+        if (atomic_load_explicit(&s_counters[1], memory_order_relaxed) >= n_miss) break;
+        const int w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
+        if (atomic_load_explicit(&pf_slot_ep[w], memory_order_relaxed) == ep) continue;
+        if (pf_s2p[w] < 0 || pf_slot_ref[w] == uchar(0)) {
+            const uint m = atomic_fetch_add_explicit(&s_counters[1], 1u, memory_order_relaxed);
+            if (m < n_miss) {
+                miss_slots[m] = w;
+                atomic_store_explicit(&pf_slot_ep[w], ep, memory_order_relaxed);
+            }
+        } else {
+            pf_slot_ref[w] = uchar(0);
+        }
+    }
+    OASIS_BARRIER();
+
+    // Sweep 2: uniform across all threads
+    for (int i = tid; i < P_cap; i += OASIS_TPB) {
+        if (atomic_load_explicit(&s_counters[1], memory_order_relaxed) >= n_miss) break;
+        const int w = (hand + i < P_cap) ? (hand + i) : (hand + i - P_cap);
+        if (atomic_load_explicit(&pf_slot_ep[w], memory_order_relaxed) == ep) continue;
+        const uint m = atomic_fetch_add_explicit(&s_counters[1], 1u, memory_order_relaxed);
+        if (m < n_miss) {
+            miss_slots[m] = w;
+            atomic_store_explicit(&pf_slot_ep[w], ep, memory_order_relaxed);
+        }
+    }
+    OASIS_BARRIER();
+
+    const uint alloc_got = atomic_load_explicit(&s_counters[1], memory_order_relaxed);
+    const uint n_assigned = (alloc_got < n_miss) ? alloc_got : n_miss;
+
+    // Phase 2a: evict old pools
+    for (uint m = uint(tid); m < n_assigned; m += uint(OASIS_TPB)) {
+        const int w = miss_slots[m];
+        const int old_p = pf_s2p[w];
+        if (old_p >= 0 && old_p < max_pools &&
+            atomic_load_explicit(&pf_pool_gen[old_p], memory_order_relaxed) == gen &&
+            pf_p2s[old_p] == w) {
+            atomic_store_explicit(&pf_pool_gen[old_p], 0u, memory_order_relaxed);
+        }
+    }
+    OASIS_BARRIER();
+
+    // Phase 2b: bind new miss pools
+    for (uint m = uint(tid); m < n_assigned; m += uint(OASIS_TPB)) {
+        const int p = miss_pools[m];
+        const int w = miss_slots[m];
+        pf_s2p[w] = p;
+        pf_p2s[p] = w;
+        atomic_store_explicit(&pf_pool_gen[p], gen, memory_order_relaxed);
+        pf_slot_ref[w] = uchar(1);
+        atomic_store_explicit(&pf_slot_ep[w], ep, memory_order_relaxed);
+    }
+    if (tid == 0) {
+        pf_hand[0] = (hand + int(n_assigned)) % P_cap;
+        d_miss_cnt[0] = int(n_assigned);
+    }
+}
+
+// 16.17 Build compact prefill tile FP16 mask [tile_tokens, prefill_kv_len].
+// 1 SIMD-group per row (8 rows per TG). Grid: (ceil(tile_tokens / 8), 1). TG budget: 0 B.
+kernel void oasis_qsa_prefill_tile_mask(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device half*        pf_mask     [[buffer(1)]],
+    device const int*   topk        [[buffer(2)]],
+    device const int*   pf_p2s      [[buffer(3)]],
+    device const uint*  pf_pool_gen [[buffer(4)]],
+    device const uint*  pf_gen      [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int r = int(tgpig.x) * OASIS_NSG + sg;
+    const int pf_kv_len = a.qsa_prefill_kv_len;
+    const int kpool = a.qsa_kpool;
+    const int start_pos = a.start_pos;
+    const int base_chunk = a.qsa_base_chunk;
+    const int P_cap = a.qsa_P_cap;
+
+    const half h_ninf = half(-INFINITY);
+    const half h_zero = half(0.0f);
+    if (r < a.qsa_tile_tokens) {
+        device half* row = pf_mask + long(r) * pf_kv_len;
+        for (int col = lane; col < pf_kv_len; col += 32) row[col] = h_ninf;
+    }
+    OASIS_BARRIER();
+
+    if (r < a.qsa_tile_tokens) {
+        device half* row = pf_mask + long(r) * pf_kv_len;
+        const int prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+        const uint gen = pf_gen[0];
+        device const int* topk_row = topk + long(r) * a.qsa_n_top_pool;
+
+        for (int i = lane; i < a.qsa_n_top_pool; i += 32) {
+            const int p = topk_row[i];
+            if (p < 0) continue;
+            int col0 = -1;
+            if (p < prior_pools) {
+                if (pf_pool_gen[p] == gen) {
+                    const int w = pf_p2s[p];
+                    if (w >= 0 && w < P_cap) col0 = w * kpool;
+                }
+            } else {
+                col0 = base_chunk + (p * kpool - start_pos);
+            }
+            if (col0 >= 0 && col0 + kpool <= pf_kv_len) {
+                for (int c = 0; c < kpool; ++c) row[col0 + c] = h_zero;
+            }
+        }
+
+        const int q_pos = start_pos + a.qsa_tile_offset + r;
+        const int n_tail = (q_pos + 1) % kpool;
+        const int tail_start = (q_pos + 1) - n_tail;
+        if (lane < n_tail) {
+            const int col = base_chunk + (tail_start + lane - start_pos);
+            if (col >= 0 && col < pf_kv_len) row[col] = h_zero;
+        }
+    }
+}
+
+// 16.18 Warm CLOCK metadata bind from final prefill chunk. Grid: (1, 1). TG budget: 0 B.
+kernel void oasis_qsa_warm_clock_bind(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const int*   pf_last_topk [[buffer(1)]],
+    device const int*   pf_p2s      [[buffer(2)]],
+    device const uint*  pf_pool_gen [[buffer(3)]],
+    device const uint*  pf_gen      [[buffer(4)]],
+    device int*         slot_to_pool [[buffer(5)]],
+    device int*         pool_to_slot [[buffer(6)]],
+    device uchar*       slot_ref    [[buffer(7)]],
+    device uint*        slot_epoch  [[buffer(8)]],
+    device int*         d_clock_hand [[buffer(9)]],
+    device uint*        d_cur_epoch [[buffer(10)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)tgpig;
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int W_pages = a.qsa_W_pages;
+    const int max_pools = a.qsa_max_pools;
+
+    for (int w = tid; w < W_pages; w += OASIS_TPB) {
+        const int old_p = slot_to_pool[w];
+        if (old_p >= 0 && old_p < max_pools) pool_to_slot[old_p] = -1;
+        slot_to_pool[w] = -1;
+        slot_ref[w] = uchar(0);
+        slot_epoch[w] = 0u;
+    }
+    OASIS_BARRIER();
+
+    const int kpool = a.qsa_kpool;
+    const int start_pos = a.start_pos;
+    const int prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+    const uint gen = pf_gen[0];
+    const int limit = min(a.qsa_n_top_pool, W_pages);
+    for (int i = tid; i < limit; i += OASIS_TPB) {
+        const int p = pf_last_topk[i];
+        if (p < 0 || p >= max_pools) continue;
+        int src_col0 = -1;
+        if (p < prior_pools) {
+            if (pf_pool_gen[p] == gen) {
+                const int pw = pf_p2s[p];
+                if (pw >= 0 && pw < a.qsa_P_cap) src_col0 = pw * kpool;
+            }
+        } else {
+            src_col0 = a.qsa_base_chunk + (p * kpool - start_pos);
+        }
+        if (src_col0 >= 0 && src_col0 + kpool <= a.qsa_prefill_kv_len) {
+            slot_to_pool[i] = p;
+            pool_to_slot[p] = i;
+            slot_ref[i] = uchar(1);
+        }
+    }
+    if (tid == 0) {
+        d_clock_hand[0] = (limit < W_pages) ? limit : 0;
+        d_cur_epoch[0] = 1u;
+    }
+}
+
+// 16.19 Warm CLOCK hot slab KV copy from 1-layer prefill cache.
+// 1 SIMD-group per pool (8 pools per TG). Grid: (ceil(min(n_top_pool, W_pages) / 8), H_kv). TG budget: 0 B.
+kernel void oasis_qsa_warm_clock_from_prefill(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const int*   pf_last_topk [[buffer(1)]],
+    device const int*   pf_p2s      [[buffer(2)]],
+    device const uint*  pf_pool_gen [[buffer(3)]],
+    device const uint*  pf_gen      [[buffer(4)]],
+    device const half*  prefill_k   [[buffer(5)]],
+    device const half*  prefill_v   [[buffer(6)]],
+    device half*        hot_k       [[buffer(7)]],
+    device half*        hot_v       [[buffer(8)]],
+    device const int*   slot_to_pool [[buffer(9)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int i = int(tgpig.x) * OASIS_NSG + sg;
+    const int h = int(tgpig.y);
+    if (i >= a.qsa_n_top_pool || i >= a.qsa_W_pages || h >= a.H_kv) return;
+
+    const int p = pf_last_topk[i];
+    if (p < 0 || p >= a.qsa_max_pools) return;
+    if (slot_to_pool[i] != p) return;
+
+    const int kpool = a.qsa_kpool;
+    const int start_pos = a.start_pos;
+    const int prior_pools = (start_pos > 0) ? (start_pos / kpool) : 0;
+    const uint gen = pf_gen[0];
+    int src_col0 = -1;
+    if (p < prior_pools) {
+        if (pf_pool_gen[p] == gen) {
+            const int pw = pf_p2s[p];
+            if (pw >= 0 && pw < a.qsa_P_cap) src_col0 = pw * kpool;
+        }
+    } else {
+        src_col0 = a.qsa_base_chunk + (p * kpool - start_pos);
+    }
+    if (src_col0 < 0 || src_col0 + kpool > a.qsa_prefill_kv_len) return;
+
+    const int D = a.D;
+    const int dst_col0 = i * kpool;
+    const int total = kpool * D;
+    for (int idx = lane; idx < total; idx += 32) {
+        const int c = idx / D;
+        const int d = idx - c * D;
+        const long s_off = (long(h) * a.qsa_prefill_kv_len + src_col0 + c) * D + d;
+        const long d_off = (long(h) * a.qsa_hot_kv_len + dst_col0 + c) * D + d;
+        hot_k[d_off] = prefill_k[s_off];
+        hot_v[d_off] = prefill_v[s_off];
+    }
+}
+
+// 16.20 Rollback CLOCK entries >= new_seq_len/kpool and clamp d_seq_len preserving monotonic d_ring_lo.
+// Grid: (1, 1). TG budget: 0 B.
+kernel void oasis_qsa_rollback(
+    constant OasisKArgs& a    [[buffer(0)]],
+    device int*   d_seq_len   [[buffer(1)]],
+    device int*   d_ring_lo   [[buffer(2)]],
+    device int*   slot_to_pool [[buffer(3)]],
+    device int*   pool_to_slot [[buffer(4)]],
+    device uchar* slot_ref    [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)tgpig;
+    (void)ntg;
+    const int tid = int(tpitg.x);
+    const int cur_len = d_seq_len[0];
+    const int new_seq_len = a.qsa_new_seq_len;
+    if (cur_len <= new_seq_len) return;
+
+    const int old_rlo = d_ring_lo[0];
+    const int eff_rlo = max(cur_len - a.qsa_R_raw, old_rlo);
+    const int need_lo = (new_seq_len / a.qsa_kpool) * a.qsa_kpool;
+    if (a.qsa_check_ring_guard != 0 && eff_rlo > need_lo) return;
+
+    const int new_pools = new_seq_len / a.qsa_kpool;
+    for (int w = tid; w < a.qsa_W_pages; w += OASIS_TPB) {
+        const int p = slot_to_pool[w];
+        if (p >= new_pools) {
+            if (p < a.qsa_max_pools) pool_to_slot[p] = -1;
+            slot_to_pool[w] = -1;
+            slot_ref[w] = uchar(0);
+        }
+    }
+    OASIS_BARRIER();
+    if (tid == 0) {
+        d_seq_len[0] = new_seq_len;
+        d_ring_lo[0] = eff_rlo;
+    }
+}
+
+// 16.21a Restore open-tail rings from host archive (INT8). Grid: (restore_count, 1). TG budget: 0 B.
+kernel void oasis_qsa_restore_open_tail_rings_int8(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const half*  host_raw_f16 [[buffer(1)]],
+    device const int*   host_pos_i32 [[buffer(2)]],
+    device const char*  host_k_i8   [[buffer(3)]],
+    device const char*  host_v_i8   [[buffer(4)]],
+    device const float* host_k_sc   [[buffer(5)]],
+    device const float* host_v_sc   [[buffer(6)]],
+    device float*       idx_raw_ring [[buffer(7)]],
+    device int*         idx_pos_ring [[buffer(8)]],
+    device half*        kv_ring_k   [[buffer(9)]],
+    device half*        kv_ring_v   [[buffer(10)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int idx = int(tgpig.x);
+    if (idx >= a.qsa_restore_count) return;
+    const int tok_pos = a.qsa_new_seq_len - a.qsa_restore_count + idx;
+    if (tok_pos < 0 || tok_pos >= a.max_seq_len) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int R_raw = a.qsa_R_raw;
+    const int r_idx = tok_pos % R_raw;
+    const int D = a.D;
+    const int D_idx = a.qsa_D_idx;
+
+    if (sg == 0) {
+        device const half* src_raw = host_raw_f16 + long(tok_pos) * D_idx;
+        device float* dst_raw = idx_raw_ring + long(r_idx) * D_idx;
+        for (int d = lane; d < D_idx; d += 32) dst_raw[d] = float(src_raw[d]);
+        if (lane < 4 && a.qsa_has_host_pos != 0) {
+            idx_pos_ring[long(r_idx) * 4 + lane] = host_pos_i32[long(tok_pos) * 4 + lane];
+        }
+    }
+
+    for (int h = sg; h < a.H_kv; h += OASIS_NSG) {
+        device half* dk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+        device half* dv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+        const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+        const float sk = host_k_sc[host_tok_idx];
+        const float sv = host_v_sc[host_tok_idx];
+        device const char* hk = host_k_i8 + host_tok_idx * D;
+        device const char* hv = host_v_i8 + host_tok_idx * D;
+        for (int d = lane; d < D; d += 32) {
+            dk[d] = half(float(hk[d]) * sk);
+            dv[d] = half(float(hv[d]) * sv);
+        }
+    }
+}
+
+// 16.21b Restore open-tail rings from host archive (WHT-INT4). Grid: (restore_count, 1). TG budget: 0 B.
+kernel void oasis_qsa_restore_open_tail_rings_wht4(
+    constant OasisKArgs& a          [[buffer(0)]],
+    device const half*  host_raw_f16 [[buffer(1)]],
+    device const int*   host_pos_i32 [[buffer(2)]],
+    device const uchar* host_k_i4   [[buffer(3)]],
+    device const uchar* host_v_i4   [[buffer(4)]],
+    device const float* host_k_sc   [[buffer(5)]],
+    device const float* host_v_sc   [[buffer(6)]],
+    device const float* signs       [[buffer(7)]],
+    device float*       idx_raw_ring [[buffer(8)]],
+    device int*         idx_pos_ring [[buffer(9)]],
+    device half*        kv_ring_k   [[buffer(10)]],
+    device half*        kv_ring_v   [[buffer(11)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]],
+    uint3 ntg   [[threads_per_threadgroup]]) {
+    (void)ntg;
+    const int idx = int(tgpig.x);
+    if (idx >= a.qsa_restore_count) return;
+    const int tok_pos = a.qsa_new_seq_len - a.qsa_restore_count + idx;
+    if (tok_pos < 0 || tok_pos >= a.max_seq_len) return;
+
+    const int tid = int(tpitg.x);
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int R_raw = a.qsa_R_raw;
+    const int r_idx = tok_pos % R_raw;
+    const int D = FC_D;
+    const int D_idx = a.qsa_D_idx;
+
+    if (sg == 0) {
+        device const half* src_raw = host_raw_f16 + long(tok_pos) * D_idx;
+        device float* dst_raw = idx_raw_ring + long(r_idx) * D_idx;
+        for (int d = lane; d < D_idx; d += 32) dst_raw[d] = float(src_raw[d]);
+        if (lane < 4 && a.qsa_has_host_pos != 0) {
+            idx_pos_ring[long(r_idx) * 4 + lane] = host_pos_i32[long(tok_pos) * 4 + lane];
+        }
+    }
+
+    for (int h = sg; h < a.H_kv; h += OASIS_NSG) {
+        device half* dk = kv_ring_k + (long(h) * R_raw + r_idx) * D;
+        device half* dv = kv_ring_v + (long(h) * R_raw + r_idx) * D;
+        const long host_tok_idx = long(h) * a.max_seq_len + tok_pos;
+        const long byte_off = host_tok_idx * (D / 2);
+        oasis_dequant_vec_wht4(host_k_i4 + byte_off, host_k_sc[host_tok_idx], signs, dk, lane, D);
+        oasis_dequant_vec_wht4(host_v_i4 + byte_off, host_v_sc[host_tok_idx], signs, dv, lane, D);
     }
 }
 

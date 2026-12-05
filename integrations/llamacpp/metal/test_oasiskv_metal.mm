@@ -2311,6 +2311,697 @@ void test19_prefill_scratch_and_mask() {
     mp.release_prefill_scratch();
 }
 
+// ---------------------------------------------------------------------------
+// Test 20: Native QSA-Guided BasinKV (Path 2b, API v11)
+// ---------------------------------------------------------------------------
+uint16_t f2h_rn(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const int32_t shift = 14 - exp;
+        const uint32_t half_bit = 1u << (shift - 1);
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t m = mant >> shift;
+        if (rem > half_bit || (rem == half_bit && (m & 1u))) ++m;
+        return static_cast<uint16_t>(sign | m);
+    }
+    const uint32_t rem = mant & 0x1FFFu;
+    uint32_t m = mant >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+        ++m;
+        if (m == 0x400u) {
+            m = 0u;
+            ++exp;
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | m);
+}
+
+void test20_native_qsa_path2b() {
+    std::printf("  [20] Native QSA-Guided BasinKV (Path 2b: Prefill, CLOCK Decode, Verify, Rollback, OKQ1)\n");
+
+    // Config validation checks
+    {
+        OasisMetalQsaConfig bad{};
+        bad.kv_dtype = OasisMetalDType::BF16;
+        std::string verr;
+        CHECK(!OasisMetalQsaMultiSlotPool::validate_config(bad, verr), "BF16 should be rejected on Metal QSA");
+        bad.kv_dtype = OasisMetalDType::F16;
+        bad.host_quant = OasisMetalHostQuant::WHT_INT4;
+        bad.head_dim = 96;
+        CHECK(!OasisMetalQsaMultiSlotPool::validate_config(bad, verr), "WHT-INT4 with D=96 should be rejected");
+        bad.head_dim = 64;
+        bad.kpool = 5;
+        bad.top_k_tokens = 64;
+        CHECK(!OasisMetalQsaMultiSlotPool::validate_config(bad, verr), "top_k_tokens indivisible by kpool rejected");
+        bad.kpool = 4;
+        CHECK(OasisMetalQsaMultiSlotPool::validate_config(bad, verr), "valid QSA config rejected: %s", verr.c_str());
+        const OasisMetalFootprint fp = OasisMetalQsaMultiSlotPool::estimate_memory_footprint(bad, 2);
+        CHECK(fp.total_bytes > 0 && fp.hot_kv_bytes > 0 && fp.index_bytes > 0 && fp.cold_kv_bytes > 0,
+              "QSA footprint estimate should be non-zero");
+    }
+
+    auto run_qsa_suite = [](OasisMetalHostQuant hq, const char* tag) {
+        OasisMetalQsaConfig cfg{};
+        cfg.n_full_layers   = 2;
+        cfg.n_head_q        = 8;
+        cfg.n_head_kv       = 2;
+        cfg.head_dim        = 64;
+        cfg.max_seq_len     = 8192;
+        cfg.kpool           = 4;
+        cfg.n_head_idx      = 4;
+        cfg.head_dim_idx    = 128;
+        cfg.top_k_tokens    = 32;   // n_top_pool = 8
+        cfg.n_pos_per_embd  = 4;    // M-RoPE 4 planes
+        cfg.resident_tokens = 256;  // auto-raised to >= 512 pages
+        cfg.host_quant      = hq;
+        cfg.kv_dtype        = OasisMetalDType::F16;
+        // Direct-map prefill for INT8 (p_cap = 16384), CLOCK-eviction prefill for WHT_INT4 (p_cap = 24 < 29 prior pools)
+        cfg.prefill_p_cap_override = (hq == OasisMetalHostQuant::WHT_INT4) ? 24 : 0;
+
+        const int32_t kpool    = cfg.kpool;
+        const int32_t H_kv     = cfg.n_head_kv;
+        const int32_t D        = cfg.head_dim;
+        const int32_t H_idx    = cfg.n_head_idx;
+        const int32_t D_idx    = cfg.head_dim_idx;
+        const int32_t ntp      = cfg.n_top_pool();
+        const int32_t n_planes = cfg.n_pos_per_embd;
+
+        OasisMetalQsaMultiSlotPool pool;
+        OK(pool.init(cfg, 2), pool);
+        CHECK(pool.is_initialized() && pool.n_slots() == 2 && pool.is_slot_allocated(0) && !pool.is_slot_allocated(1),
+              "%s: unexpected initial slot allocation state", tag);
+
+        const int32_t N_TOT = 200;
+        Rng rng(hq == OasisMetalHostQuant::WHT_INT4 ? 4242ULL : 1337ULL);
+        auto rand_f = [&]() { return rng.val() * 0.35f; };  // [-1.4, 1.4]
+
+        std::vector<float> h_k_raw(static_cast<size_t>(N_TOT) * D_idx);
+        std::vector<float> h_q_idx(static_cast<size_t>(N_TOT) * H_idx * D_idx);
+        std::vector<float> h_k_kv(static_cast<size_t>(N_TOT) * H_kv * D);
+        std::vector<float> h_v_kv(static_cast<size_t>(N_TOT) * H_kv * D);
+        std::vector<int32_t> h_pos4(static_cast<size_t>(N_TOT) * 4);
+        for (float& x : h_k_raw) x = rand_f();
+        for (float& x : h_q_idx) x = rand_f();
+        for (float& x : h_k_kv)  x = rand_f();
+        for (float& x : h_v_kv)  x = rand_f();
+        for (int32_t t = 0; t < N_TOT; ++t) {
+            h_pos4[static_cast<size_t>(t) * 4 + 0] = t;
+            h_pos4[static_cast<size_t>(t) * 4 + 1] = t * 3 + 1;
+            h_pos4[static_cast<size_t>(t) * 4 + 2] = t * 5 + 2;
+            h_pos4[static_cast<size_t>(t) * 4 + 3] = t;
+        }
+
+        // FP64 golden pooled keys (rounded through F16 to match d_idx_pooled) & FP64 golden QSA scores
+        const int32_t N_POOLS_TOT = N_TOT / kpool;
+        std::vector<double> golden_pooled(static_cast<size_t>(N_POOLS_TOT) * D_idx, 0.0);
+        for (int32_t p = 0; p < N_POOLS_TOT; ++p) {
+            for (int32_t d = 0; d < D_idx; ++d) {
+                double acc = 0.0;
+                for (int32_t c = 0; c < kpool; ++c) {
+                    acc += static_cast<double>(h_k_raw[static_cast<size_t>(p * kpool + c) * D_idx + d]);
+                }
+                golden_pooled[static_cast<size_t>(p) * D_idx + d] =
+                    static_cast<double>(h2f(f2h_rn(static_cast<float>(acc / static_cast<double>(kpool)))));
+            }
+        }
+
+        auto golden_score_pool = [&](int32_t q_tok, int32_t p) -> double {
+            const double sc = 1.0 / std::sqrt(static_cast<double>(D_idx));
+            double sum = 0.0;
+            for (int32_t h = 0; h < H_idx; ++h) {
+                double dot = 0.0;
+                const float* qv = h_q_idx.data() + (static_cast<size_t>(q_tok) * H_idx + h) * D_idx;
+                const double* kv = golden_pooled.data() + static_cast<size_t>(p) * D_idx;
+                for (int32_t d = 0; d < D_idx; ++d) dot += static_cast<double>(qv[d]) * kv[d];
+                if (dot > 0.0) sum += dot;
+            }
+            return sum * sc;
+        };
+
+        auto fill_inp_pos = [&](int32_t* dst, int32_t start, int32_t count) {
+            for (int32_t pl = 0; pl < n_planes; ++pl) {
+                for (int32_t i = 0; i < count; ++i) {
+                    dst[static_cast<size_t>(pl) * count + i] = h_pos4[static_cast<size_t>(start + i) * 4 + pl];
+                }
+            }
+        };
+
+        // Shared input buffers
+        Buf b_k_raw(static_cast<size_t>(128) * D_idx * 4u);
+        Buf b_q_idx(static_cast<size_t>(128) * H_idx * D_idx * 4u);
+        Buf b_k_kv(static_cast<size_t>(128) * H_kv * D * 4u);
+        Buf b_v_kv(static_cast<size_t>(128) * H_kv * D * 4u);
+        Buf b_inp_pos(static_cast<size_t>(n_planes) * 128 * 4u);
+
+        // --- Part A: Chunked Tiled Prefill (direct-map for INT8, CLOCK-eviction for WHT_INT4) ---
+        const int32_t chunks[3] = {67, 50, 37};  // total = 154 (38 pools, 2 tail; chunk 2 has 29 prior pools > p_cap=24!)
+        const int32_t q_tile = cfg.prefill_q_tile();
+        void *pf_k = nullptr, *pf_v = nullptr, *pf_m = nullptr;
+        size_t pf_kv_bytes = 0, pf_m_bytes = 0;
+        int32_t pf_kv_len = 0, pf_p_cap = 0;
+        OK(pool.ensure_prefill_scratch(128, q_tile, &pf_k, &pf_v, &pf_m, &pf_kv_bytes, &pf_m_bytes, &pf_kv_len, &pf_p_cap), pool);
+
+        void *d_raw_out = nullptr, *d_pos_out = nullptr;
+        size_t raw_b = 0, pos_b = 0;
+        int32_t cap_new = 0;
+        OK(pool.ensure_pool_io_scratch(64, &d_raw_out, &d_pos_out, &raw_b, &pos_b, &cap_new), pool);
+
+        int32_t cur_pos = 0;
+        const float tol = (hq == OasisMetalHostQuant::WHT_INT4) ? 0.35f : 0.04f;
+        for (int ci = 0; ci < 3; ++ci) {
+            const int32_t nt = chunks[ci];
+            const int32_t n_new_cap = (nt + kpool - 1) / kpool;
+            const bool is_final = (ci == 2);
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(cur_pos) * D_idx, static_cast<size_t>(nt) * D_idx * 4u);
+            std::memcpy(b_q_idx.p, h_q_idx.data() + static_cast<size_t>(cur_pos) * H_idx * D_idx, static_cast<size_t>(nt) * H_idx * D_idx * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(nt) * H_kv * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(nt) * H_kv * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), cur_pos, nt);
+
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                const int32_t sid = 0;
+                OK(pool.pool_raw_mean_f32(l, &sid, &cur_pos, 1, nt, n_new_cap, false,
+                                          b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                          static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+                if (l == 0) {
+                    OK(pool.synchronize(), pool);
+                    const float* got_raw = static_cast<const float*>(d_raw_out);
+                    const int32_t* got_pos = static_cast<const int32_t*>(d_pos_out);
+                    const int32_t p0 = cur_pos / kpool;
+                    const int32_t p1 = (cur_pos + nt) / kpool;
+                    int mean_bad = 0, pos_bad = 0;
+                    for (int32_t j = 0; j < p1 - p0; ++j) {
+                        const int32_t p = p0 + j;
+                        for (int32_t d = 0; d < D_idx; ++d) {
+                            double ref = 0.0;
+                            for (int32_t c = 0; c < kpool; ++c) ref += h_k_raw[static_cast<size_t>(p * kpool + c) * D_idx + d];
+                            ref /= static_cast<double>(kpool);
+                            if (std::fabs(static_cast<double>(got_raw[static_cast<size_t>(j) * D_idx + d]) - ref) >= 1e-4) ++mean_bad;
+                        }
+                        for (int32_t pl = 0; pl < n_planes; ++pl) {
+                            if (got_pos[static_cast<size_t>(pl) * n_new_cap + j] != h_pos4[static_cast<size_t>(p * kpool) * 4 + pl]) ++pos_bad;
+                        }
+                    }
+                    CHECK(mean_bad == 0 && pos_bad == 0, "%s chunk %d: pool mean_bad=%d pos_bad=%d", tag, ci, mean_bad, pos_bad);
+                }
+
+                OK(pool.prefill_setup_f32(0, l, cur_pos, nt, n_new_cap, pf_kv_len,
+                                          static_cast<const float*>(d_raw_out),
+                                          b_k_kv.as<float>(), b_v_kv.as<float>(), pf_k, pf_v), pool);
+
+                const int32_t n_tiles = (nt + q_tile - 1) / q_tile;
+                for (int32_t ti = 0; ti < n_tiles; ++ti) {
+                    const int32_t t0 = ti * q_tile;
+                    const int32_t m = std::min<int32_t>(q_tile, nt - t0);
+                    OK(pool.prefill_tile_prepare_f32(0, l, cur_pos, nt, t0, m, pf_kv_len,
+                                                     (ti + 1 == n_tiles), is_final,
+                                                     b_q_idx.as<float>() + static_cast<size_t>(t0) * H_idx * D_idx,
+                                                     pf_k, pf_v, pf_m), pool);
+                    if (l == 0 && is_final && ti + 1 == n_tiles) {
+                        OK(pool.synchronize(), pool);
+                        const uint16_t* hm = static_cast<const uint16_t*>(pf_m);
+                        const uint16_t* hpk = static_cast<const uint16_t*>(pf_k);
+                        int sel_bad = 0;
+                        for (int32_t r = 0; r < m; ++r) {
+                            const int32_t q_pos = cur_pos + t0 + r;
+                            const int32_t vis_p = (q_pos + 1) / kpool;
+                            const int32_t want_sel = std::min(vis_p, ntp) * kpool + ((q_pos + 1) % kpool);
+                            int32_t got_sel = 0;
+                            for (int32_t col = 0; col < pf_kv_len; ++col) {
+                                if (h2f(hm[static_cast<size_t>(r) * pf_kv_len + col]) == 0.0f) ++got_sel;
+                            }
+                            if (got_sel != want_sel) ++sel_bad;
+                        }
+                        CHECK(sel_bad == 0, "%s: prefill tile active token count mismatches=%d", tag, sel_bad);
+
+                        // Verify last token's golden Top-K pools are present & active in prefill_k/mask!
+                        const int32_t last_r = m - 1;
+                        const int32_t q_pos = cur_pos + t0 + last_r;
+                        const int32_t vis_p = (q_pos + 1) / kpool;
+                        std::vector<std::pair<double, int32_t>> scored;
+                        scored.reserve(static_cast<size_t>(vis_p));
+                        for (int32_t p = 0; p < vis_p; ++p) scored.push_back({golden_score_pool(q_pos, p), p});
+                        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                        });
+                        int32_t pf_matched = 0;
+                        for (int32_t gi = 0; gi < std::min(vis_p, ntp); ++gi) {
+                            const int32_t gp = scored[static_cast<size_t>(gi)].second;
+                            bool found = false;
+                            for (int32_t col = 0; col + kpool <= pf_kv_len; ++col) {
+                                if (h2f(hm[static_cast<size_t>(last_r) * pf_kv_len + col]) != 0.0f) continue;
+                                float max_err = 0.0f;
+                                for (int32_t d = 0; d < D; ++d) {
+                                    const float got = h2f(hpk[static_cast<size_t>(col) * D + d]);
+                                    const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
+                                    max_err = std::max(max_err, std::fabs(got - ref));
+                                }
+                                if (max_err < tol) { found = true; break; }
+                            }
+                            if (found) ++pf_matched;
+                        }
+                        CHECK(pf_matched == std::min(vis_p, ntp),
+                              "%s: prefill tile golden Top-K match %d/%d", tag, pf_matched, std::min(vis_p, ntp));
+                    }
+                }
+                OK(pool.prefill_commit_f32(0, l, cur_pos, nt, pf_kv_len, is_final, pf_k, pf_v), pool);
+            }
+            cur_pos += nt;
+        }
+        OK(pool.synchronize(), pool);
+        CHECK(pool.logical_seq_len(0, 0) == 154 && pool.logical_seq_len(0, 1) == 154,
+              "%s: logical_seq_len after prefill = (%d, %d) != 154", tag, pool.logical_seq_len(0, 0), pool.logical_seq_len(0, 1));
+
+        // --- Part B: Decode CLOCK hits/misses + open-tail parity + golden Top-K parity ---
+        OasisMetalHotKvView view0{};
+        OK(pool.hot_kv_view(0, &view0), pool);
+        const int32_t hot_kv_len = view0.hot_kv_len;
+        CHECK(view0.k_mtl_buffer != nullptr && view0.v_mtl_buffer != nullptr && view0.mask_mtl_buffer != nullptr &&
+              view0.ne[0] == D && view0.ne[1] == hot_kv_len && view0.ne[2] == H_kv && view0.ne[3] == 2,
+              "%s: hot_kv_view metadata mismatch", tag);
+
+        const int32_t dec_start = cur_pos;  // 154
+        for (int32_t step = 0; step < 6; ++step) {
+            const int32_t p_tok = dec_start + step;
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(p_tok) * D_idx, static_cast<size_t>(D_idx) * 4u);
+            std::memcpy(b_q_idx.p, h_q_idx.data() + static_cast<size_t>(p_tok) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(p_tok) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(p_tok) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), p_tok, 1);
+
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                OK(pool.pool_raw_mean_f32(l, nullptr, nullptr, 1, 1, 1, true,
+                                          b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                          static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+                OK(pool.decode_prepare_f32(l, nullptr, nullptr, 1, 1, true,
+                                           static_cast<const float*>(d_raw_out), b_q_idx.as<float>(),
+                                           b_k_kv.as<float>(), b_v_kv.as<float>(),
+                                           nullptr, nullptr, nullptr), pool);
+            }
+            OK(pool.synchronize(), pool);
+
+            const uint16_t* hm = static_cast<const uint16_t*>(view0.mask_f16_data);
+            const uint16_t* hk = static_cast<const uint16_t*>(view0.k_data);
+            const int32_t vis_p = (p_tok + 1) / kpool;
+            const int32_t n_tail = (p_tok + 1) % kpool;
+            const int32_t want_sel = std::min(vis_p, ntp) * kpool + n_tail;
+            int32_t got_sel = 0;
+            for (int32_t c = 0; c < hot_kv_len; ++c) {
+                if (h2f(hm[c]) == 0.0f) ++got_sel;
+            }
+            CHECK(got_sel == want_sel, "%s decode step %d: mask count %d != %d", tag, step, got_sel, want_sel);
+
+            if (n_tail > 0) {
+                const int32_t tail_col = cfg.hot_pages() * kpool + (n_tail - 1);
+                float max_tail_err = 0.0f;
+                for (int32_t d = 0; d < D; ++d) {
+                    const float got = h2f(hk[static_cast<size_t>(tail_col) * D + d]);
+                    const float ref = h_k_kv[static_cast<size_t>(p_tok) * H_kv * D + d];
+                    max_tail_err = std::max(max_tail_err, std::fabs(got - ref));
+                }
+                CHECK(max_tail_err < 1e-2f, "%s decode step %d: open tail max_err=%.5f", tag, step, max_tail_err);
+            }
+
+            if (step == 5) {
+                std::vector<std::pair<double, int32_t>> scored;
+                scored.reserve(static_cast<size_t>(vis_p));
+                for (int32_t p = 0; p < vis_p; ++p) scored.push_back({golden_score_pool(p_tok, p), p});
+                std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                });
+                int32_t matched_golden = 0;
+                for (int32_t gi = 0; gi < std::min(vis_p, ntp); ++gi) {
+                    const int32_t gp = scored[static_cast<size_t>(gi)].second;
+                    bool found = false;
+                    for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                        if (h2f(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                        float max_err = 0.0f;
+                        for (int32_t d = 0; d < D; ++d) {
+                            const float got = h2f(hk[static_cast<size_t>(w * kpool) * D + d]);
+                            const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
+                            max_err = std::max(max_err, std::fabs(got - ref));
+                        }
+                        if (max_err < tol) { found = true; break; }
+                    }
+                    if (found) ++matched_golden;
+                }
+                CHECK(matched_golden == std::min(vis_p, ntp),
+                      "%s decode step 5: golden Top-K match %d/%d", tag, matched_golden, std::min(vis_p, ntp));
+            }
+        }
+        cur_pos = dec_start + 6;  // 160
+        CHECK(pool.logical_seq_len(0, 0) == cur_pos && pool.logical_seq_len(0, 1) == cur_pos,
+              "%s: seq_len after decode != %d", tag, cur_pos);
+        CHECK(pool.cumulative_hits(0, 0) > 0 && pool.cumulative_misses(0, 0) > 0,
+              "%s: expected CLOCK hits (%llu) > 0 and misses (%llu) > 0",
+              tag, static_cast<unsigned long long>(pool.cumulative_hits(0, 0)),
+              static_cast<unsigned long long>(pool.cumulative_misses(0, 0)));
+
+        // --- Part C: OKQ1 v1 Export/Import Bit-Exact Round-Trip + CRC32 Fail-Closed Check ---
+        {
+            std::vector<uint8_t> snap1;
+            OK(pool.export_slot_state(0, snap1), pool);
+            size_t sz_query = 0;
+            OK(pool.export_slot_state_size(0, &sz_query), pool);
+            CHECK(sz_query == snap1.size() && snap1.size() > 80u,
+                  "%s OKQ1: export_size=%zu snap1=%zu", tag, sz_query, snap1.size());
+            CHECK(std::memcmp(snap1.data(), "OKQ1\0\0\0\0", 8) == 0, "%s OKQ1: bad magic", tag);
+
+            // Import into slot 1, then re-export and check bit-exact equality
+            OK(pool.import_slot_state(1, snap1.data(), snap1.size()), pool);
+            CHECK(pool.logical_seq_len(1, 0) == cur_pos && pool.logical_seq_len(1, 1) == cur_pos,
+                  "%s OKQ1: imported slot 1 seq_len mismatch", tag);
+            std::vector<uint8_t> snap2;
+            OK(pool.export_slot_state(1, snap2), pool);
+            CHECK(snap1 == snap2, "%s OKQ1: round-trip snapshot not bit-exact (%zu vs %zu)", tag, snap1.size(), snap2.size());
+
+            // Corrupt 1 payload byte -> import MUST fail-closed and leave slot 1 untouched!
+            std::vector<uint8_t> bad_crc = snap1;
+            bad_crc[bad_crc.size() - 1] ^= 0x5Au;
+            CHECK(pool.import_slot_state(1, bad_crc.data(), bad_crc.size()) == OasisMetalStatus::INVALID_ARGUMENT,
+                  "%s OKQ1: corrupted CRC32 should fail", tag);
+            // Corrupt magic -> fail-closed
+            std::vector<uint8_t> bad_magic = snap1;
+            bad_magic[0] = 'X';
+            CHECK(pool.import_slot_state(1, bad_magic.data(), bad_magic.size()) == OasisMetalStatus::INVALID_ARGUMENT,
+                  "%s OKQ1: bad magic should fail", tag);
+            // Slot 1 must still be intact & bit-exact after failed imports!
+            std::vector<uint8_t> snap3;
+            OK(pool.export_slot_state(1, snap3), pool);
+            CHECK(snap1 == snap3 && pool.logical_seq_len(1, 0) == cur_pos,
+                  "%s OKQ1: failed import mutated target slot!", tag);
+            OK(pool.reset_slot(1), pool);
+        }
+
+        // --- Part D: MTP Verify (K=4) Union & Causal Mask Parity + Rollback ---
+        const int32_t K = 4;
+        void *vk = nullptr, *vv = nullptr, *vm = nullptr;
+        size_t vk_b = 0, vm_b = 0;
+        int32_t v_kv_len = 0;
+        OK(pool.ensure_verify_scratch(1, K, &vk, &vv, &vm, &vk_b, &vm_b, &v_kv_len), pool);
+        {
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(cur_pos) * D_idx, static_cast<size_t>(K) * D_idx * 4u);
+            std::memcpy(b_q_idx.p, h_q_idx.data() + static_cast<size_t>(cur_pos) * H_idx * D_idx, static_cast<size_t>(K) * H_idx * D_idx * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(K) * H_kv * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(cur_pos) * H_kv * D, static_cast<size_t>(K) * H_kv * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), cur_pos, K);
+
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                OK(pool.pool_raw_mean_f32(l, nullptr, nullptr, 1, K, 1, true,
+                                          b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                          static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+                OK(pool.verify_prepare_f32(l, nullptr, nullptr, 1, K, 1, v_kv_len, true, true,
+                                           static_cast<const float*>(d_raw_out), b_q_idx.as<float>(),
+                                           b_k_kv.as<float>(), b_v_kv.as<float>(), vk, vv, vm), pool);
+                if (l == 0) {
+                    OK(pool.synchronize(), pool);
+                    const uint16_t* hvm = static_cast<const uint16_t*>(vm);
+                    const uint16_t* hvk = static_cast<const uint16_t*>(vk);
+                    for (int32_t t = 0; t < K; ++t) {
+                        const int32_t q_pos = cur_pos + t;
+                        const int32_t vis_p = (q_pos + 1) / kpool;
+                        const int32_t want_sel = std::min(vis_p, ntp) * kpool + ((q_pos + 1) % kpool);
+                        int32_t got_sel = 0;
+                        for (int32_t c = 0; c < v_kv_len; ++c) {
+                            if (h2f(hvm[static_cast<size_t>(t) * v_kv_len + c]) == 0.0f) ++got_sel;
+                        }
+                        CHECK(got_sel == want_sel, "%s verify t=%d: mask count %d != %d", tag, t, got_sel, want_sel);
+
+                        // Verify every golden pool for query t is present in verify_k & active in row t!
+                        std::vector<std::pair<double, int32_t>> scored;
+                        scored.reserve(static_cast<size_t>(vis_p));
+                        for (int32_t p = 0; p < vis_p; ++p) scored.push_back({golden_score_pool(q_pos, p), p});
+                        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                        });
+                        int32_t v_matched = 0;
+                        for (int32_t gi = 0; gi < std::min(vis_p, ntp); ++gi) {
+                            const int32_t gp = scored[static_cast<size_t>(gi)].second;
+                            bool found = false;
+                            for (int32_t col = 0; col + kpool <= v_kv_len; ++col) {
+                                if (h2f(hvm[static_cast<size_t>(t) * v_kv_len + col]) != 0.0f) continue;
+                                float max_err = 0.0f;
+                                for (int32_t d = 0; d < D; ++d) {
+                                    const float got = h2f(hvk[static_cast<size_t>(col) * D + d]);
+                                    const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
+                                    max_err = std::max(max_err, std::fabs(got - ref));
+                                }
+                                if (max_err < tol) { found = true; break; }
+                            }
+                            if (found) ++v_matched;
+                        }
+                        CHECK(v_matched == std::min(vis_p, ntp),
+                              "%s verify t=%d: golden union match %d/%d", tag, t, v_matched, std::min(vis_p, ntp));
+                    }
+                }
+            }
+
+            // Fast rollback 272 -> 269 (crosses pool 67 boundary), replay verify from 269..272
+            OK(pool.truncate_slot_fast(0, cur_pos + 1, cur_pos + K), pool);
+            CHECK(pool.logical_seq_len(0, 0) == cur_pos + 1, "%s: fast rollback seq_len != %d", tag, cur_pos + 1);
+
+            const int32_t cur2 = cur_pos + 1;
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(cur2) * D_idx, static_cast<size_t>(K) * D_idx * 4u);
+            std::memcpy(b_q_idx.p, h_q_idx.data() + static_cast<size_t>(cur2) * H_idx * D_idx, static_cast<size_t>(K) * H_idx * D_idx * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(cur2) * H_kv * D, static_cast<size_t>(K) * H_kv * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(cur2) * H_kv * D, static_cast<size_t>(K) * H_kv * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), cur2, K);
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                OK(pool.pool_raw_mean_f32(l, nullptr, nullptr, 1, K, 1, true,
+                                          b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                          static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+                OK(pool.verify_prepare_f32(l, nullptr, nullptr, 1, K, 1, v_kv_len, true, true,
+                                           static_cast<const float*>(d_raw_out), b_q_idx.as<float>(),
+                                           b_k_kv.as<float>(), b_v_kv.as<float>(), vk, vv, vm), pool);
+            }
+            CHECK(pool.logical_seq_len(0, 0) == cur2 + K, "%s: seq_len after rollback+verify != %d", tag, cur2 + K);
+        }
+
+        // --- Part E: Large Sync Truncate (> R_raw=64) Ring Restore to pos 75 (delta=90 > 64, rem=3) ---
+        OK(pool.truncate_slot(0, 75), pool);
+        CHECK(pool.logical_seq_len(0, 0) == 75 && pool.logical_seq_len(0, 1) == 75,
+              "%s: large sync truncate seq_len != 75", tag);
+        {
+            const int32_t p_tok = 75;
+            const int32_t sid = 0;
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(p_tok) * D_idx, static_cast<size_t>(D_idx) * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), p_tok, 1);
+            OK(pool.pool_raw_mean_f32(0, &sid, &p_tok, 1, 1, 1, false,
+                                      b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                      static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+            OK(pool.synchronize(), pool);
+            const float* got_raw = static_cast<const float*>(d_raw_out);
+            const int32_t* got_pos = static_cast<const int32_t*>(d_pos_out);
+            float max_err = 0.0f;
+            for (int32_t d = 0; d < D_idx; ++d) {
+                double ref = 0.0;
+                for (int32_t c = 0; c < kpool; ++c) ref += h_k_raw[static_cast<size_t>(72 + c) * D_idx + d];
+                ref /= static_cast<double>(kpool);
+                max_err = std::max(max_err, static_cast<float>(std::fabs(got_raw[d] - ref)));
+            }
+            CHECK(max_err < 1e-2f, "%s: restored pool mean max_err=%.5f", tag, max_err);
+            for (int32_t pl = 0; pl < n_planes; ++pl) {
+                CHECK(got_pos[pl] == h_pos4[static_cast<size_t>(72) * 4 + pl],
+                      "%s: restored member-0 M-RoPE pos plane %d mismatch", tag, pl);
+            }
+        }
+
+        // --- Part F: Deterministic All-Zero Score Tie-Breaking (must pick [0..ntp-1]) ---
+        {
+            OK(pool.truncate_slot(0, 75), pool);
+            const int32_t sid0 = 0;
+            const int32_t pos0 = 75;
+            std::memset(b_q_idx.p, 0, static_cast<size_t>(H_idx) * D_idx * 4u);
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(pos0) * D_idx, static_cast<size_t>(D_idx) * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(pos0) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(pos0) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), pos0, 1);
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                OK(pool.pool_raw_mean_f32(l, &sid0, &pos0, 1, 1, 1, false,
+                                          b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                          static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+                OK(pool.decode_prepare_f32(l, &sid0, &pos0, 1, 1, false,
+                                           static_cast<const float*>(d_raw_out), b_q_idx.as<float>(),
+                                           b_k_kv.as<float>(), b_v_kv.as<float>(),
+                                           nullptr, nullptr, nullptr), pool);
+            }
+            OK(pool.synchronize(), pool);
+
+            const uint16_t* hm = static_cast<const uint16_t*>(view0.mask_f16_data);
+            const uint16_t* hk = static_cast<const uint16_t*>(view0.k_data);
+            int32_t matched_low = 0;
+            for (int32_t gp = 0; gp < ntp; ++gp) {
+                bool found = false;
+                for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                    if (h2f(hm[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                    float max_err = 0.0f;
+                    for (int32_t d = 0; d < D; ++d) {
+                        const float got = h2f(hk[static_cast<size_t>(w * kpool) * D + d]);
+                        const float ref = h_k_kv[static_cast<size_t>(gp * kpool) * H_kv * D + d];
+                        max_err = std::max(max_err, std::fabs(got - ref));
+                    }
+                    if (max_err < tol) { found = true; break; }
+                }
+                if (found) ++matched_low;
+            }
+            CHECK(matched_low == ntp, "%s: zero-score tie-break matched %d/%d lowest pools", tag, matched_low, ntp);
+        }
+
+        // --- Part G: Multi-Slot copy_slot + Stale-Ring Exclusion (d_ring_lo) after Rollback ---
+        {
+            // Advance slot 0 from 76 -> 142 via prefill chunk (writes ring [78..141], d_ring_lo = 78)
+            const int32_t nt_adv = 66;
+            const int32_t adv_start = 76;
+            const int32_t adv_new_cap = (nt_adv + kpool - 1) / kpool;
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(adv_start) * D_idx, static_cast<size_t>(nt_adv) * D_idx * 4u);
+            std::memcpy(b_q_idx.p, h_q_idx.data() + static_cast<size_t>(adv_start) * H_idx * D_idx, static_cast<size_t>(nt_adv) * H_idx * D_idx * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(adv_start) * H_kv * D, static_cast<size_t>(nt_adv) * H_kv * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(adv_start) * H_kv * D, static_cast<size_t>(nt_adv) * H_kv * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), adv_start, nt_adv);
+            const int32_t sid0 = 0;
+            for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                OK(pool.pool_raw_mean_f32(l, &sid0, &adv_start, 1, nt_adv, adv_new_cap, false,
+                                          b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                          static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+                OK(pool.prefill_setup_f32(0, l, adv_start, nt_adv, adv_new_cap, pf_kv_len,
+                                          static_cast<const float*>(d_raw_out),
+                                          b_k_kv.as<float>(), b_v_kv.as<float>(), pf_k, pf_v), pool);
+                OK(pool.prefill_commit_f32(0, l, adv_start, nt_adv, pf_kv_len, false, pf_k, pf_v), pool);
+            }
+            OK(pool.synchronize(), pool);
+            CHECK(pool.logical_seq_len(0, 0) == 142, "%s: slot 0 advance != 142", tag);
+
+            // Copy slot 0 -> slot 1 at len 142 (preserves live ring + d_ring_lo = 78, empty CLOCK!)
+            OK(pool.copy_slot(0, 1, 142), pool);
+            CHECK(pool.logical_seq_len(1, 0) == 142 && pool.logical_seq_len(1, 1) == 142,
+                  "%s: copy_slot dst seq_len != 142", tag);
+
+            // Decode 1 token at 142 on slot 1 with all-zero q -> CLOCK loads [0..7], d_ring_lo = 79
+            const int32_t sid1 = 1;
+            const int32_t p142 = 142;
+            std::memset(b_q_idx.p, 0, static_cast<size_t>(H_idx) * D_idx * 4u);
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(p142) * D_idx, static_cast<size_t>(D_idx) * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(p142) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(p142) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), p142, 1);
+            OK(pool.pool_raw_mean_f32(0, &sid1, &p142, 1, 1, 1, false,
+                                      b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                      static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+            OK(pool.decode_prepare_f32(0, &sid1, &p142, 1, 1, false,
+                                       static_cast<const float*>(d_raw_out), b_q_idx.as<float>(),
+                                       b_k_kv.as<float>(), b_v_kv.as<float>(),
+                                       nullptr, nullptr, nullptr), pool);
+
+            // Rollback slot 1 from 143 -> 108 (delta=35, need_lo=108 >= ring_lo=79 -> preserves monotonic ring_lo=79!)
+            // Pool 14 (tokens 56..59) lies in [108-64=44, 79), whose ring slots were overwritten by tokens 120..123!
+            OK(pool.truncate_slot_fast(1, 108, 143), pool);
+            CHECK(pool.logical_seq_len(1, 0) == 108, "%s: slot 1 rollback seq_len != 108", tag);
+
+            // Decode token 108 on slot 1 with q_idx = 100 * golden_pooled[14] + decode gather scratch check
+            void *gk = nullptr, *gv = nullptr, *gm = nullptr;
+            size_t gkb = 0, gmb = 0;
+            OK(pool.ensure_decode_gather_scratch(&gk, &gv, &gm, &gkb, &gmb), pool);
+            for (int32_t h = 0; h < H_idx; ++h) {
+                for (int32_t d = 0; d < D_idx; ++d) {
+                    b_q_idx.as<float>()[static_cast<size_t>(h) * D_idx + d] =
+                        100.0f * static_cast<float>(golden_pooled[static_cast<size_t>(14) * D_idx + d]);
+                }
+            }
+            const int32_t p108 = 108;
+            std::memcpy(b_k_raw.p, h_k_raw.data() + static_cast<size_t>(p108) * D_idx, static_cast<size_t>(D_idx) * 4u);
+            std::memcpy(b_k_kv.p,  h_k_kv.data()  + static_cast<size_t>(p108) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            std::memcpy(b_v_kv.p,  h_v_kv.data()  + static_cast<size_t>(p108) * H_kv * D, static_cast<size_t>(H_kv) * D * 4u);
+            fill_inp_pos(b_inp_pos.as<int32_t>(), p108, 1);
+            OK(pool.pool_raw_mean_f32(0, &sid1, &p108, 1, 1, 1, false,
+                                      b_k_raw.as<float>(), b_inp_pos.as<int32_t>(),
+                                      static_cast<float*>(d_raw_out), static_cast<int32_t*>(d_pos_out)), pool);
+            OK(pool.decode_prepare_f32(0, &sid1, &p108, 1, 1, false,
+                                       static_cast<const float*>(d_raw_out), b_q_idx.as<float>(),
+                                       b_k_kv.as<float>(), b_v_kv.as<float>(),
+                                       gk, gv, gm), pool);
+            OK(pool.synchronize(), pool);
+
+            // Verify pool 14 (tok 56) came from cold host archive (NOT stale ring tok 120!) in BOTH slot 1 & gather buf
+            const uint16_t* hm1 = reinterpret_cast<const uint16_t*>(
+                static_cast<const uint8_t*>(view0.mask_f16_data) + view0.mask_nb[3]);
+            const uint16_t* hk1 = reinterpret_cast<const uint16_t*>(
+                static_cast<const uint8_t*>(view0.k_data) + view0.nb[3]);
+            const uint16_t* hgm = static_cast<const uint16_t*>(gm);
+            const uint16_t* hgk = static_cast<const uint16_t*>(gk);
+            CHECK(std::memcmp(hm1, hgm, static_cast<size_t>(hot_kv_len) * 2u) == 0 &&
+                  std::memcmp(hk1, hgk, static_cast<size_t>(cfg.hot_slab_bytes())) == 0,
+                  "%s: decode_gather scratch did not match slot 1 hot slab", tag);
+            bool found_true_p14 = false;
+            for (int32_t w = 0; w < cfg.hot_pages(); ++w) {
+                if (h2f(hm1[static_cast<size_t>(w) * kpool]) != 0.0f) continue;
+                float err_true = 0.0f;
+                for (int32_t d = 0; d < D; ++d) {
+                    const float got = h2f(hk1[static_cast<size_t>(w * kpool) * D + d]);
+                    err_true = std::max(err_true, std::fabs(got - h_k_kv[static_cast<size_t>(56) * H_kv * D + d]));
+                }
+                if (err_true < tol) { found_true_p14 = true; break; }
+            }
+            CHECK(found_true_p14, "%s: stale-ring leak after rollback! Pool 14 did not match archived tok 56", tag);
+        }
+
+        // --- Part F: Injected dispatch failure recovery (import_slot_state + poisoned cmd_buf truncate) ---
+        if (hq == OasisMetalHostQuant::INT8) {
+            std::vector<uint8_t> snap;
+            OK(pool.export_slot_state(0, snap), pool);
+            int imp_fails = 0;
+            for (int n = 1; n <= 16; ++n) {
+                detail::debug_fail_nth_dispatch(n);
+                const OasisMetalStatus st = pool.import_slot_state(1, snap.data(), snap.size());
+                detail::debug_fail_nth_dispatch(0);
+                if (st == OasisMetalStatus::OK) break;
+                ++imp_fails;
+                CHECK(st == OasisMetalStatus::METAL_ERROR, "%s Part F: import fail %d returned %s", tag, n, oasis_metal_status_str(st));
+                CHECK(pool.logical_seq_len(1, 0) == 0 && pool.logical_seq_len(1, 1) == 0,
+                      "%s Part F: failed import left partial slot state", tag);
+            }
+            CHECK(imp_fails >= 2, "%s Part F: expected >= 2 import dispatches exercised, got %d", tag, imp_fails);
+            CHECK(pool.logical_seq_len(1, 0) == 142 && pool.logical_seq_len(1, 1) == 142,
+                  "%s Part F: final clean import did not restore len 142", tag);
+
+            // Caller-owned cmd_buf failure on truncate_slot must poison slot until drained + synchronous reset_slot(1, nullptr)
+            TestQueue tq;
+            TestCb cb(tq);
+            detail::debug_fail_nth_dispatch(2);
+            const OasisMetalStatus tst = pool.truncate_slot(1, 64, cb.p);
+            detail::debug_fail_nth_dispatch(0);
+            CHECK(tst == OasisMetalStatus::METAL_ERROR, "%s Part F: expected METAL_ERROR on injected truncate", tag);
+            CHECK(cb.commit_wait(), "%s Part F: caller cmd_buf drain failed", tag);
+            size_t dummy_sz = 0;
+            CHECK(pool.export_slot_state_size(1, &dummy_sz) == OasisMetalStatus::INVALID_ARGUMENT,
+                  "%s Part F: poisoned slot must reject export_slot_state_size", tag);
+            CHECK(pool.truncate_slot(1, 32, nullptr) == OasisMetalStatus::INVALID_ARGUMENT,
+                  "%s Part F: poisoned slot must reject non-zero truncate_slot", tag);
+            TestCb cb2(tq);
+            CHECK(pool.reset_slot(1, cb2.p) == OasisMetalStatus::INVALID_ARGUMENT,
+                  "%s Part F: poisoned slot must reject async reset_slot(cmd_buf != nullptr)", tag);
+            OK(pool.reset_slot(1, nullptr), pool);
+            OK(pool.export_slot_state_size(1, &dummy_sz), pool);
+            CHECK(pool.logical_seq_len(1, 0) == 0, "%s Part F: reset_slot did not clear poisoned slot", tag);
+        }
+
+        pool.release_verify_scratch();
+        pool.release_prefill_scratch();
+        pool.destroy();
+    };
+
+    run_qsa_suite(OasisMetalHostQuant::INT8, "QSA-INT8");
+    run_qsa_suite(OasisMetalHostQuant::WHT_INT4, "QSA-WHT4");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2338,7 +3029,7 @@ int main(int argc, char** argv) {
                          test9_multislot, test10_buffers,       test11_cmdbuf,        test12_boundary,
                          test13_big_d,    test14_head_masks,    test15_alias_reset_truncate,
                          test16_multislot_v7, test17_import_rollback, test18_sparse_verify,
-                         test19_prefill_scratch_and_mask, bench_128k};
+                         test19_prefill_scratch_and_mask, test20_native_qsa_path2b, bench_128k};
     const int n_tests = static_cast<int>(sizeof(tests) / sizeof(tests[0]));
     int only = 0;
     bool no_bench = false;

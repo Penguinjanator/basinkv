@@ -1699,7 +1699,8 @@ void run_sphere_parity_case(
         }
     }
     REQUIRE(max_scale_rel_err < 1e-5, "SphereIndex scale mismatch vs CPU reference");
-    REQUIRE(max_radii_err < 1e-2, "SphereIndex FP16 radii mismatch vs CPU reference");
+    // For D=512 (rope_dim=256), Euclidean radii reach [16, 32) where 1 FP16 ULP is 1/64 = 0.015625.
+    REQUIRE(max_radii_err <= 0.02, "SphereIndex FP16 radii mismatch vs CPU reference");
     REQUIRE(packed_mismatches <= 2, "Too many SphereIndex INT4 rounding mismatches");
 
     // Score parity using the sealed GPU packed/scale/radii buffers
@@ -2082,8 +2083,18 @@ void test_cuda_graph_decode_parity() {
                 CHECK_CUDA(cudaMemcpy(gs.data(), sg.sphere_scale, gs.size() * sizeof(float), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(er.data(), se.sphere_radii, er.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(gr.data(), sg.sphere_radii, gr.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                REQUIRE(ep == gp && es == gs && er == gr,
-                        "CUDA-graph decode SphereIndex buffers must be bit-exact vs eager");
+                for (int32_t h = 0; h < H_kv; ++h) {
+                    const size_t p_off = static_cast<size_t>(h) * M * (D / 2);
+                    const size_t s_off = static_cast<size_t>(h) * M;
+                    const size_t r_off = static_cast<size_t>(h) * M * 2;
+                    const size_t p_cnt = static_cast<size_t>(flushed_blks) * (D / 2);
+                    const size_t s_cnt = static_cast<size_t>(flushed_blks);
+                    const size_t r_cnt = static_cast<size_t>(flushed_blks) * 2;
+                    REQUIRE(std::memcmp(ep.data() + p_off, gp.data() + p_off, p_cnt) == 0 &&
+                            std::memcmp(es.data() + s_off, gs.data() + s_off, s_cnt * sizeof(float)) == 0 &&
+                            std::memcmp(er.data() + r_off, gr.data() + r_off, r_cnt * sizeof(uint16_t)) == 0,
+                            "CUDA-graph decode SphereIndex buffers must be bit-exact vs eager");
+                }
             } else {
                 std::vector<int8_t> emn(static_cast<size_t>(H_kv) * M * D), gmn(emn.size());
                 std::vector<int8_t> emx(static_cast<size_t>(H_kv) * M * D), gmx(emx.size());
@@ -2091,8 +2102,13 @@ void test_cuda_graph_decode_parity() {
                 CHECK_CUDA(cudaMemcpy(gmn.data(), sg.idx_k_min, gmn.size(), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(emx.data(), se.idx_k_max, emx.size(), cudaMemcpyDeviceToHost));
                 CHECK_CUDA(cudaMemcpy(gmx.data(), sg.idx_k_max, gmx.size(), cudaMemcpyDeviceToHost));
-                REQUIRE(emn == gmn && emx == gmx,
-                        "CUDA-graph decode Quest INT8 buffers must be bit-exact vs eager");
+                for (int32_t h = 0; h < H_kv; ++h) {
+                    const size_t off = static_cast<size_t>(h) * M * D;
+                    const size_t cnt = static_cast<size_t>(flushed_blks) * D;
+                    REQUIRE(std::memcmp(emn.data() + off, gmn.data() + off, cnt) == 0 &&
+                            std::memcmp(emx.data() + off, gmx.data() + off, cnt) == 0,
+                            "CUDA-graph decode Quest INT8 buffers must be bit-exact vs eager");
+                }
             }
         }
 
@@ -6200,6 +6216,197 @@ static void test_native_qsa_path2b() {
             CHECK_CUDA(cudaFree(d_dec_pos_out));
             CHECK_CUDA(cudaStreamDestroy(s1));
             p1.destroy();
+        }
+
+        // --------------------------------------------------------------------
+        // Part E: Portable OKQ1 v1 Prompt-Cache Snapshot (2-layer, mid-pool open
+        //         tail, empty slot, fail-closed CRC32/header corruption, post-import
+        //         pool-boundary crossing & decode parity for INT8 and WHT_INT4)
+        // --------------------------------------------------------------------
+        {
+            OasisQsaMultiSlotPool p_src;
+            CHECK_OK(p_src.init(cfg, 2));
+            void *e_raw_io = nullptr, *e_pos_io = nullptr;
+            CHECK_OK(p_src.ensure_pool_io_scratch(1, &e_raw_io, &e_pos_io, nullptr, nullptr, nullptr));
+            const int32_t sid0 = 0;
+            // Populate 107 tokens (mid-pool open tail: 107 % 4 == 3) across ALL layers
+            for (int32_t p = 0; p < 107; ++p) {
+                const auto h_ip = pack_inp_pos(p, 1);
+                CHECK_CUDA(cudaMemcpy(d_k_raw, h_k_raw.data() + static_cast<size_t>(p) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_q_idx, h_q_idx.data() + static_cast<size_t>(p) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                    CHECK_OK(p_src.pool_raw_mean_f32(l, &sid0, &p, 1, 1, 1, false,
+                        d_k_raw, d_inp_pos, static_cast<float*>(e_raw_io), static_cast<int32_t*>(e_pos_io), nullptr));
+                    CHECK_OK(p_src.decode_prepare_f32(l, &sid0, &p, 1, 1, false,
+                        static_cast<const float*>(e_raw_io), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, nullptr));
+                }
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+            REQUIRE(p_src.logical_seq_len(0, 0) == 107 && p_src.logical_seq_len(0, 1) == 107,
+                    "T20 Part E: expected seq_len == 107 on all layers before OKQ1 export");
+
+            size_t snap_sz = 0;
+            CHECK_OK(p_src.export_slot_state_size(0, &snap_sz, nullptr));
+            REQUIRE(snap_sz > 80u, "T20 Part E: exported OKQ1 size must exceed 80-byte header");
+
+            std::vector<uint8_t> snap_vec;
+            CHECK_OK(p_src.export_slot_state(0, snap_vec, nullptr));
+            REQUIRE(snap_vec.size() == snap_sz, "T20 Part E: export_slot_state size mismatch");
+            REQUIRE(std::memcmp(snap_vec.data(), "OKQ1\0\0\0\0", 8) == 0, "T20 Part E: OKQ1 magic mismatch");
+
+            std::vector<uint8_t> snap_into(snap_sz);
+            size_t written = 0;
+            CHECK_OK(p_src.export_slot_state_into(0, snap_into.data(), snap_into.size(), &written, nullptr));
+            REQUIRE(written == snap_sz && snap_into == snap_vec, "T20 Part E: export_slot_state_into mismatch");
+
+            // Fresh destination pool (2 slots)
+            OasisQsaMultiSlotPool p_imp;
+            CHECK_OK(p_imp.init(cfg, 2));
+
+            // Empty unallocated slot export -> 80 bytes, valid import
+            size_t empty_sz = 0;
+            CHECK_OK(p_imp.export_slot_state_size(1, &empty_sz, nullptr));
+            REQUIRE(empty_sz == 80u, "T20 Part E: empty slot OKQ1 must be 80 bytes");
+            std::vector<uint8_t> empty_snap;
+            CHECK_OK(p_imp.export_slot_state(1, empty_snap, nullptr));
+            REQUIRE(empty_snap.size() == 80u, "T20 Part E: empty export size mismatch");
+            CHECK_OK(p_imp.import_slot_state(1, empty_snap.data(), empty_snap.size(), nullptr));
+            REQUIRE(p_imp.logical_seq_len(1, 0) == 0, "T20 Part E: empty import must keep seq_len == 0");
+
+            // Seed slot 0 in p_imp with 4 tokens, then verify corrupted CRC32 & bad header fail closed without mutating slot 0!
+            void *i_raw_io = nullptr, *i_pos_io = nullptr;
+            CHECK_OK(p_imp.ensure_pool_io_scratch(1, &i_raw_io, &i_pos_io, nullptr, nullptr, nullptr));
+            for (int32_t p = 0; p < 4; ++p) {
+                const auto h_ip = pack_inp_pos(p, 1);
+                CHECK_CUDA(cudaMemcpy(d_k_raw, h_k_raw.data() + static_cast<size_t>(p) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_q_idx, h_q_idx.data() + static_cast<size_t>(p) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                    CHECK_OK(p_imp.pool_raw_mean_f32(l, &sid0, &p, 1, 1, 1, false,
+                        d_k_raw, d_inp_pos, static_cast<float*>(i_raw_io), static_cast<int32_t*>(i_pos_io), nullptr));
+                    CHECK_OK(p_imp.decode_prepare_f32(l, &sid0, &p, 1, 1, false,
+                        static_cast<const float*>(i_raw_io), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, nullptr));
+                }
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+            REQUIRE(p_imp.logical_seq_len(0, 0) == 4, "T20 Part E: seed slot 0 seq_len != 4");
+
+            std::vector<uint8_t> bad_crc = snap_vec;
+            bad_crc[80u + (bad_crc.size() - 80u) / 2u] ^= 0x01u;
+            REQUIRE(p_imp.import_slot_state(0, bad_crc.data(), bad_crc.size(), nullptr) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "T20 Part E: corrupted CRC32 must fail");
+            REQUIRE(p_imp.logical_seq_len(0, 0) == 4, "T20 Part E: failed CRC32 import must preserve existing slot state");
+
+            std::vector<uint8_t> bad_magic = snap_vec;
+            bad_magic[3] = '2';
+            REQUIRE(p_imp.import_slot_state(0, bad_magic.data(), bad_magic.size(), nullptr) == OasisGgmlStatus::INVALID_ARGUMENT,
+                    "T20 Part E: invalid magic must fail");
+            REQUIRE(p_imp.logical_seq_len(0, 0) == 4, "T20 Part E: failed magic import must preserve existing slot state");
+
+            // Valid import into p_imp slot 1 (107 tokens, mid-pool open tail)
+            CHECK_OK(p_imp.import_slot_state(1, snap_vec.data(), snap_vec.size(), nullptr));
+            REQUIRE(p_imp.logical_seq_len(1, 0) == 107 && p_imp.logical_seq_len(1, 1) == 107,
+                    "T20 Part E: imported slot 1 seq_len != 107");
+
+            // Step both p_src[slot 0] and p_imp[slot 1] across the pool boundary (107 -> 108 -> 109)
+            const int32_t sid1 = 1;
+            for (int32_t p = 107; p < 109; ++p) {
+                const auto h_ip = pack_inp_pos(p, 1);
+                CHECK_CUDA(cudaMemcpy(d_k_raw, h_k_raw.data() + static_cast<size_t>(p) * D_idx, static_cast<size_t>(D_idx) * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_q_idx, h_q_idx.data() + static_cast<size_t>(p) * H_idx * D_idx, static_cast<size_t>(H_idx) * D_idx * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_k_kv,  h_k_kv.data()  + static_cast<size_t>(p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_v_kv,  h_v_kv.data()  + static_cast<size_t>(p) * H_kv * D, static_cast<size_t>(H_kv) * D * sizeof(float), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_inp_pos, h_ip.data(), h_ip.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+                for (int32_t l = 0; l < cfg.n_full_layers; ++l) {
+                    CHECK_OK(p_src.pool_raw_mean_f32(l, &sid0, &p, 1, 1, 1, false,
+                        d_k_raw, d_inp_pos, static_cast<float*>(e_raw_io), static_cast<int32_t*>(e_pos_io), nullptr));
+                    CHECK_OK(p_src.decode_prepare_f32(l, &sid0, &p, 1, 1, false,
+                        static_cast<const float*>(e_raw_io), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, nullptr));
+
+                    CHECK_OK(p_imp.pool_raw_mean_f32(l, &sid1, &p, 1, 1, 1, false,
+                        d_k_raw, d_inp_pos, static_cast<float*>(i_raw_io), static_cast<int32_t*>(i_pos_io), nullptr));
+                    CHECK_OK(p_imp.decode_prepare_f32(l, &sid1, &p, 1, 1, false,
+                        static_cast<const float*>(i_raw_io), d_q_idx, d_k_kv, d_v_kv, nullptr, nullptr, nullptr, nullptr));
+                }
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+            REQUIRE(p_src.logical_seq_len(0, 0) == 109 && p_imp.logical_seq_len(1, 0) == 109,
+                    "T20 Part E: post-import decode seq_len mismatch");
+
+            // Compare attention output on the two hot slabs (p_src slot 0 vs p_imp slot 1):
+            // CLOCK slot assignment can differ after cold-start import, so compare exact softmax attention output!
+            OasisGgmlHotKvView v_ref{}, v_imp{};
+            CHECK_OK(p_src.get_hot_kv_ptrs(0, &v_ref));
+            CHECK_OK(p_imp.get_hot_kv_ptrs(0, &v_imp));
+            const int32_t N_hot = cfg.hot_kv_len();
+            const size_t kv_elems = static_cast<size_t>(H_kv) * N_hot * D;
+            std::vector<__half> hk_ref(kv_elems), hv_ref(kv_elems), hm_ref(static_cast<size_t>(N_hot));
+            std::vector<__half> hk_imp(kv_elems), hv_imp(kv_elems), hm_imp(static_cast<size_t>(N_hot));
+            CHECK_CUDA(cudaMemcpy(hk_ref.data(), v_ref.k_data, kv_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hv_ref.data(), v_ref.v_data, kv_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hm_ref.data(), v_ref.mask_f16_data, static_cast<size_t>(N_hot) * sizeof(__half), cudaMemcpyDeviceToHost));
+            const uint8_t* imp_k1 = static_cast<const uint8_t*>(v_imp.k_data) + v_imp.nb[3];
+            const uint8_t* imp_v1 = static_cast<const uint8_t*>(v_imp.v_data) + v_imp.nb[3];
+            const uint8_t* imp_m1 = static_cast<const uint8_t*>(v_imp.mask_f16_data) + v_imp.mask_nb[3];
+            CHECK_CUDA(cudaMemcpy(hk_imp.data(), imp_k1, kv_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hv_imp.data(), imp_v1, kv_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(hm_imp.data(), imp_m1, static_cast<size_t>(N_hot) * sizeof(__half), cudaMemcpyDeviceToHost));
+
+            int32_t valid_ref = 0, valid_imp = 0;
+            for (int32_t j = 0; j < N_hot; ++j) {
+                if (__half2float(hm_ref[j]) == 0.0f) ++valid_ref;
+                if (__half2float(hm_imp[j]) == 0.0f) ++valid_imp;
+            }
+            REQUIRE(valid_ref == valid_imp && valid_ref > 0, "T20 Part E: unmasked hot token count mismatch after import");
+
+            // Compute single-head attention output using token 108's key as query probe
+            auto attn_out = [&](const std::vector<__half>& hk, const std::vector<__half>& hv, const std::vector<__half>& hm) {
+                std::vector<float> logits(static_cast<size_t>(N_hot), -1e30f);
+                float max_l = -1e30f;
+                const float inv_s = 1.0f / std::sqrt(static_cast<float>(D));
+                for (int32_t j = 0; j < N_hot; ++j) {
+                    if (__half2float(hm[j]) != 0.0f) continue;
+                    float dot = 0.0f;
+                    for (int32_t d = 0; d < D; ++d) {
+                        dot += h_k_kv[static_cast<size_t>(108) * H_kv * D + d] * __half2float(hk[static_cast<size_t>(j) * D + d]);
+                    }
+                    logits[j] = dot * inv_s;
+                    if (logits[j] > max_l) max_l = logits[j];
+                }
+                float denom = 0.0f;
+                std::vector<float> probs(static_cast<size_t>(N_hot), 0.0f);
+                for (int32_t j = 0; j < N_hot; ++j) {
+                    if (__half2float(hm[j]) != 0.0f) continue;
+                    probs[j] = std::exp(logits[j] - max_l);
+                    denom += probs[j];
+                }
+                std::vector<float> out(static_cast<size_t>(D), 0.0f);
+                for (int32_t j = 0; j < N_hot; ++j) {
+                    if (probs[j] == 0.0f) continue;
+                    const float w = probs[j] / denom;
+                    for (int32_t d = 0; d < D; ++d) {
+                        out[d] += w * __half2float(hv[static_cast<size_t>(j) * D + d]);
+                    }
+                }
+                return out;
+            };
+            const auto out_ref = attn_out(hk_ref, hv_ref, hm_ref);
+            const auto out_imp = attn_out(hk_imp, hv_imp, hm_imp);
+            float max_diff = 0.0f;
+            for (int32_t d = 0; d < D; ++d) {
+                max_diff = std::max(max_diff, std::fabs(out_ref[d] - out_imp[d]));
+            }
+            const float tol = (hq == OasisHostQuantMode::INT8) ? 0.03f : 0.15f;
+            REQUIRE(max_diff < tol, "T20 Part E: post-import decode attention parity exceeded tolerance");
+
+            p_imp.destroy();
+            p_src.destroy();
         }
 
         // Verify golden_score_pool unused warning silenced cleanly

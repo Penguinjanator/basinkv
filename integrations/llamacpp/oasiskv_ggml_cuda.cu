@@ -258,6 +258,18 @@ __device__ __forceinline__ oasis_bf16 from_f32<oasis_bf16>(float x) {
     return __float2bfloat16(x);
 }
 
+template <typename HOT_T>
+__device__ __forceinline__ HOT_T dequant_i8_to_hot(int8_t q, float s) {
+    float v = __fmul_rn(static_cast<float>(q), s);
+#if OASIS_HIP
+    // Zero-cost register barrier: prevents AMDGPU DAG combiner from fusing
+    // (fptrunc (fmul f32, f32) to f16) into single-rounded v_fma_mixlo_f16,
+    // keeping UVA, non-UVA staging, and CPU reference 100% bit-identical on ties.
+    asm volatile("" : "+v"(v));
+#endif
+    return from_f32<HOT_T>(v);
+}
+
 template <typename HOT_T, typename IN_T>
 __device__ __forceinline__ HOT_T convert_elem(IN_T x) {
     if constexpr (std::is_same_v<HOT_T, IN_T>) {
@@ -3795,8 +3807,8 @@ __global__ void materialize_full_prefix_and_append_cur_kernel(
             const int64_t elem_idx = tok_idx * D + d;
             const float ks = cpu_k_scale_dev[tok_idx];
             const float vs = cpu_v_scale_dev[tok_idx];
-            kv = from_f32<HOT_T>(static_cast<float>(cpu_k_dev[elem_idx]) * ks);
-            vv = from_f32<HOT_T>(static_cast<float>(cpu_v_dev[elem_idx]) * vs);
+            kv = dequant_i8_to_hot<HOT_T>(cpu_k_dev[elem_idx], ks);
+            vv = dequant_i8_to_hot<HOT_T>(cpu_v_dev[elem_idx], vs);
         } else if (t < start_pos) {
             const int32_t off = t - full_prefix_tokens;
             const int64_t src_off = static_cast<int64_t>(h) * hot_head_stride +
@@ -3888,8 +3900,8 @@ __global__ void materialize_full_prefix_and_append_cur_vec16_kernel(
                 for (int b = 0; b < 4; ++b) {
                     const int8_t kb = static_cast<int8_t>((ku >> (b * 8)) & 0xFFu);
                     const int8_t vb = static_cast<int8_t>((vu >> (b * 8)) & 0xFFu);
-                    out_k[w * 4 + b] = from_f32<HOT_T>(static_cast<float>(kb) * ks);
-                    out_v[w * 4 + b] = from_f32<HOT_T>(static_cast<float>(vb) * vs);
+                    out_k[w * 4 + b] = dequant_i8_to_hot<HOT_T>(kb, ks);
+                    out_v[w * 4 + b] = dequant_i8_to_hot<HOT_T>(vb, vs);
                 }
             }
         } else if (t < start_pos) {
@@ -3972,8 +3984,8 @@ __global__ void dequant_prefix_tile_to_scratch_kernel(
 
         const int64_t dst_off = static_cast<int64_t>(h) * stride_h_dst +
                                 static_cast<int64_t>(tile_tok_start + lt) * D + d;
-        dst_k[dst_off] = from_f32<HOT_T>(static_cast<float>(tile_k_i8[elem_idx]) * ks);
-        dst_v[dst_off] = from_f32<HOT_T>(static_cast<float>(tile_v_i8[elem_idx]) * vs);
+        dst_k[dst_off] = dequant_i8_to_hot<HOT_T>(tile_k_i8[elem_idx], ks);
+        dst_v[dst_off] = dequant_i8_to_hot<HOT_T>(tile_v_i8[elem_idx], vs);
     }
 }
 
@@ -14410,6 +14422,85 @@ static void dispatch_qsa_restore_rings(
 
 #undef OASIS_QSA_DISPATCH_D_WHT4
 
+#if OASIS_HIP
+static constexpr int kQsaActiveMainEvents = 32;
+#else
+static constexpr int kQsaActiveMainEvents = 1;
+#endif
+
+struct Okq1Header {
+    char     magic[8];        // "OKQ1\0\0\0\0"
+    uint32_t version;         // 1
+    int32_t  n_full_layers;
+    int32_t  n_head_kv;
+    int32_t  head_dim;
+    int32_t  kpool;
+    int32_t  head_dim_idx;
+    int32_t  n_pos_per_embd;
+    int32_t  host_quant;      // OasisHostQuantMode
+    int32_t  kv_dtype;        // OasisGgmlDType (F16 or BF16)
+    int32_t  seq_len;         // logical token count [0..max_seq_len]
+    int32_t  n_pools;         // seq_len / kpool
+    uint32_t payload_crc32;   // IEEE 802.3 CRC32 (okvs1_crc32)
+    uint64_t payload_bytes;   // exact byte length of payload after header
+    uint64_t wht_seed;        // WHT seed
+    uint64_t reserved;        // 0
+};
+static_assert(sizeof(Okq1Header) == 80, "Okq1Header must be exactly 80 bytes");
+
+inline bool okq1_expected_payload_bytes(
+    const OasisQsaConfig& cfg,
+    int32_t seq_len,
+    uint64_t* out_bytes
+) noexcept {
+    if (!out_bytes || seq_len < 0 || cfg.n_full_layers <= 0 || cfg.n_head_kv <= 0 ||
+        cfg.kpool < 2 || cfg.head_dim_idx <= 0 || cfg.host_kv_dim() <= 0) {
+        return false;
+    }
+    if (seq_len == 0) {
+        *out_bytes = 0u;
+        return true;
+    }
+    const uint64_t sl   = static_cast<uint64_t>(seq_len);
+    const uint64_t np   = static_cast<uint64_t>(seq_len / cfg.kpool);
+    const uint64_t L    = static_cast<uint64_t>(cfg.n_full_layers);
+    const uint64_t H    = static_cast<uint64_t>(cfg.n_head_kv);
+    const uint64_t Di   = static_cast<uint64_t>(cfg.head_dim_idx);
+    const uint64_t hkd  = static_cast<uint64_t>(cfg.host_kv_dim());
+
+    auto mul_ok = [](uint64_t a, uint64_t b, uint64_t* res) -> bool {
+        if (a != 0 && b > UINT64_MAX / a) return false;
+        *res = a * b;
+        return true;
+    };
+    auto add_ok = [](uint64_t a, uint64_t b, uint64_t* res) -> bool {
+        if (b > UINT64_MAX - a) return false;
+        *res = a + b;
+        return true;
+    };
+
+    uint64_t pos_bytes = 0, pooled_bytes = 0, raw_idx_bytes = 0, kv_head_bytes = 0, sc_head_bytes = 0;
+    if (!mul_ok(sl, 4u * sizeof(int32_t), &pos_bytes)) return false;
+    if (!mul_ok(np, Di * sizeof(uint16_t), &pooled_bytes)) return false;
+    if (!mul_ok(sl, Di * sizeof(uint16_t), &raw_idx_bytes)) return false;
+    if (!mul_ok(sl, hkd, &kv_head_bytes)) return false;
+    if (!mul_ok(sl, sizeof(float), &sc_head_bytes)) return false;
+
+    uint64_t per_head_kv = 0, per_head_sc = 0, per_head = 0, all_heads = 0;
+    if (!mul_ok(kv_head_bytes, 2u, &per_head_kv)) return false;
+    if (!mul_ok(sc_head_bytes, 2u, &per_head_sc)) return false;
+    if (!add_ok(per_head_kv, per_head_sc, &per_head)) return false;
+    if (!mul_ok(H, per_head, &all_heads)) return false;
+
+    uint64_t per_layer = 0, all_layers = 0, total = 0;
+    if (!add_ok(pooled_bytes, raw_idx_bytes, &per_layer)) return false;
+    if (!add_ok(per_layer, all_heads, &per_layer)) return false;
+    if (!mul_ok(L, per_layer, &all_layers)) return false;
+    if (!add_ok(pos_bytes, all_layers, &total)) return false;
+    *out_bytes = total;
+    return true;
+}
+
 }  // anonymous namespace
 
 // ============================================================================
@@ -14682,8 +14773,13 @@ OasisGgmlStatus OasisQsaMultiSlotPool::ensure_slot_allocated(int32_t slot_id, cu
     if (err != cudaSuccess) { free_slot(slot_id); return set_cuda_error(err, "cudaStreamCreateWithFlags(qsa mut_stream)"); }
     err = cudaEventCreateWithFlags(&slot.mut_done_event, cudaEventDisableTiming);
     if (err != cudaSuccess) { free_slot(slot_id); return set_cuda_error(err, "cudaEventCreate(qsa mut_done)"); }
-    err = cudaEventCreateWithFlags(&slot.main_done_event, cudaEventDisableTiming);
-    if (err != cudaSuccess) { free_slot(slot_id); return set_cuda_error(err, "cudaEventCreate(qsa main_done)"); }
+    for (int i = 0; i < kQsaActiveMainEvents; ++i) {
+        err = cudaEventCreateWithFlags(&slot.main_done_events[i], cudaEventDisableTiming);
+        if (err != cudaSuccess) { free_slot(slot_id); return set_cuda_error(err, "cudaEventCreate(qsa main_done)"); }
+        slot.main_done_recorded[i] = false;
+    }
+    slot.main_done_head = 0;
+    slot.main_done_any  = false;
 
     auto alloc_uva = [&](void** h_ptr, void** d_ptr, size_t bytes, const char* tag) -> bool {
         cudaError_t e = cudaHostAlloc(h_ptr, bytes, cudaHostAllocMapped);
@@ -14754,7 +14850,15 @@ void OasisQsaMultiSlotPool::free_slot(int32_t slot_id) {
         slot.mut_stream = nullptr;
     }
     if (slot.mut_done_event)  { (void) cudaEventDestroy(slot.mut_done_event);  slot.mut_done_event  = nullptr; }
-    if (slot.main_done_event) { (void) cudaEventDestroy(slot.main_done_event); slot.main_done_event = nullptr; }
+    for (int i = 0; i < SlotState::kMainEventRing; ++i) {
+        if (slot.main_done_events[i]) {
+            (void) cudaEventDestroy(slot.main_done_events[i]);
+            slot.main_done_events[i] = nullptr;
+        }
+        slot.main_done_recorded[i] = false;
+    }
+    slot.main_done_head = 0;
+    slot.main_done_any  = false;
     if (slot.host_idx_raw_pos) { (void) cudaFreeHost(slot.host_idx_raw_pos); slot.host_idx_raw_pos = nullptr; }
     slot.dev_host_idx_raw_pos = nullptr;
 
@@ -14783,7 +14887,8 @@ void OasisQsaMultiSlotPool::free_slot(int32_t slot_id) {
     slot.layers.clear();
     slot.allocated          = false;
     slot.mut_pending        = false;
-    slot.main_done_recorded = false;
+    slot.main_done_head     = 0;
+    slot.main_done_any      = false;
     slot.mut_joined_stream  = nullptr;
     slot.mut_joined_valid   = false;
     slot.len_bound_valid    = true;
@@ -14876,11 +14981,14 @@ OasisGgmlStatus OasisQsaMultiSlotPool::sync_slot_host(int32_t slot_id) {
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa sync_slot_host)");
 
-    if (slot.main_done_recorded) {
-        cudaError_t err = cudaEventSynchronize(slot.main_done_event);
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaEventSynchronize(qsa main_done)");
-        slot.main_done_recorded = false;
+    for (int i = 0; i < kQsaActiveMainEvents; ++i) {
+        if (slot.main_done_recorded[i]) {
+            cudaError_t err = cudaEventSynchronize(slot.main_done_events[i]);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaEventSynchronize(qsa main_done)");
+            slot.main_done_recorded[i] = false;
+        }
     }
+    slot.main_done_any = false;
     if (slot.mut_pending) {
         cudaError_t err = cudaEventSynchronize(slot.mut_done_event);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaEventSynchronize(qsa mut_done)");
@@ -14900,15 +15008,29 @@ OasisGgmlStatus OasisQsaMultiSlotPool::record_slot_main_done(int32_t slot_id, cu
         return OasisGgmlStatus::OK;
     }
 #if OASIS_HIP
-    if (slot.main_done_recorded) {
-        cudaError_t se = cudaEventSynchronize(slot.main_done_event);
-        if (se != cudaSuccess) return set_cuda_error(se, "cudaEventSynchronize(qsa slot main_done before re-record)");
-        slot.main_done_recorded = false;
+    const int next = slot.main_done_any ? ((slot.main_done_head + 1) % kQsaActiveMainEvents) : 0;
+    if (slot.main_done_recorded[next]) {
+        cudaError_t q = cudaEventQuery(slot.main_done_events[next]);
+        if (q == cudaErrorNotReady) {
+            cudaError_t se = cudaEventSynchronize(slot.main_done_events[next]);
+            if (se != cudaSuccess) return set_cuda_error(se, "cudaEventSynchronize(qsa slot main_done ring)");
+        } else if (q != cudaSuccess) {
+            return set_cuda_error(q, "cudaEventQuery(qsa slot main_done ring)");
+        }
+        slot.main_done_recorded[next] = false;
     }
-#endif
-    cudaError_t err = cudaEventRecord(slot.main_done_event, stream);
+    cudaError_t err = cudaEventRecord(slot.main_done_events[next], stream);
     if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(qsa slot main_done)");
-    slot.main_done_recorded = true;
+    slot.main_done_recorded[next] = true;
+    slot.main_done_head           = next;
+    slot.main_done_any            = true;
+#else
+    cudaError_t err = cudaEventRecord(slot.main_done_events[0], stream);
+    if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(qsa slot main_done)");
+    slot.main_done_recorded[0] = true;
+    slot.main_done_head        = 0;
+    slot.main_done_any         = true;
+#endif
     return OasisGgmlStatus::OK;
 }
 
@@ -14955,9 +15077,17 @@ OasisGgmlStatus OasisQsaMultiSlotPool::reset_slot(int32_t slot_id, cudaStream_t 
 
     // Always fence outstanding compute (which may be on ggml's nonblocking stream!) before resetting.
     cudaStream_t s = main_stream ? main_stream : slot.mut_stream;
-    if (slot.main_done_recorded) {
-        cudaError_t err = cudaStreamWaitEvent(s, slot.main_done_event, 0);
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamWaitEvent(qsa reset main_done)");
+    for (int i = 0; i < kQsaActiveMainEvents; ++i) {
+        if (!slot.main_done_recorded[i]) continue;
+        cudaError_t q = cudaEventQuery(slot.main_done_events[i]);
+        if (q == cudaSuccess) {
+            slot.main_done_recorded[i] = false;
+        } else if (q == cudaErrorNotReady) {
+            cudaError_t err = cudaStreamWaitEvent(s, slot.main_done_events[i], 0);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamWaitEvent(qsa reset main_done)");
+        } else {
+            return set_cuda_error(q, "cudaEventQuery(qsa reset main_done)");
+        }
     }
     if (slot.mut_pending) {
 #if OASIS_HIP
@@ -14998,7 +15128,10 @@ OasisGgmlStatus OasisQsaMultiSlotPool::reset_slot(int32_t slot_id, cudaStream_t 
         cudaError_t err = cudaStreamSynchronize(s);
         if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamSynchronize(qsa reset_slot)");
         slot.mut_pending        = false;
-        slot.main_done_recorded = false;
+        for (int i = 0; i < kQsaActiveMainEvents; ++i) {
+            slot.main_done_recorded[i] = false;
+        }
+        slot.main_done_any      = false;
         slot.mut_joined_stream  = nullptr;
         slot.mut_joined_valid   = false;
     } else {
@@ -15054,12 +15187,21 @@ OasisGgmlStatus OasisQsaMultiSlotPool::truncate_slot_fast_async(
     ScopedCudaDevice dev_guard(cfg_.device_id);
     if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa fast_truncate)");
 
-    if (slot.main_done_recorded) {
-        cudaError_t err = cudaStreamWaitEvent(slot.mut_stream, slot.main_done_event, 0);
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamWaitEvent(qsa main_done)");
-    } else {
+    if (!slot.main_done_any) {
         // No recorded compute fence: fall back to safe sync truncate
         return truncate_slot(slot_id, new_seq_len, nullptr);
+    }
+    for (int i = 0; i < kQsaActiveMainEvents; ++i) {
+        if (!slot.main_done_recorded[i]) continue;
+        cudaError_t q = cudaEventQuery(slot.main_done_events[i]);
+        if (q == cudaSuccess) {
+            slot.main_done_recorded[i] = false;
+        } else if (q == cudaErrorNotReady) {
+            cudaError_t err = cudaStreamWaitEvent(slot.mut_stream, slot.main_done_events[i], 0);
+            if (err != cudaSuccess) return set_cuda_error(err, "cudaStreamWaitEvent(qsa main_done)");
+        } else {
+            return set_cuda_error(q, "cudaEventQuery(qsa main_done)");
+        }
     }
     if (slot.mut_pending) {
 #if OASIS_HIP
@@ -15299,6 +15441,370 @@ OasisGgmlStatus OasisQsaMultiSlotPool::copy_slot(
     dst.max_device_seq_len = max_dst_len;
     dst.ring_lo_bound      = std::max<int32_t>(0, max_dst_rlo);
     dst.len_bound_valid    = true;
+    return OasisGgmlStatus::OK;
+}
+
+// ----------------------------------------------------------------------------
+// Per-slot OKQ1 v1 Prompt-Cache Snapshots (fail-closed CRC32, portable with Metal)
+// ----------------------------------------------------------------------------
+OasisGgmlStatus OasisQsaMultiSlotPool::export_slot_state_size(
+    int32_t slot_id,
+    size_t* out_size,
+    cudaStream_t main_stream
+) {
+    OasisGgmlStatus vs = validate_slot(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    if (!out_size) {
+        last_error_ = "OasisQsaMultiSlotPool::export_slot_state_size: out_size is null";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    const SlotState& slot = slots_[static_cast<size_t>(slot_id)];
+    if (!slot.allocated) {
+        *out_size = sizeof(Okq1Header);
+        return OasisGgmlStatus::OK;
+    }
+
+    ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa export_size)");
+    if (main_stream != nullptr) {
+        cudaError_t serr = cudaStreamSynchronize(main_stream);
+        if (serr != cudaSuccess) return set_cuda_error(serr, "cudaStreamSynchronize(qsa export_size)");
+    }
+    OasisGgmlStatus ss = sync_slot_seq_len_from_device(slot_id);
+    if (ss != OasisGgmlStatus::OK) return ss;
+
+    const int32_t seq_len = slot.layers.empty() ? 0 : slot.layers[0].seq_len;
+    for (const auto& st : slot.layers) {
+        if (st.seq_len != seq_len) {
+            last_error_ = "OasisQsaMultiSlotPool::export_slot_state_size: inconsistent layer seq_len";
+            return OasisGgmlStatus::INVALID_ARGUMENT;
+        }
+    }
+    if (seq_len < 0 || seq_len > cfg_.max_seq_len) {
+        last_error_ = "OasisQsaMultiSlotPool::export_slot_state_size: seq_len out of range";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+
+    uint64_t payload_bytes = 0;
+    if (!okq1_expected_payload_bytes(cfg_, seq_len, &payload_bytes) ||
+        payload_bytes > static_cast<uint64_t>(SIZE_MAX) - sizeof(Okq1Header)) {
+        last_error_ = "OasisQsaMultiSlotPool::export_slot_state_size: size overflow";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+    *out_size = sizeof(Okq1Header) + static_cast<size_t>(payload_bytes);
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisQsaMultiSlotPool::export_slot_state_into(
+    int32_t slot_id,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_written,
+    cudaStream_t main_stream
+) {
+    OasisGgmlStatus vs = validate_slot(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    if (!out_buf || !out_written) {
+        last_error_ = "OasisQsaMultiSlotPool::export_slot_state_into: null output buffer or pointer";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    *out_written = 0;
+
+    const SlotState& slot = slots_[static_cast<size_t>(slot_id)];
+    int32_t seq_len = 0;
+    ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa export_into)");
+
+    if (slot.allocated) {
+        if (main_stream != nullptr) {
+            cudaError_t serr = cudaStreamSynchronize(main_stream);
+            if (serr != cudaSuccess) return set_cuda_error(serr, "cudaStreamSynchronize(qsa export_into)");
+        }
+        OasisGgmlStatus ss = sync_slot_seq_len_from_device(slot_id);
+        if (ss != OasisGgmlStatus::OK) return ss;
+
+        seq_len = slot.layers.empty() ? 0 : slot.layers[0].seq_len;
+        for (const auto& st : slot.layers) {
+            if (st.seq_len != seq_len) {
+                last_error_ = "OasisQsaMultiSlotPool::export_slot_state_into: inconsistent layer seq_len";
+                return OasisGgmlStatus::INVALID_ARGUMENT;
+            }
+        }
+        if (seq_len < 0 || seq_len > cfg_.max_seq_len) {
+            last_error_ = "OasisQsaMultiSlotPool::export_slot_state_into: seq_len out of range";
+            return OasisGgmlStatus::OUT_OF_RANGE;
+        }
+    }
+
+    uint64_t payload_bytes = 0;
+    if (!okq1_expected_payload_bytes(cfg_, seq_len, &payload_bytes) ||
+        payload_bytes > static_cast<uint64_t>(SIZE_MAX) - sizeof(Okq1Header)) {
+        last_error_ = "OasisQsaMultiSlotPool::export_slot_state_into: size overflow";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+    const size_t total_bytes = sizeof(Okq1Header) + static_cast<size_t>(payload_bytes);
+    if (out_cap < total_bytes) {
+        last_error_ = "OasisQsaMultiSlotPool::export_slot_state_into: output buffer too small";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+
+    const int32_t n_pools = seq_len / cfg_.kpool;
+    uint8_t* ptr = out_buf + sizeof(Okq1Header);
+
+    if (seq_len > 0) {
+        const size_t H   = static_cast<size_t>(cfg_.n_head_kv);
+        const size_t S   = static_cast<size_t>(cfg_.max_seq_len);
+        const size_t Di  = static_cast<size_t>(cfg_.head_dim_idx);
+        const size_t hkd = static_cast<size_t>(cfg_.host_kv_dim());
+        const size_t sl  = static_cast<size_t>(seq_len);
+        const size_t np  = static_cast<size_t>(n_pools);
+
+        // 1. Shared M-RoPE 4-plane position table [seq_len, 4]
+        const size_t pos_bytes = sl * 4u * sizeof(int32_t);
+        std::memcpy(ptr, slot.host_idx_raw_pos, pos_bytes);
+        ptr += pos_bytes;
+
+        const size_t pooled_bytes  = np * Di * sizeof(uint16_t);
+        const size_t raw_idx_bytes = sl * Di * sizeof(uint16_t);
+        const size_t kv_head_bytes = sl * hkd;
+        const size_t sc_head_bytes = sl * sizeof(float);
+
+        // 2. Per-layer pooled indexer keys (D2H) + raw indexer keys + per-head quantized K/V & scales
+        for (size_t l = 0; l < slot.layers.size(); ++l) {
+            const auto& st = slot.layers[l];
+            if (pooled_bytes > 0) {
+                cudaError_t err = cudaMemcpy(ptr, st.d_idx_pooled, pooled_bytes, cudaMemcpyDeviceToHost);
+                if (err != cudaSuccess) return set_cuda_error(err, "cudaMemcpy(qsa export d_idx_pooled)");
+                ptr += pooled_bytes;
+            }
+            std::memcpy(ptr, st.host_idx_raw_f16, raw_idx_bytes);
+            ptr += raw_idx_bytes;
+
+            for (size_t h = 0; h < H; ++h) {
+                const size_t off_kv = h * S * hkd;
+                const size_t off_sc = h * S;
+                std::memcpy(ptr, st.host_k_i8 + off_kv, kv_head_bytes);
+                ptr += kv_head_bytes;
+                std::memcpy(ptr, st.host_v_i8 + off_kv, kv_head_bytes);
+                ptr += kv_head_bytes;
+                std::memcpy(ptr, st.host_k_scale + off_sc, sc_head_bytes);
+                ptr += sc_head_bytes;
+                std::memcpy(ptr, st.host_v_scale + off_sc, sc_head_bytes);
+                ptr += sc_head_bytes;
+            }
+        }
+    }
+
+    Okq1Header hdr{};
+    std::memcpy(hdr.magic, "OKQ1\0\0\0\0", 8);
+    hdr.version        = 1u;
+    hdr.n_full_layers  = cfg_.n_full_layers;
+    hdr.n_head_kv      = cfg_.n_head_kv;
+    hdr.head_dim       = cfg_.head_dim;
+    hdr.kpool          = cfg_.kpool;
+    hdr.head_dim_idx   = cfg_.head_dim_idx;
+    hdr.n_pos_per_embd = cfg_.n_pos_per_embd;
+    hdr.host_quant     = static_cast<int32_t>(cfg_.host_quant);
+    hdr.kv_dtype       = static_cast<int32_t>(cfg_.kv_dtype);
+    hdr.seq_len        = seq_len;
+    hdr.n_pools        = n_pools;
+    hdr.payload_crc32  = okvs1_crc32(out_buf + sizeof(Okq1Header), static_cast<size_t>(payload_bytes));
+    hdr.payload_bytes  = payload_bytes;
+    hdr.wht_seed       = cfg_.wht_seed;
+    hdr.reserved       = 0u;
+    std::memcpy(out_buf, &hdr, sizeof(Okq1Header));
+
+    *out_written = total_bytes;
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisQsaMultiSlotPool::export_slot_state(
+    int32_t slot_id,
+    std::vector<uint8_t>& out_bytes,
+    cudaStream_t main_stream
+) {
+    size_t need = 0;
+    OasisGgmlStatus st = export_slot_state_size(slot_id, &need, main_stream);
+    if (st != OasisGgmlStatus::OK) return st;
+    out_bytes.resize(need);
+    size_t written = 0;
+    st = export_slot_state_into(slot_id, out_bytes.data(), out_bytes.size(), &written, main_stream);
+    if (st != OasisGgmlStatus::OK) {
+        out_bytes.clear();
+        return st;
+    }
+    out_bytes.resize(written);
+    return OasisGgmlStatus::OK;
+}
+
+OasisGgmlStatus OasisQsaMultiSlotPool::import_slot_state(
+    int32_t slot_id,
+    const uint8_t* data,
+    size_t size,
+    cudaStream_t main_stream
+) {
+    OasisGgmlStatus vs = validate_slot(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    if (!data || size < sizeof(Okq1Header)) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: buffer too small for OKQ1 header";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    // Fail-closed validation BEFORE modifying any slot state
+    Okq1Header hdr{};
+    std::memcpy(&hdr, data, sizeof(Okq1Header));
+    if (std::memcmp(hdr.magic, "OKQ1\0\0\0\0", 8) != 0) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: invalid OKQ1 magic";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (hdr.version != 1u) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: unsupported OKQ1 version";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (hdr.n_full_layers  != cfg_.n_full_layers ||
+        hdr.n_head_kv      != cfg_.n_head_kv ||
+        hdr.head_dim       != cfg_.head_dim ||
+        hdr.kpool          != cfg_.kpool ||
+        hdr.head_dim_idx   != cfg_.head_dim_idx ||
+        hdr.n_pos_per_embd != cfg_.n_pos_per_embd ||
+        hdr.host_quant     != static_cast<int32_t>(cfg_.host_quant) ||
+        hdr.kv_dtype       != static_cast<int32_t>(cfg_.kv_dtype) ||
+        hdr.wht_seed       != cfg_.wht_seed ||
+        hdr.reserved       != 0u) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: geometry, WHT seed, or quantization mismatch";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    if (hdr.seq_len < 0 || hdr.seq_len > cfg_.max_seq_len) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: seq_len out of range";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+    if (hdr.n_pools != hdr.seq_len / cfg_.kpool) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: n_pools does not match seq_len / kpool";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    uint64_t expected_payload = 0;
+    if (!okq1_expected_payload_bytes(cfg_, hdr.seq_len, &expected_payload)) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: payload size overflow";
+        return OasisGgmlStatus::OUT_OF_RANGE;
+    }
+    const uint64_t avail_payload = static_cast<uint64_t>(size - sizeof(Okq1Header));
+    if (hdr.payload_bytes != avail_payload || hdr.payload_bytes != expected_payload) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: payload size mismatch";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+    const uint8_t* payload = data + sizeof(Okq1Header);
+    const uint32_t got_crc = okvs1_crc32(payload, static_cast<size_t>(hdr.payload_bytes));
+    if (got_crc != hdr.payload_crc32) {
+        last_error_ = "OasisQsaMultiSlotPool::import_slot_state: CRC32 mismatch (corrupted OKQ1 payload)";
+        return OasisGgmlStatus::INVALID_ARGUMENT;
+    }
+
+    ScopedCudaDevice dev_guard(cfg_.device_id);
+    if (!dev_guard.ok()) return set_cuda_error(dev_guard.err, "cudaSetDevice(qsa import)");
+    if (main_stream != nullptr) {
+        cudaError_t serr = cudaStreamSynchronize(main_stream);
+        if (serr != cudaSuccess) return set_cuda_error(serr, "cudaStreamSynchronize(qsa import pre)");
+    }
+
+    if (hdr.seq_len == 0) {
+        if (slots_[static_cast<size_t>(slot_id)].allocated) {
+            return reset_slot(slot_id, nullptr);
+        }
+        return OasisGgmlStatus::OK;
+    }
+
+    vs = ensure_slot_allocated(slot_id, nullptr);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    vs = sync_slot_host(slot_id);
+    if (vs != OasisGgmlStatus::OK) return vs;
+    vs = reset_slot(slot_id, nullptr);
+    if (vs != OasisGgmlStatus::OK) return vs;
+
+    SlotState& slot = slots_[static_cast<size_t>(slot_id)];
+    cudaStream_t s = main_stream ? main_stream : slot.mut_stream;
+
+    const size_t H   = static_cast<size_t>(cfg_.n_head_kv);
+    const size_t S   = static_cast<size_t>(cfg_.max_seq_len);
+    const size_t Di  = static_cast<size_t>(cfg_.head_dim_idx);
+    const size_t hkd = static_cast<size_t>(cfg_.host_kv_dim());
+    const size_t sl  = static_cast<size_t>(hdr.seq_len);
+    const size_t np  = static_cast<size_t>(hdr.n_pools);
+    const int32_t R_raw       = OasisQsaConfig::kRecentTailRing;
+    const int32_t restore_cnt = std::min<int32_t>(hdr.seq_len, R_raw);
+    const int32_t new_rlo     = hdr.seq_len - restore_cnt;
+
+    const uint8_t* ptr = payload;
+
+    // 1. Shared M-RoPE 4-plane position table [seq_len, 4]
+    const size_t pos_bytes = sl * 4u * sizeof(int32_t);
+    std::memcpy(slot.host_idx_raw_pos, ptr, pos_bytes);
+    ptr += pos_bytes;
+
+    const size_t pooled_bytes  = np * Di * sizeof(uint16_t);
+    const size_t raw_idx_bytes = sl * Di * sizeof(uint16_t);
+    const size_t kv_head_bytes = sl * hkd;
+    const size_t sc_head_bytes = sl * sizeof(float);
+
+    // 2. Per-layer pooled indexer keys (H2D) + raw indexer keys + host KV archives + GPU tail ring restore
+    for (size_t l = 0; l < slot.layers.size(); ++l) {
+        auto& st = slot.layers[l];
+        if (pooled_bytes > 0) {
+            cudaError_t err = cudaMemcpyAsync(st.d_idx_pooled, ptr, pooled_bytes, cudaMemcpyHostToDevice, s);
+            if (err != cudaSuccess) {
+                (void) cudaStreamSynchronize(s);
+                (void) reset_slot(slot_id, nullptr);
+                return set_cuda_error(err, "cudaMemcpyAsync(qsa import d_idx_pooled)");
+            }
+            ptr += pooled_bytes;
+        }
+        std::memcpy(st.host_idx_raw_f16, ptr, raw_idx_bytes);
+        ptr += raw_idx_bytes;
+
+        for (size_t h = 0; h < H; ++h) {
+            const size_t off_kv = h * S * hkd;
+            const size_t off_sc = h * S;
+            std::memcpy(st.host_k_i8 + off_kv, ptr, kv_head_bytes);
+            ptr += kv_head_bytes;
+            std::memcpy(st.host_v_i8 + off_kv, ptr, kv_head_bytes);
+            ptr += kv_head_bytes;
+            std::memcpy(st.host_k_scale + off_sc, ptr, sc_head_bytes);
+            ptr += sc_head_bytes;
+            std::memcpy(st.host_v_scale + off_sc, ptr, sc_head_bytes);
+            ptr += sc_head_bytes;
+        }
+
+        dispatch_qsa_restore_rings(
+            cfg_,
+            st.dev_host_idx_raw_f16, slot.dev_host_idx_raw_pos,
+            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_k_scale, st.dev_host_v_scale,
+            d_wht_signs_,
+            st.d_idx_raw_ring, st.d_idx_raw_pos_ring, st.d_kv_tail_ring_k, st.d_kv_tail_ring_v,
+            hdr.seq_len, restore_cnt, s
+        );
+        qsa_advance_seq_len_kernel<<<1, 1, 0, s>>>(
+            st.d_seq_len, st.d_ring_lo, 0, true, hdr.seq_len, R_raw, true, new_rlo);
+    }
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        (void) cudaStreamSynchronize(s);
+        (void) reset_slot(slot_id, nullptr);
+        return set_cuda_error(err, "qsa import_slot_state kernels");
+    }
+    err = cudaStreamSynchronize(s);
+    if (err != cudaSuccess) {
+        (void) reset_slot(slot_id, nullptr);
+        return set_cuda_error(err, "cudaStreamSynchronize(qsa import_slot_state)");
+    }
+
+    for (auto& st : slot.layers) {
+        st.seq_len            = hdr.seq_len;
+        st.device_state_dirty = false;
+    }
+    slot.max_device_seq_len = hdr.seq_len;
+    slot.ring_lo_bound      = std::max<int32_t>(0, new_rlo);
+    slot.len_bound_valid    = true;
     return OasisGgmlStatus::OK;
 }
 
@@ -16366,18 +16872,10 @@ OasisGgmlStatus OasisQsaMultiSlotPool::record_main_stream_done(cudaStream_t main
         cap_status == cudaStreamCaptureStatusActive) {
         return OasisGgmlStatus::OK;
     }
-    for (auto& slot : slots_) {
-        if (!slot.allocated) continue;
-#if OASIS_HIP
-        if (slot.main_done_recorded) {
-            cudaError_t se = cudaEventSynchronize(slot.main_done_event);
-            if (se != cudaSuccess) return set_cuda_error(se, "cudaEventSynchronize(qsa main_done before re-record)");
-            slot.main_done_recorded = false;
-        }
-#endif
-        cudaError_t err = cudaEventRecord(slot.main_done_event, main_stream);
-        if (err != cudaSuccess) return set_cuda_error(err, "cudaEventRecord(qsa main_done_event)");
-        slot.main_done_recorded = true;
+    for (int32_t s = 0; s < n_slots_; ++s) {
+        if (!slots_[static_cast<size_t>(s)].allocated) continue;
+        OasisGgmlStatus rs = record_slot_main_done(s, main_stream);
+        if (rs != OasisGgmlStatus::OK) return rs;
     }
     return OasisGgmlStatus::OK;
 }
