@@ -1219,3 +1219,28 @@ Cross-vendor read-only review passed (Codex Sol 0 P0 / 4 P1 / 1 P2 all fixed; St
   - Explicit `/slots` NVMe save (`461.4 MiB`, `487.2 ms`) + restore: **`570.3 ms` total wall TTFT** (`515.0 ms` disk load + `55.3 ms` prompt eval = **`4.9x`** true wall speedup).
   - Automatic NVMe spill reload (`--oasiskv-cache-mode nvme`, `15,972` cached): **`684.9 ms` total wall TTFT** (`583.0 ms` disk load + `101.9 ms` prompt eval = **`4.0x`** true wall speedup).
   - Cross-restart fresh server NVMe restore: **`1,318.3 ms` total wall TTFT** (`449.6 ms` disk load + `868.7 ms` warmup = **`2.1x`**).
+
+---
+
+### 8.29 SGLang `v1.0.0` / `qwen4` Native QSA-Guided BasinKV on H100-80GB (`Qwen4-35B-A3B-FP8`) (`2026-12-05`)
+
+Upgraded `integrations/sglang/apply_wiring.py` to support both SGLang `v1.0.0` (`168f85b3a1d85935da845cef2dd7fdd777329db1`) and the official Qwen4 day-0 branch (`qwen4` / PR `#55182`, `b69214f35e86050e9e7663fefb0836c2b630b323`, Docker image `lmsysorg/sglang:qwen4`, which registers public `model_type: "qwen4_moe"` checkpoints). Added Native QSA-guided sparse KV offloading (`src/oasiskv/qsa_sglang_cuda.py`, `src/oasiskv/integrations/sglang/oasiskv_qsa.py`): keeps SGLang's exact learned QSA compressed indexer on GPU (`--qsa-indexer-dtype fp8_e4m3`, 320 B/tok) while offloading full KV to lazily grown pinned host `int8` (10.4 KB/tok) or lossless `none` (BF16/FP16) UVA slabs behind a bounded per-request GPU CLOCK working set (`resident_tokens = 4096`, 1.35 GiB hot slab + 0.50 GiB 1-layer prefill scratch = 1.85 GiB fixed GPU reservation across 10 QSA layers and 17 request rows).
+
+Cross-vendor read-only reviews (Step 5 and Claude Opus) caught 4 startup/lifecycle P0s and 6 P1s (allocator `clear()` init order, v1.0.0 3-arg `alloc_decode`, missing `get_memory` import, renamed `get_req_to_token_headroom`/`get_req_to_token_row_width`, multi-block `req_owner` CAS concurrency guard on duplicate padding rows, small-pool page bounds, stable logical `available_size()`, and clean rejection of unsupported QSA features); all findings were fixed and regression-tested before GPU verification.
+
+#### Live Paired H100-80GB Verification (`benchmarks/oasiskv/results/sglang_v1_qwen4_h100_qsa.json`)
+- **Setup:** 1x NVIDIA H100 80GB HBM3, `lmsysorg/sglang:qwen4` (`0.5.24.dev1+gcd1dc28`), `Qwen/Qwen4-35B-A3B-FP8`, `--context-length 131072 --max-running-requests 16 --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 --mem-fraction-static 0.85`. Both arms ran an untimed 18K chunked-prefill warmup before timed streaming probes (`ignore_eos = True`).
+- **H100 CUDA Unit, Parity, `CUDAGraph` & Allocator Suite (`tests/test_sglang_qsa.py`):** **11/11 PASSED** (`BF16`/`FP16` x `int8`/`none`, real `CUDAGraph` capture/replay, `req_owner` duplicate-row concurrency, real SGLang `OasisQSAPagedAllocator` + Triton `alloc_decode_kernel`).
+
+| Metric / Workload (1x H100-80GB, `Qwen4-35B-A3B-FP8`) | Stock SGLang (`qwen4`) | **BasinKV QSA `INT8`** (`W = 4,096`) | Delta vs Stock |
+|---|---:|---:|---|
+| **KV pool capacity (`max_total_num_tokens`)** | 537,216 | **2,098,176** (capped at `16 x 131,136`, 16.07 GiB idle VRAM free) | **3.91x** |
+| **Peak GPU VRAM** | 74,994 MiB (73.24 GiB) | **66,750 MiB (65.19 GiB)** | **-8.05 GiB** |
+| **Short greedy (28 -> 64 tok)** | 0.415 s | **0.414 s** (first 52 tokens identical) | 100% speed parity |
+| **Single-user 64K (`60,765 -> 128` tok)** | 162.10 tok/s decode, 1/1 passkey | **133.14 tok/s decode (82.1%)**, **1/1 passkey** | Exact recall |
+| **Single-user 128K (`121,607 -> 128` tok)** | 159.01 tok/s decode, 1/1 passkey | **122.68 tok/s decode (77.2%)**, **1/1 passkey** | Exact recall |
+| **Concurrent `B = 16 x 64K` (972K prompt, 512 gen/req = 8,192 gen)** | 2 waves (8+8), 842.5 tok/s pure agg decode, 33.55 s E2E wall, 16/16 passkeys | **1 single wave (all 16)**, **908.3 tok/s pure agg decode**, 40.70 s E2E wall, **16/16 passkeys** | **1.08x pure decode**, **-8.06 GiB VRAM** |
+| **Concurrent `B = 12 x 128K` (1.46M prompt, 512 gen/req = 6,144 gen)** | 3 waves (4+4+4), 515.1 tok/s pure agg decode, 49.25 s E2E wall, 12/12 passkeys | **1 single wave (all 12)**, **759.9 tok/s pure agg decode**, 56.08 s E2E wall, **12/12 passkeys** | **1.48x pure decode**, **-8.05 GiB VRAM** |
+| **Post-batch idle leak invariant** | `post_idle_alive = true` | **`post_idle_alive = true`** (**30/30** exact passkeys) | Zero leaks |
+
+- **Tradeoff note:** Warm chunked prefill adds ~22-25% PCIe reconstruction overhead (64K: ~1.8-2.2 s vs 1.4-1.8 s stock; 128K: ~4.0 s vs 3.1-3.3 s stock), so on short 512-token bursts E2E wall time is 14-21% longer than stock even though BasinKV's pure concurrent decode phase is already 1.08x-1.48x faster by avoiding stock's 2-wave and 3-wave serialization. Longer decode generations or higher `--max-running-requests` convert the pure-decode win directly into an E2E wall-time win.

@@ -1648,38 +1648,18 @@ def test_sglang_swa_tiled_prefill_exact_parity() -> None:
 
 def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
     """Verify every `edit(rel, old, new, count)` anchor in `apply_wiring.py` matches
-    the fetched SGLang `a3f0bff5` reference files in `/tmp/sglang_*.py` with exact count."""
-    ref_map = {
-        "arg_groups/hisparse_hook.py": Path("/tmp/sglang_hisparse_hook.py"),
-        "arg_groups/overrides.py": Path("/tmp/sglang_overrides.py"),
-        "layers/attention/attention_registry.py": Path("/tmp/sglang_attention_registry.py"),
-        "mem_cache/kv_cache_configurator.py": Path("/tmp/sglang_kv_cache_configurator.py"),
-        "mem_cache/allocation.py": Path("/tmp/sglang_allocation.py"),
-        "model_executor/model_runner.py": Path("/tmp/sglang_model_runner.py"),
-        "model_executor/runner/decode_cuda_graph_runner.py": Path("/tmp/sglang_decode_cuda_graph_runner.py"),
-        "speculative/eagle_worker_common.py": Path("/tmp/sglang_eagle_worker_common.py"),
-        "speculative/eagle_worker_v2.py": Path("/tmp/sglang_eagle_worker_v2.py"),
-        "speculative/eagle_info.py": Path("/tmp/sglang_eagle_info.py"),
-        "speculative/spec_utils.py": Path("/tmp/sglang_spec_utils.py"),
-        "managers/schedule_batch.py": Path("/tmp/sglang_schedule_batch.py"),
-        "models/inkling_common/attn.py": Path("/tmp/sglang-ref/attn.py"),
-        "arg_groups/model_hook.py": Path("/tmp/sglang-ref/model_hook.py"),
-    }
-    available = {rel: src for rel, src in ref_map.items() if src.is_file()}
-    if not available:
-        pytest.skip("Reference /tmp/sglang_*.py files not present on this machine")
+    the pinned SGLang `v1.0.0` checkout in `/tmp/sglang-v1` with exact count."""
+    import subprocess
 
-    sg_root = tmp_path / "python/sglang/srt"
-    for rel, src in available.items():
-        dst = sg_root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+    sglang_repo = Path("/tmp/sglang-v1")
+    if not (sglang_repo / ".git").exists():
+        pytest.skip("Reference SGLang v1.0.0 checkout /tmp/sglang-v1 not present on this machine")
 
     wiring_path = ROOT / "integrations/sglang/apply_wiring.py"
     tree = ast.parse(wiring_path.read_text(), filename=str(wiring_path))
 
-    # Extract all `edit(rel, old, new[, count])` calls (including guarded blocks like Inkling)
-    checked = 0
+    # Collect all target files edited by apply_wiring.py
+    edit_ops = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -1694,8 +1674,20 @@ def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
         for kw in node.keywords:
             if kw.arg == "count":
                 expected_count = ast.literal_eval(kw.value)
-        if rel not in available:
-            continue
+        edit_ops.append((rel, old, new, expected_count))
+
+    available = sorted({rel for rel, _, _, _ in edit_ops})
+    sg_root = tmp_path / "python/sglang/srt"
+    for rel in available:
+        raw = subprocess.check_output(
+            ["git", "-C", str(sglang_repo), "show", f"HEAD:python/sglang/srt/{rel}"],
+        )
+        dst = sg_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw)
+
+    checked = 0
+    for rel, old, new, expected_count in edit_ops:
         target_file = sg_root / rel
         text = target_file.read_text()
         found = text.count(old)
@@ -1705,14 +1697,52 @@ def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
         target_file.write_text(text.replace(old, new))
         checked += 1
 
-    # Verify every patched SGLang file compiles cleanly as Python
+    # Verify every patched SGLang file compiles cleanly and introduces zero new undefined names
+    import builtins
+
+    def _undefined_names(source: str) -> set[str]:
+        mod = ast.parse(source)
+        defined = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__"}
+        for n in ast.walk(mod):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined.add(n.name)
+                for a in n.args.args + n.args.posonlyargs + n.args.kwonlyargs:
+                    defined.add(a.arg)
+                if n.args.vararg:
+                    defined.add(n.args.vararg.arg)
+                if n.args.kwarg:
+                    defined.add(n.args.kwarg.arg)
+            elif isinstance(n, ast.ClassDef):
+                defined.add(n.name)
+            elif isinstance(n, ast.Import):
+                for al in n.names:
+                    defined.add(al.asname or al.name.split(".")[0])
+            elif isinstance(n, ast.ImportFrom):
+                for al in n.names:
+                    defined.add(al.asname or al.name)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                defined.add(n.id)
+            elif isinstance(n, ast.ExceptHandler) and n.name:
+                defined.add(n.name)
+            elif isinstance(n, ast.comprehension):
+                for t in ast.walk(n.target):
+                    if isinstance(t, ast.Name):
+                        defined.add(t.id)
+        return {
+            n.id
+            for n in ast.walk(mod)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in defined
+        }
+
     for rel in available:
-        target_file = sg_root / rel
-        compile(target_file.read_text(), str(target_file), "exec")
-    assert checked >= 22, f"Expected >=22 verified SGLang anchors, checked {checked}"
-    for rel in available:
+        orig_src = subprocess.check_output(
+            ["git", "-C", str(sglang_repo), "show", f"HEAD:python/sglang/srt/{rel}"],
+        ).decode()
         patched_src = (sg_root / rel).read_text()
         compile(patched_src, str(sg_root / rel), "exec")
+        new_undef = _undefined_names(patched_src) - _undefined_names(orig_src)
+        assert not new_undef, f"Patched {rel} introduced undefined names: {sorted(new_undef)}"
+    assert checked >= 50, f"Expected >=50 verified SGLang v1.0.0 anchors, checked {checked}"
 
 
 # ===========================================================================

@@ -81,7 +81,7 @@ Install editable SGLang before running `apply_wiring.py`:
 ```bash
 pip install -e .
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
-git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+git -C /tmp/sglang checkout 168f85b3a1d85935da845cef2dd7fdd777329db1   # SGLang v1.0.0 (or branch `qwen4` / `lmsysorg/sglang:qwen4` for Qwen4-35B-A3B)
 pip install -e /tmp/sglang/python
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
 ```
@@ -136,6 +136,8 @@ Add these keys to `--oasiskv-config`:
 ```
 
 **4. SWA hybrids (Gemma 2/3/4, gpt-oss, Gemma 4 E4B Shared-KV):** use the quality profile with `"transfer_cap_c": 8`. Live checks used `W = 2,048`, `C = 8`, and `streaming_prefill = true`. Paged `SWAKVPool` hybrids support `"cache_mode": "ram" | "nvme" | "mixed"` (`OKVP1` co-saves the bounded lossless SWA window alongside compressed full-attention KV for prefix caching and session spill/restore); per-request SWA rings (`swa_req_ring=True`) and Inkling 2 (`rel_extent > 0`) still require `"cache_mode": "off"` and raise at init if enabled.
+
+**5. Native QSA hybrids (`Qwen4-35B-A3B-FP8` on `lmsysorg/sglang:qwen4` / SGLang `qwen4` PR `#55182`):** keep SGLang's default attention backend (`fa3` / `QwenSparseAttnBackend`) and `--page-size 64`, and pass `--enable-oasiskv --disable-radix-cache --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8"}'`. `pcie_quant` supports `"int8"` (default) and `"none"` (lossless BF16/FP16); `wht_int4`, prefix caching (`cache_mode != "off"`), MTP/speculative decoding, PD disaggregation, hierarchical cache, and CP/DCP are rejected cleanly at startup on QSA today. On 1x H100-80GB with `--no-ple-offload-embedding --qsa-indexer-dtype fp8_e4m3 --max-running-requests 16`, this expands KV capacity 3.91x (2,098,176 vs 537,216 tokens) while cutting peak VRAM by 8.05 GiB (65.19 vs 73.24 GiB) and raising pure concurrent decode throughput by 1.48x at `B = 12 x 128K` (759.9 vs 515.1 tok/s).
 
 ### C. vLLM V1 (Zero-Fork Prefix Cache Offload Plugin)
 

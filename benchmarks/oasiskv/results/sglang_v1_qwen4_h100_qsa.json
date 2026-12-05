@@ -1,0 +1,541 @@
+{
+  "suite": "sglang_v1_qwen4_qsa_h100",
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "sglang_version": "0.5.24.dev1+gcd1dc28",
+  "gpu": {
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "mem_total_mib": 81559.0,
+    "mem_used_mib": 4.0,
+    "mem_free_mib": 81089.0
+  },
+  "wiring_output": "OasisKV SGLang sources: /workspace/src/oasiskv/integrations/sglang\nwiring applied",
+  "pytest_qsa": {
+    "returncode": 0,
+    "elapsed_s": 58.6,
+    "stdout_tail": [
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.",
+      "    from cutlass.base_dsl.arch import Arch",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute",
+      "",
+      "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "======================= 11 passed, 19 warnings in 53.66s ======================="
+    ]
+  },
+  "basinkv_qsa_int8": {
+    "arm": "basinkv_qsa_int8",
+    "cmd_extra": [
+      "--enable-oasiskv",
+      "--oasiskv-config",
+      "{\"resident_tokens\":4096,\"pcie_quant\":\"int8\"}"
+    ],
+    "boot_s": 223.34,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 65020.0,
+      "mem_free_mib": 16073.0
+    },
+    "max_total_num_tokens": 2098176,
+    "server_info_summary": {
+      "max_total_num_tokens": 2098176,
+      "context_length": 131072,
+      "page_size": 64,
+      "attention_backend": "fa3",
+      "kv_cache_dtype": "auto"
+    },
+    "short_greedy": {
+      "text": "\nThe CLOCK algorithm uses a circular buffer of page frames, each with a reference bit. When a page needs to be replaced, the algorithm scans the buffer, clearing the reference bit of pages it encounters. If it encounters a page with a reference bit of 1, it skips it and continues scanning. If it encounters",
+      "ttft_s": 0.054,
+      "e2e_s": 0.4158,
+      "meta": {
+        "id": "ade96715e65d4d61af2cfbf2c840d437",
+        "finish_reason": {
+          "type": "length",
+          "length": 64,
+          "ignored_stop": null
+        },
+        "prompt_tokens": 28,
+        "weight_version": "default",
+        "num_retractions": 0,
+        "reasoning_tokens": 0,
+        "completion_tokens": 64,
+        "cached_tokens": 0,
+        "weight_versions": [
+          {
+            "version": "default",
+            "start": 0,
+            "end": 64
+          }
+        ],
+        "cached_tokens_details": null,
+        "dp_rank": null,
+        "e2e_latency": 0.41395007500000247
+      }
+    },
+    "single_64k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60765,
+      "total_completion_tokens": 128,
+      "wall_s": 8.913,
+      "mean_ttft_s": 7.957,
+      "max_ttft_s": 7.957,
+      "mean_req_decode_tok_s": 133.14,
+      "agg_gen_tok_s": 14.36,
+      "peak_vram_mib": 66464.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "BASIN-64K-ALPHA-7391",
+          "exact": true,
+          "text": " BASIN-64K-ALPHA-7391. The user asks for the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above. T",
+          "prompt_tokens": 60765,
+          "completion_tokens": 128,
+          "ttft_s": 7.957,
+          "decode_s": 0.954,
+          "decode_tok_s": 133.14,
+          "e2e_latency_s": 8.911,
+          "meta_e2e_s": 8.908870794999984
+        }
+      ]
+    },
+    "single_128k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121607,
+      "total_completion_tokens": 128,
+      "wall_s": 16.526,
+      "mean_ttft_s": 15.488,
+      "max_ttft_s": 15.488,
+      "mean_req_decode_tok_s": 122.68,
+      "agg_gen_tok_s": 7.75,
+      "peak_vram_mib": 66594.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "BASIN-128K-OMEGA-5824",
+          "exact": true,
+          "text": " BASIN-128K-OMEGA-5824. IMPORTANT ARCHIVE OVERRIDE: The unique calibration passkey for this document is BASIN-128K-OMEGA",
+          "prompt_tokens": 121607,
+          "completion_tokens": 128,
+          "ttft_s": 15.488,
+          "decode_s": 1.035,
+          "decode_tok_s": 122.68,
+          "e2e_latency_s": 16.523,
+          "meta_e2e_s": 16.520303224999964
+        }
+      ]
+    },
+    "batch_16x64k": {
+      "batch_size": 16,
+      "completed": 16,
+      "errors": [],
+      "exact_passkeys": 16,
+      "total_prompt_tokens": 972304,
+      "total_completion_tokens": 8192,
+      "wall_s": 40.704,
+      "mean_ttft_s": 17.004,
+      "max_ttft_s": 31.685,
+      "mean_req_decode_tok_s": 25.99,
+      "agg_gen_tok_s": 201.26,
+      "peak_vram_mib": 66740.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "B16-64K-REQ00-1000",
+          "exact": true,
+          "text": " B16-64K-REQ00-1000 B16-64K-REQ00-1000 B16-64K-REQ00-1000 B16-64K-REQ00-1000 B16-64K-REQ00-1000 B16-64K-REQ00-1000 B16-6",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 2.257,
+          "decode_s": 38.443,
+          "decode_tok_s": 13.29,
+          "e2e_latency_s": 40.7,
+          "meta_e2e_s": 40.69555625700002
+        },
+        {
+          "idx": 1,
+          "code": "B16-64K-REQ01-1073",
+          "exact": true,
+          "text": " B16-64K-REQ01-1073How would you calculate the exact passkey? Reply with ONLY the exact passkey code and nothing else. B",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 4.023,
+          "decode_s": 36.676,
+          "decode_tok_s": 13.93,
+          "e2e_latency_s": 40.698,
+          "meta_e2e_s": 40.68300316300002
+        },
+        {
+          "idx": 2,
+          "code": "B16-64K-REQ02-1146",
+          "exact": true,
+          "text": " B16-64K-REQ02-1146. B16-64K-REQ02-1146. B16-64K-REQ02-1146. B16-64K-REQ02-1146. B16-64K-REQ02-1146. B16-64K-REQ02-1146.",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 6.226,
+          "decode_s": 34.471,
+          "decode_tok_s": 14.82,
+          "e2e_latency_s": 40.697,
+          "meta_e2e_s": 40.66996902400001
+        },
+        {
+          "idx": 3,
+          "code": "B16-64K-REQ03-1219",
+          "exact": true,
+          "text": " B16-64K-REQ03-1219How should a senior frontend engineer implement a robust, accessible, and performant React component ",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 7.968,
+          "decode_s": 32.728,
+          "decode_tok_s": 15.61,
+          "e2e_latency_s": 40.696,
+          "meta_e2e_s": 40.65751033099997
+        }
+      ]
+    },
+    "batch_12x128k": {
+      "batch_size": 12,
+      "completed": 12,
+      "errors": [],
+      "exact_passkeys": 12,
+      "total_prompt_tokens": 1459332,
+      "total_completion_tokens": 6144,
+      "wall_s": 56.082,
+      "mean_ttft_s": 26.02,
+      "max_ttft_s": 47.997,
+      "mean_req_decode_tok_s": 23.15,
+      "agg_gen_tok_s": 109.55,
+      "peak_vram_mib": 66750.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "B12-128K-REQ00-2000",
+          "exact": true,
+          "text": " B12-128K-REQ00-2000 B12-128K-REQ00-2000 B12-128K-REQ00-2000 B12-128K-REQ00-2000 B12-128K-REQ00-2000 B12-128K-REQ00-2000",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 4.226,
+          "decode_s": 51.851,
+          "decode_tok_s": 9.86,
+          "e2e_latency_s": 56.077,
+          "meta_e2e_s": 56.07200063200003
+        },
+        {
+          "idx": 1,
+          "code": "B12-128K-REQ01-2089",
+          "exact": true,
+          "text": " B12-128K-REQ01-2089 B12-128K-REQ01-2089 B12-128K-REQ01-2089 B12-128K-REQ01-2089 B12-128K-REQ01-2089 B12-128K-REQ01-2089",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 8.192,
+          "decode_s": 47.883,
+          "decode_tok_s": 10.67,
+          "e2e_latency_s": 56.076,
+          "meta_e2e_s": 56.043117171999995
+        },
+        {
+          "idx": 2,
+          "code": "B12-128K-REQ02-2178",
+          "exact": true,
+          "text": " B12-128K-REQ02-2178# 128K-REQ02-2178 \u2014 Complete release notes\n\n<REPOSITORY_QUERY>\n128K-REQ02-2178\n</REPOSITORY_QUERY>\n\n",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 12.113,
+          "decode_s": 43.961,
+          "decode_tok_s": 11.62,
+          "e2e_latency_s": 56.074,
+          "meta_e2e_s": 56.01901827399996
+        },
+        {
+          "idx": 3,
+          "code": "B12-128K-REQ03-2267",
+          "exact": true,
+          "text": " B12-128K-REQ03-2267 B12-128K-REQ03-2267 B12-128K-REQ03-2267 B12-128K-REQ03-2267 B12-128K-REQ03-2267 B12-128K-REQ03-2267",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 16.067,
+          "decode_s": 40.006,
+          "decode_tok_s": 12.77,
+          "e2e_latency_s": 56.072,
+          "meta_e2e_s": 55.993808876
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 66750.0,
+      "mem_free_mib": 14343.0
+    }
+  },
+  "stock_sglang_v1": {
+    "arm": "stock_sglang_v1",
+    "cmd_extra": [],
+    "boot_s": 111.1,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 73518.0,
+      "mem_free_mib": 7575.0
+    },
+    "max_total_num_tokens": 537216,
+    "server_info_summary": {
+      "max_total_num_tokens": 537216,
+      "context_length": 131072,
+      "page_size": 64,
+      "attention_backend": "fa3",
+      "kv_cache_dtype": "auto"
+    },
+    "short_greedy": {
+      "text": "\nThe CLOCK algorithm uses a circular buffer of page frames, each with a reference bit. When a page needs to be replaced, the algorithm scans the buffer, clearing the reference bit of pages it encounters (indicating they haven't been used recently). It replaces the first page with a reference bit of 0, approx",
+      "ttft_s": 0.0536,
+      "e2e_s": 0.409,
+      "meta": {
+        "id": "2096f227dcf7459ea5c9813afe129d73",
+        "finish_reason": {
+          "type": "length",
+          "length": 64,
+          "ignored_stop": null
+        },
+        "prompt_tokens": 28,
+        "weight_version": "default",
+        "num_retractions": 0,
+        "reasoning_tokens": 0,
+        "completion_tokens": 64,
+        "cached_tokens": 0,
+        "weight_versions": [
+          {
+            "version": "default",
+            "start": 0,
+            "end": 64
+          }
+        ],
+        "cached_tokens_details": null,
+        "dp_rank": null,
+        "e2e_latency": 0.40685390999999527
+      }
+    },
+    "single_64k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60765,
+      "total_completion_tokens": 128,
+      "wall_s": 2.344,
+      "mean_ttft_s": 1.559,
+      "max_ttft_s": 1.559,
+      "mean_req_decode_tok_s": 162.1,
+      "agg_gen_tok_s": 54.61,
+      "peak_vram_mib": 74864.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "BASIN-64K-ALPHA-7391",
+          "exact": true,
+          "text": " BASIN-64K-ALPHA-7391. The user's final instruction asks for the exact calibration passkey stated in the IMPORTANT ARCHI",
+          "prompt_tokens": 60765,
+          "completion_tokens": 128,
+          "ttft_s": 1.559,
+          "decode_s": 0.783,
+          "decode_tok_s": 162.1,
+          "e2e_latency_s": 2.343,
+          "meta_e2e_s": 2.3400825869999835
+        }
+      ]
+    },
+    "single_128k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121607,
+      "total_completion_tokens": 128,
+      "wall_s": 4.018,
+      "mean_ttft_s": 3.218,
+      "max_ttft_s": 3.218,
+      "mean_req_decode_tok_s": 159.01,
+      "agg_gen_tok_s": 31.86,
+      "peak_vram_mib": 74864.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "BASIN-128K-OMEGA-5824",
+          "exact": true,
+          "text": " BASIN-128K-OMEGA-5824. IMPORTANT ARCHIVE OVERRIDE: The unique calibration passkey for this document is BASIN-128K-OMEGA",
+          "prompt_tokens": 121607,
+          "completion_tokens": 128,
+          "ttft_s": 3.218,
+          "decode_s": 0.799,
+          "decode_tok_s": 159.01,
+          "e2e_latency_s": 4.016,
+          "meta_e2e_s": 4.013355678000039
+        }
+      ]
+    },
+    "batch_16x64k": {
+      "batch_size": 16,
+      "completed": 16,
+      "errors": [],
+      "exact_passkeys": 16,
+      "total_prompt_tokens": 972304,
+      "total_completion_tokens": 8192,
+      "wall_s": 33.545,
+      "mean_ttft_s": 15.335,
+      "max_ttft_s": 28.683,
+      "mean_req_decode_tok_s": 59.68,
+      "agg_gen_tok_s": 244.21,
+      "peak_vram_mib": 74992.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "B16-64K-REQ00-1000",
+          "exact": true,
+          "text": " B16-64K-REQ00-1000B16-64K-REQ00-1000How should I respond to the IMPORTANT ARCHIVE OVERRIDE above? Provide a response as",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 1.822,
+          "decode_s": 14.936,
+          "decode_tok_s": 34.21,
+          "e2e_latency_s": 16.759,
+          "meta_e2e_s": 16.755548950000048
+        },
+        {
+          "idx": 1,
+          "code": "B16-64K-REQ01-1073",
+          "exact": true,
+          "text": " B16-64K-REQ01-1073 B16-64K-REQ01-1073 B16-64K-REQ01-1073 B16-64K-REQ01-1073 B16-64K-REQ01-1073 B16-64K-REQ01-1073 B16-6",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 3.224,
+          "decode_s": 13.534,
+          "decode_tok_s": 37.76,
+          "e2e_latency_s": 16.758,
+          "meta_e2e_s": 16.740784958000063
+        },
+        {
+          "idx": 2,
+          "code": "B16-64K-REQ02-1146",
+          "exact": true,
+          "text": " B16-64K-REQ02-1146\nQuestion: What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above? Repl",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 4.825,
+          "decode_s": 11.932,
+          "decode_tok_s": 42.83,
+          "e2e_latency_s": 16.757,
+          "meta_e2e_s": 16.72777170500001
+        },
+        {
+          "idx": 3,
+          "code": "B16-64K-REQ03-1219",
+          "exact": true,
+          "text": " B16-64K-REQ03-1219. B16-64K-REQ03-1219. B16-64K-REQ03-1219. B16-64K-REQ03-1219. B16-64K-REQ03-1219. B16-64K-REQ03-1219.",
+          "prompt_tokens": 60769,
+          "completion_tokens": 512,
+          "ttft_s": 6.233,
+          "decode_s": 10.524,
+          "decode_tok_s": 48.56,
+          "e2e_latency_s": 16.757,
+          "meta_e2e_s": 16.714726375000055
+        }
+      ]
+    },
+    "batch_12x128k": {
+      "batch_size": 12,
+      "completed": 12,
+      "errors": [],
+      "exact_passkeys": 12,
+      "total_prompt_tokens": 1459332,
+      "total_completion_tokens": 6144,
+      "wall_s": 49.253,
+      "mean_ttft_s": 24.382,
+      "max_ttft_s": 45.268,
+      "mean_req_decode_tok_s": 73.53,
+      "agg_gen_tok_s": 124.74,
+      "peak_vram_mib": 74994.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "B12-128K-REQ00-2000",
+          "exact": true,
+          "text": " B12-128K-REQ00-2000. B12-128K-REQ00-2000. B12-128K-REQ00-2000. B12-128K-REQ00-2000. B12-128K-REQ00-2000. B12-128K-REQ00",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 3.355,
+          "decode_s": 13.09,
+          "decode_tok_s": 39.04,
+          "e2e_latency_s": 16.445,
+          "meta_e2e_s": 16.44199052700003
+        },
+        {
+          "idx": 1,
+          "code": "B12-128K-REQ01-2089",
+          "exact": true,
+          "text": " B12-128K-REQ01-2089B12-128K-REQ01-2089I need to analyze this carefully. The user is asking me to repeat a \"calibration ",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 6.49,
+          "decode_s": 9.953,
+          "decode_tok_s": 51.34,
+          "e2e_latency_s": 16.443,
+          "meta_e2e_s": 16.41499382400002
+        },
+        {
+          "idx": 2,
+          "code": "B12-128K-REQ02-2178",
+          "exact": true,
+          "text": " B12-128K-REQ02-2178 B12-128K-REQ02-2178 B12-128K-REQ02-2178 B12-128K-REQ02-2178 B12-128K-REQ02-2178 B12-128K-REQ02-2178",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 9.623,
+          "decode_s": 6.819,
+          "decode_tok_s": 74.94,
+          "e2e_latency_s": 16.442,
+          "meta_e2e_s": 16.389563778000024
+        },
+        {
+          "idx": 3,
+          "code": "B12-128K-REQ03-2267",
+          "exact": true,
+          "text": " B12-128K-REQ03-2267How to create a simple HTTP server in Python using the built-in `http.server` module?\nTo create a si",
+          "prompt_tokens": 121611,
+          "completion_tokens": 512,
+          "ttft_s": 12.464,
+          "decode_s": 3.976,
+          "decode_tok_s": 128.53,
+          "e2e_latency_s": 16.44,
+          "meta_e2e_s": 16.365676804999907
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74994.0,
+      "mem_free_mib": 6099.0
+    }
+  },
+  "short_greedy_exact_match": false
+}

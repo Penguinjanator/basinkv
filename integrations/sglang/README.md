@@ -1,6 +1,6 @@
 # BasinKV for SGLang
 
-Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching and session spill/restore (including paged `SWAKVPool` SWA hybrids; `swa_req_ring=True` and Inkling 2 `rel_extent > 0` require `cache_mode = "off"`).
+Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned tag `v1.0.0` `168f85b3a1d85935da845cef2dd7fdd777329db1`, plus the official `qwen4` PR `#55182` branch `b69214f35e86050e9e7663fefb0836c2b630b323` / `lmsysorg/sglang:qwen4` for public `Qwen/Qwen4-35B-A3B` checkpoints), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, Native QSA-guided `Qwen4-35B-A3B` sparse KV offload (`OasisQSAFullKVPool` + `OasisQSAAttnBackend`), SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching and session spill/restore (including paged `SWAKVPool` SWA hybrids; `swa_req_ring=True`, Inkling 2 `rel_extent > 0`, and Native QSA currently require `cache_mode = "off"`).
 
 For v0.1 compatibility, server flags and Python modules retain the `oasiskv` namespace.
 
@@ -13,14 +13,18 @@ For v0.1 compatibility, server flags and Python modules retain the `oasiskv` nam
 
 ## 1. Install & Apply Wiring
 
-Use [`apply_wiring.py`](apply_wiring.py) to copy the four SGLang runtime modules into your checkout and apply exact-anchor hook edits (fails loudly if upstream drifts):
+Use [`apply_wiring.py`](apply_wiring.py) to copy the five SGLang runtime modules into your checkout and apply exact-anchor hook edits (fails loudly if upstream drifts):
 
 ```bash
 pip install -e .
 
+# Standard models (SGLang v1.0.0)
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
-git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+git -C /tmp/sglang checkout 168f85b3a1d85935da845cef2dd7fdd777329db1
 pip install -e /tmp/sglang/python
+
+# Or for public Qwen/Qwen4-35B-A3B checkpoints (model_type=qwen4_moe):
+# use Docker image `lmsysorg/sglang:qwen4` or checkout SGLang branch `qwen4` (PR #55182)
 
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
 ```
@@ -84,6 +88,23 @@ python3 -m sglang.launch_server \
 
 The same config works for `google/gemma-4-E4B-it` (Shared-KV tail layers are deduplicated automatically), Gemma 3, and `openai/gpt-oss-20b`. For Inkling 2 Mini, `local_blocks` is raised automatically to cover the relative-bias extent; the pinned SGLang commit registers only `InklingForConditionalGeneration`, so `inkling2_loop` checkpoints wait on upstream.
 
+### Native QSA-Guided Offload (`Qwen4-35B-A3B` / `Qwen4-35B-A3B-FP8`)
+
+For Qwen4 models with a native compressed QSA indexer (`QSATokenToKVPool`), BasinKV attaches automatically when you pass `--enable-oasiskv --disable-radix-cache` without changing `--attention-backend` (keep SGLang's default `fa3` / `QwenSparseAttnBackend` and `--page-size 64`). BasinKV preserves the model's exact learned QSA indexer on GPU (`--qsa-indexer-dtype fp8_e4m3`, 320 B/tok) while offloading full KV to pinned host INT8 (`pcie_quant: "int8"`, 10.4 KB/tok) or lossless BF16/FP16 (`pcie_quant: "none"`) behind a bounded GPU CLOCK working set (`resident_tokens: 4096` = 80 MiB/req across 10 QSA layers). `wht_int4` is rejected on QSA due to Qwen4's unnormalized V outliers; `cache_mode`, MTP/speculative decoding, PD disaggregation, hierarchical cache, and CP/DCP are rejected cleanly at startup on QSA today.
+
+```bash
+# Inside `lmsysorg/sglang:qwen4` (or SGLang branch `qwen4` / PR #55182) after `apply_wiring.py`:
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen4-35B-A3B-FP8 --context-length 131072 --max-running-requests 16 \
+  --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding \
+  --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer \
+  --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 \
+  --mem-fraction-static 0.85 --trust-remote-code \
+  --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8"}'
+```
+
+On 1x H100-80GB, this expands KV capacity 3.91x (2,098,176 vs 537,216 tokens) while using 8.05 GiB less VRAM (65.19 GiB vs 73.24 GiB peak), delivers 1.48x higher pure concurrent decode throughput at `B = 12 x 128K` (759.9 vs 515.1 tok/s across 1.46M active tokens in 1 wave vs 3 stock waves) and 1.08x at `B = 16 x 64K` (908.3 vs 842.5 tok/s), and passes 30/30 exact passkeys.
+
 ---
 
 ## 3. `--oasiskv-config` Key Reference
@@ -112,8 +133,9 @@ Unknown keys are rejected at startup. Defaults come from `src/oasiskv/config.py`
 
 | File | Role |
 |---|---|
-| [`apply_wiring.py`](apply_wiring.py) | Exact-anchor installer that copies the 4 runtime modules (from `src/oasiskv/integrations/sglang/`) into an SGLang checkout and patches upstream hooks. |
+| [`apply_wiring.py`](apply_wiring.py) | Exact-anchor installer that copies the 5 runtime modules (from `src/oasiskv/integrations/sglang/`) into an SGLang checkout (`v1.0.0` or `qwen4` branch) and patches upstream hooks. |
 | [`oasiskv_memory_pool.py`](../../src/oasiskv/integrations/sglang/oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, and `OKVP1` snapshot/spill support. |
+| [`oasiskv_qsa.py`](../../src/oasiskv/integrations/sglang/oasiskv_qsa.py) | Native QSA-guided sparse KV offload for `Qwen4-35B-A3B`: `OasisQSAFullKVPool`, `OasisQSAPagedAllocator`, `OasisQSAAttnBackend`, and CUDA-graph-safe GPU CLOCK + pinned host UVA slabs (`src/oasiskv/qsa_sglang_cuda.py`). |
 | [`oasiskv_draft_ring.py`](../../src/oasiskv/integrations/sglang/oasiskv_draft_ring.py) | Static O(R x W_draft) ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP speculative decoding. |
 | [`oasiskv_coordinator.py`](../../src/oasiskv/integrations/sglang/oasiskv_coordinator.py) | Prefill staging admission, block-boundary tail rotation, async `bg_stream` lookahead prefetch, speculative commit, and warmup restore. |
 | [`oasiskv_backend.py`](../../src/oasiskv/integrations/sglang/oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, graph-safe SWA delegation, Gemma 4 `scaling = 1.0` & `D = 512`, `logit_cap`, `sinks`, Inkling 2 `rel_bias`, and streaming/sparse prefill). |

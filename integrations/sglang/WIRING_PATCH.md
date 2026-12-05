@@ -1,13 +1,13 @@
 # BasinKV (`oasiskv`) SGLang Wiring Reference
 
-**Target:** `sgl-project/sglang` @ `a3f0bff5babfe18d3862e134449cd8fd11fcb84a` (main, 2026-11-25 10:28 PT, "[Fix] kernel_plugins: ... (#53150)").
-**Design base:** Merged HiSparse path (PR #20343), extended from MLA/DSA to GQA/MHA, hybrid GDN/Mamba + full-attention, SWA, and Shared-KV models.
-**Installer:** [`apply_wiring.py`](apply_wiring.py) (`python3 integrations/sglang/apply_wiring.py <sglang-checkout> integrations/sglang`). It copies the four runtime modules from `src/oasiskv/integrations/sglang/` into the SGLang checkout (the optional second argument may name that directory; the legacy `integrations/sglang` argument is redirected there, because the files next to the script are repo-only import shims), applies exact-anchor hook edits, and fails loudly if upstream drifts. This document describes what that script does; when the two disagree, the script is authoritative and this file should be updated.
+**Target:** `sgl-project/sglang` tag `v1.0.0` (`168f85b3a1d85935da845cef2dd7fdd777329db1`) and the official `qwen4` day-0 branch (`b69214f35e86050e9e7663fefb0836c2b630b323`, PR `#55182` / `lmsysorg/sglang:qwen4` for public `Qwen/Qwen4-35B-A3B` `model_type=qwen4_moe` checkpoints).
+**Design base:** Merged HiSparse path (PR #20343), extended from MLA/DSA to GQA/MHA, hybrid GDN/Mamba + full-attention, Native QSA (`Qwen4-35B-A3B`), SWA, and Shared-KV models.
+**Installer:** [`apply_wiring.py`](apply_wiring.py) (`python3 integrations/sglang/apply_wiring.py <sglang-checkout> integrations/sglang`). It copies the five runtime modules from `src/oasiskv/integrations/sglang/` into the SGLang checkout (the optional second argument may name that directory; the legacy `integrations/sglang` argument is redirected there, because the files next to the script are repo-only import shims), applies exact-anchor hook edits, and fails loudly if upstream drifts. This document describes what that script does; when the two disagree, the script is authoritative and this file should be updated.
 
 For launch presets, the `--oasiskv-config` key reference, and user-facing setup, see [`README.md`](README.md), [`../README.md`](../README.md), and [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md).
 
 ```bash
-cd sglang && git checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+cd sglang && git checkout 168f85b3a1d85935da845cef2dd7fdd777329db1   # or branch `qwen4` (PR #55182) for Qwen4-35B-A3B
 pip install -e ./python
 python3 /path/to/basinkv/integrations/sglang/apply_wiring.py . /path/to/basinkv/integrations/sglang
 pip install -e /path/to/basinkv          # provides the `oasiskv` package the new files import
@@ -35,6 +35,7 @@ Modern SGLang splits server arguments, KV pool construction, CUDA graph replay, 
 | In-tree path (`python/sglang/srt/`) | Source | Role |
 |---|---|---|
 | `mem_cache/oasiskv_memory_pool.py` | [`oasiskv_memory_pool.py`](../../src/oasiskv/integrations/sglang/oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, Shared-KV `layer_kv_source` aliasing, `OKVP1` prefix/session cache hooks |
+| `mem_cache/oasiskv_qsa.py` | [`oasiskv_qsa.py`](../../src/oasiskv/integrations/sglang/oasiskv_qsa.py) | Native QSA-guided offload (`OasisQSAFullKVPool`, `OasisQSAPagedAllocator`, `OasisQSAAttnBackend`) backed by `src/oasiskv/qsa_sglang_cuda.py` (GPU CLOCK + pinned host INT8/BF16 UVA slabs, 1-layer chunked-prefill UVA scratch, CUDA-graph-safe decode) |
 | `mem_cache/oasiskv_draft_ring.py` | [`oasiskv_draft_ring.py`](../../src/oasiskv/integrations/sglang/oasiskv_draft_ring.py) | Static ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP (`draft_ring_window` / `draft_ring_sink`) |
 | `managers/oasiskv_coordinator.py` | [`oasiskv_coordinator.py`](../../src/oasiskv/integrations/sglang/oasiskv_coordinator.py) | Prefill staging, tail rotation, `bg_stream` lookahead prefetch, release, spec commit, warmup reset, and `OKVP1` save/restore |
 | `layers/attention/oasiskv_backend.py` | [`oasiskv_backend.py`](../../src/oasiskv/integrations/sglang/oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, SWA delegation, `D = 512`, `logit_cap`, `sinks`, `rel_bias`, streaming/sparse prefill) |
@@ -91,7 +92,8 @@ Validated on CPU unit/parity suites and end-to-end on bare-metal A100-80GB and H
   - **H100-80GB (`Qwen3.8-27B-FP8`, `B = 16 x 64K`):** `470.4 tok/s` (`1.31x` stock FP8 KV), `130.3 s` batch wall time (`2.03x` faster than stock FP8 KV's `264.8 s`), `16/16` passkeys, `5/5` 64K RULER.
   - **H100-80GB cold block-sparse prefill (`240K`):** `33.38 s` vs `43.88 s` dense streaming TTFT (`-10.50 s`) via fused Triton + 1-launch UVA gather, `40/40` RULER fields (64K to 240K).
   - **H100-80GB 6-arm logit ablation (199K + 4-token `NEXTN` MTP):** established `int8` host KV + Quest `int8` (`alpha = 0.25`) as the recommended quality default matching BF16 runner-up margins.
-  - **A100-80GB SWA and Shared-KV hybrids (`Gemma 4 26B-A4B`, `Gemma 4 E4B`, `Gemma 3 27B`, `gpt-oss 20B`):** 100% exact short greedy parity and 28K passkeys on all four models (`W = 2,048`, `C = 8`, `streaming_prefill = true`), plus live `OKVP1` SWA prefix caching on `Gemma 4 E4B` (`nvme`: `204.22 MB`, `10.1x` warm hit, `6.9x-10.0x` cold restart reload; `mixed`: `9.0x` RAM hit) and `Gemma 4 26B-A4B` (`nvme`: `567.75 MB`, `5.6x-7.8x` cold restart reload, global + in-window SWA needles PASS, `0` warnings).
+  - **A100-80GB SWA and Shared-KV hybrids (`Gemma 4 26B-A4B`, `Gemma 4 E4B`, `Gemma 3 27B`, `gpt-oss 20B`):** 100% exact short greedy parity and 28K passkeys on all four models (`W = 2,048`, `C = 8`, `streaming_prefill = true`), plus live `OKVP1` SWA prefix caching on `Gemma 4 E4B` (`nvme`: 204.22 MB, 10.1x warm hit, 6.9x-10.0x cold restart reload; `mixed`: 9.0x RAM hit) and `Gemma 4 26B-A4B` (`nvme`: 567.75 MB, 5.6x-7.8x cold restart reload, global + in-window SWA needles PASS, 0 warnings).
+  - **H100-80GB Native QSA (`Qwen4-35B-A3B-FP8`, `lmsysorg/sglang:qwen4`, `--no-ple-offload-embedding --qsa-indexer-dtype fp8_e4m3`):** 11/11 CUDA/CUDAGraph/allocator unit tests pass (`tests/test_sglang_qsa.py`); 3.91x KV capacity expansion (2,098,176 vs 537,216 tokens) with 8.05 GiB less peak VRAM (65.19 GiB vs 73.24 GiB); 1.48x pure concurrent decode throughput at `B = 12 x 128K` (759.9 vs 515.1 tok/s across 1.46M active tokens in 1 wave vs 3 stock waves) and 1.08x at `B = 16 x 64K` (908.3 vs 842.5 tok/s); 30/30 exact passkeys and clean idle slot release (`benchmarks/oasiskv/results/sglang_v1_qwen4_h100_qsa.json`).
 
 ## Known Scope & Deliberate Tradeoffs
 

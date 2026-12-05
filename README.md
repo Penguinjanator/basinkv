@@ -24,7 +24,7 @@ Long-context serving hits a memory wall because the KV cache grows linearly with
 | Goal | Engine | How it attaches | Starting preset | Guide |
 |---|---|---|---|---|
 | **Local long context (64K to 256K+)** on 24 GB to 80 GB GPUs (`-np 1..256`) | `llama.cpp` | Pinned wiring patch (`15dd330d5`) | `--oasiskv-index quest --oasiskv-alpha 0.25 --oasiskv-kv-quant int8 --oasiskv-cap 8` | [`integrations/llamacpp/`](integrations/llamacpp/README.md) |
-| **Multi-user serving** at high concurrency, optional `NEXTN` MTP and cold sparse prefill | SGLang | Exact-anchor installer `apply_wiring.py` (`a3f0bff5`) | `"pcie_quant": "int8"`, `"index_quant": "int8"`, `"quest_alpha": 0.25`, `"transfer_cap_c": 16` | [`integrations/sglang/`](integrations/sglang/README.md) |
+| **Multi-user serving** at high concurrency, optional `NEXTN` MTP, Native QSA (`Qwen4-35B-A3B`), and cold sparse prefill | SGLang | Exact-anchor installer `apply_wiring.py` (`v1.0.0` + `qwen4` PR `#55182`) | `"pcie_quant": "int8"`, `"index_quant": "int8"`, `"quest_alpha": 0.25`, `"transfer_cap_c": 16` | [`integrations/sglang/`](integrations/sglang/README.md) |
 | **RAM/NVMe prefix caching** on unmodified `vllm serve` | vLLM V1 | Out-of-tree `KVConnectorBase_V1` plugin (Mode 1) | `"cache_mode": "mixed"`, `"pcie_quant": "int8"` | [`integrations/vllm/`](integrations/vllm/README.md) |
 
 Precision in one paragraph: **`int8` host KV with Quest `int8` (`alpha = 0.25`)** is the quality default for sparse decode. It matched uncompressed BF16 runner-up logit margins in our H100 ablation while halving host RAM and PCIe traffic. Switch to **`wht_int4` host KV with `SphereIndex` (`sphere_int4`, `beta = 0.10`)** when host RAM, NVMe, or GPU index VRAM is the bottleneck (`1.97x` smaller host KV, `3.82x` smaller GPU index). SGLang and vLLM also accept lossless BF16 (`"pcie_quant": "none"`). On pure full-attention models with 32+ layers (`Qwen3-8B`, Llama 3), raise the working set to `4096` tokens. Full tradeoffs: [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md#3-knobs-tradeoffs--tuning-matrix).
@@ -109,9 +109,18 @@ For the high-compression tier (tight host RAM or GPU index VRAM), replace `--oas
 ```bash
 pip install -e .
 git clone https://github.com/sgl-project/sglang.git /tmp/sglang
-git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+git -C /tmp/sglang checkout 168f85b3a1d85935da845cef2dd7fdd777329db1   # SGLang v1.0.0 (or branch `qwen4` / `lmsysorg/sglang:qwen4` for Qwen4-35B-A3B)
 pip install -e /tmp/sglang/python
 python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
+
+# Qwen4-35B-A3B-FP8 (Native QSA-guided offload on `lmsysorg/sglang:qwen4`, keeps default `fa3` + `--page-size 64`)
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen4-35B-A3B-FP8 --context-length 131072 --max-running-requests 16 \
+  --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding \
+  --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer \
+  --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 \
+  --mem-fraction-static 0.85 --trust-remote-code \
+  --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8"}'
 
 # Qwen3.8-27B-FP8 at 256K with NEXTN MTP (speculative decoding requires --max-running-requests)
 python3 -m sglang.launch_server \
@@ -173,7 +182,7 @@ Full matrix with per-checkpoint evidence: [`docs/SUPPORTED_MODELS.md`](docs/SUPP
 | **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`) | Live-verified | Live-verified (incl. `OKVP1` `ram`/`nvme`/`mixed` on paged `SWAKVPool`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
 | **Shared-KV tail layers** (`num_kv_shared_layers > 0`) | Gemma 4 E4B / E2B, Gemma 3n | Live-verified on E4B | Live-verified on E4B | Architecturally supported (`SupportsHMA`) |
 | **Looped ShortConv + SWA + relative bias** | Inkling 2 Mini (`D = 128`, `rel_extent = 1024`) | Live-verified | Wired and kernel-tested (`cache_mode = "off"`) | Planned |
-| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Planned | Planned |
+| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp` / `qwen4_moe`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Live-verified (H100 `lmsysorg/sglang:qwen4`; wired for `v1.0.0` + `qwen4` PR `#55182`) | Planned |
 | **Multi-head latent attention (MLA)** | DeepSeek-V3/R1, GLM-5, Kimi K2 | Rejected at init | Rejected at init | Rejected at init |
 
 ---
@@ -202,6 +211,7 @@ Every number below comes from [`docs/summaries/benchmark-track-a-oasiskv.md`](do
 
 | Workload | Hardware | Stock baseline | **BasinKV** | Quality check |
 |---|---|---|---|---|
+| `Qwen4-35B-A3B-FP8` (Native QSA), `B = 12 x 128K` (1.46M tok) / `B = 16 x 64K` (972K tok) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | 537K KV cap (3 waves @ 12x128K: 515.1 tok/s pure decode; 2 waves @ 16x64K: 842.5 tok/s), 73.24 GiB VRAM | **2.10M KV cap (3.91x)**, **759.9 tok/s (1.48x)** pure decode @ 12x128K & **908.3 tok/s (1.08x)** @ 16x64K (1 wave), **65.19 GiB (-8.05 GiB)** | **30/30** exact passkeys; 11/11 CUDA/CUDAGraph tests |
 | `Qwen3.8-27B` BF16, `B = 16 x 64K` (1.02M tok) | 1x A100-80GB | OOM w/ MTP (~97 no-MTP cap) | **581.4 tok/s** w/ native MTP, `18.13 GB` free | **16/16** unique passkeys |
 | `Qwen3.8-27B-FP8`, `B = 16 x 64K` (1.02M tok) | 1x H100-80GB | 358.0 tok/s FP8 KV (`264.8 s`) / 33.9 BF16 KV | **470.4 tok/s (1.31x)**, `130.3 s` wall (**2.03x** vs FP8 KV) | **16/16** passkeys; 5/5 64K RULER |
 | Cold block-sparse prefill @ 240K | 1x H100-80GB | 43.88 s dense streaming TTFT | **33.38 s (-10.50 s)** via fused Triton + UVA gather (`D = 64..512`) | **40/40** RULER fields (64K to 240K) |
