@@ -121,6 +121,38 @@ __device__ __forceinline__ __half _from_f32<__half>(float x) { return __float2ha
 template <>
 __device__ __forceinline__ __nv_bfloat16 _from_f32<__nv_bfloat16>(float x) { return __float2bfloat16_rn(x); }
 
+template <typename T>
+__device__ __forceinline__ uint32_t _pack2_from_f32(float a, float b);
+template <>
+__device__ __forceinline__ uint32_t _pack2_from_f32<__half>(float a, float b) {
+    __half2 h2 = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h2);
+}
+template <>
+__device__ __forceinline__ uint32_t _pack2_from_f32<__nv_bfloat16>(float a, float b) {
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&b2);
+}
+
+template <typename T>
+__device__ __forceinline__ uint2 _dequant4_i8(uint32_t w, float scale) {
+    float f0 = static_cast<float>(static_cast<int8_t>(w & 0xffu)) * scale;
+    float f1 = static_cast<float>(static_cast<int8_t>((w >> 8) & 0xffu)) * scale;
+    float f2 = static_cast<float>(static_cast<int8_t>((w >> 16) & 0xffu)) * scale;
+    float f3 = static_cast<float>(static_cast<int8_t>((w >> 24) & 0xffu)) * scale;
+    return make_uint2(_pack2_from_f32<T>(f0, f1), _pack2_from_f32<T>(f2, f3));
+}
+
+template <typename T>
+__device__ __forceinline__ void _dequant_store16_i8(uint4 packed, float scale, uint4* dst4, int g) {
+    uint2 a = _dequant4_i8<T>(packed.x, scale);
+    uint2 b = _dequant4_i8<T>(packed.y, scale);
+    uint2 c = _dequant4_i8<T>(packed.z, scale);
+    uint2 d = _dequant4_i8<T>(packed.w, scale);
+    dst4[2 * g]     = make_uint4(a.x, a.y, b.x, b.y);
+    dst4[2 * g + 1] = make_uint4(c.x, c.y, d.x, d.y);
+}
+
 __device__ __forceinline__ float _warp_max_f32(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -137,6 +169,48 @@ __device__ __forceinline__ void _quantize_store_vec_i8_warp(
     int D,
     int lane
 ) {
+    // Fast 1-pass vectorized path for D == 256 (Qwen4): 1x uint4 HBM read + 1x uint2 coalesced PCIe store per lane
+    if (
+        D == 256 &&
+        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_q) & 7u) == 0u)
+    ) {
+        uint4 raw = reinterpret_cast<const uint4*>(src)[lane];
+        const T* t_ptr = reinterpret_cast<const T*>(&raw);
+        float vals[8];
+        float local_max = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float vf = _to_f32(t_ptr[j]);
+            vals[j] = vf;
+            local_max = fmaxf(local_max, fabsf(vf));
+        }
+        float max_abs = _warp_max_f32(local_max);
+        float scale = (max_abs > 1e-30f) ? __fdiv_rn(max_abs, 127.0f) : 1.0f;
+        float inv_scale = (max_abs > 1e-30f) ? __fdiv_rn(127.0f, max_abs) : 0.0f;
+        if (lane == 0) {
+            *dst_scale = scale;
+        }
+        uint32_t w0 = 0u;
+        uint32_t w1 = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int qi = __float2int_rn(vals[j] * inv_scale);
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            w0 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (j * 8));
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int qi = __float2int_rn(vals[j + 4] * inv_scale);
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            w1 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (j * 8));
+        }
+        reinterpret_cast<uint2*>(dst_q)[lane] = make_uint2(w0, w1);
+        return;
+    }
+
     float local_max = 0.0f;
     for (int d = lane; d < D; d += 32) {
         local_max = fmaxf(local_max, fabsf(_to_f32(src[d])));
@@ -198,16 +272,7 @@ __device__ __forceinline__ void _dequant_load_vec_i8_warp(
         uint4* dst4 = reinterpret_cast<uint4*>(dst);
         int n16 = D >> 4;
         for (int g = lane; g < n16; g += 32) {
-            uint4 packed = sq4[g];
-            const int8_t* bytes = reinterpret_cast<const int8_t*>(&packed);
-            alignas(16) T tmp[16];
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                tmp[j] = _from_f32<T>(static_cast<float>(bytes[j]) * scale);
-            }
-            const uint4* t4 = reinterpret_cast<const uint4*>(tmp);
-            dst4[2 * g] = t4[0];
-            dst4[2 * g + 1] = t4[1];
+            _dequant_store16_i8<T>(sq4[g], scale, dst4, g);
         }
     } else {
         for (int d = lane; d < D; d += 32) {
@@ -247,6 +312,93 @@ __device__ __forceinline__ void _load_host_token_warp(
     }
 }
 
+// Full-warp, all-heads coalesced token load (100% warp utilization on Qwen4 H_kv=2, D=256,
+// issuing K_i8 + V_i8 + scales in flight simultaneously across PCIe UVA).
+template <typename T>
+__device__ __forceinline__ void _load_host_token_all_heads_warp(
+    const uint8_t* __restrict__ page_base,
+    int tip,
+    int H_kv,
+    int D,
+    int quant_tag,
+    int64_t off_v,
+    int64_t off_ks,
+    int64_t off_vs,
+    T* __restrict__ dst_k,
+    T* __restrict__ dst_v,
+    int lane
+) {
+    int64_t tok_vec_base = static_cast<int64_t>(tip) * H_kv;
+    if (quant_tag == 1) {
+        const int8_t* kq = reinterpret_cast<const int8_t*>(page_base) + tok_vec_base * D;
+        const int8_t* vq = reinterpret_cast<const int8_t*>(page_base + off_v) + tok_vec_base * D;
+        const bool fast =
+            (H_kv <= 32) &&
+            ((D & 15) == 0) &&
+            ((reinterpret_cast<uintptr_t>(kq) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(vq) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_k) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_v) & 15u) == 0u);
+        if (fast) {
+            const float* ks_ptr = reinterpret_cast<const float*>(page_base + off_ks) + tok_vec_base;
+            const float* vs_ptr = reinterpret_cast<const float*>(page_base + off_vs) + tok_vec_base;
+            float my_ks = (lane < H_kv) ? ks_ptr[lane] : 0.0f;
+            float my_vs = (lane < H_kv) ? vs_ptr[lane] : 0.0f;
+            const uint4* kq4 = reinterpret_cast<const uint4*>(kq);
+            const uint4* vq4 = reinterpret_cast<const uint4*>(vq);
+            uint4* dk4 = reinterpret_cast<uint4*>(dst_k);
+            uint4* dv4 = reinterpret_cast<uint4*>(dst_v);
+            int head_chunks = D >> 4;
+            int n16 = H_kv * head_chunks;
+            for (int g0 = 0; g0 < n16; g0 += 32) {
+                int g = g0 + lane;
+                int h = (g < n16) ? (g / head_chunks) : 0;
+                uint4 pk = (g < n16) ? kq4[g] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 pv = (g < n16) ? vq4[g] : make_uint4(0u, 0u, 0u, 0u);
+                float ks = __shfl_sync(0xffffffffu, my_ks, h);
+                float vs = __shfl_sync(0xffffffffu, my_vs, h);
+                if (g < n16) {
+                    _dequant_store16_i8<T>(pk, ks, dk4, g);
+                    _dequant_store16_i8<T>(pv, vs, dv4, g);
+                }
+            }
+            return;
+        }
+    } else {
+        const T* hk = reinterpret_cast<const T*>(page_base) + tok_vec_base * D;
+        const T* hv = reinterpret_cast<const T*>(page_base + off_v) + tok_vec_base * D;
+        int total_elems = H_kv * D;
+        const bool aligned16 =
+            ((total_elems & 7) == 0) &&
+            ((reinterpret_cast<uintptr_t>(hk) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(hv) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_k) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_v) & 15u) == 0u);
+        if (aligned16) {
+            const uint4* sk4 = reinterpret_cast<const uint4*>(hk);
+            const uint4* sv4 = reinterpret_cast<const uint4*>(hv);
+            uint4* dk4 = reinterpret_cast<uint4*>(dst_k);
+            uint4* dv4 = reinterpret_cast<uint4*>(dst_v);
+            int n4 = total_elems >> 3;
+            for (int i = lane; i < n4; i += 32) {
+                uint4 pk = sk4[i];
+                uint4 pv = sv4[i];
+                dk4[i] = pk;
+                dv4[i] = pv;
+            }
+            return;
+        }
+    }
+    for (int h = 0; h < H_kv; ++h) {
+        _load_host_token_warp<T>(
+            page_base, tip, h, H_kv, D, quant_tag, off_v, off_ks, off_vs,
+            dst_k + static_cast<int64_t>(h) * D,
+            dst_v + static_cast<int64_t>(h) * D,
+            lane
+        );
+    }
+}
+
 // =========================================================================
 // Kernel 1: Store tokens to pinned host UVA page (+ optional hot-slab update)
 // =========================================================================
@@ -283,7 +435,7 @@ __global__ void qsa_store_tokens_uva_kernel(
     if (i >= N || h >= H_kv) return;
 
     int64_t slot = out_cache_loc[i];
-    if (slot <= 0) return;  // padding sink
+    if (slot < page_size) return;  // dummy page 0 / padding sink
     int64_t page_id = slot / page_size;
     int tip = static_cast<int>(slot - page_id * page_size);
     if (page_id < 0 || page_id >= max_pages) return;
@@ -372,6 +524,7 @@ __global__ void qsa_reconstruct_prefill_uva_kernel(
     int layer_idx,
     int max_pages,
     const int32_t* __restrict__ req_to_token,
+    int max_reqs,
     int max_ctx,
     const int32_t* __restrict__ req_indices,
     const int32_t* __restrict__ cu_seqlens_k,
@@ -408,17 +561,17 @@ __global__ void qsa_reconstruct_prefill_uva_kernel(
     int lane = threadIdx.x & 31;
     int num_warps = blockDim.x >> 5;
     int r = req_indices[b];
+    if (r < 0 || r >= max_reqs) return;
     int64_t out_base = cu_seqlens_k[b];
     int n_tok = plen - tok0;
     if (n_tok > compress_ratio) n_tok = compress_ratio;
-    int total_items = n_tok * H_kv;
+    int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
 
-    for (int item = warp_id; item < total_items; item += num_warps) {
-        int c = item / H_kv;
-        int h = item - c * H_kv;
+    for (int c = warp_id; c < n_tok; c += num_warps) {
         int t = tok0 + c;
+        if (t < 0 || t >= max_ctx) continue;
         int slot = req_to_token[static_cast<int64_t>(r) * max_ctx + t];
-        if (slot <= 0) continue;
+        if (slot < page_size) continue;
         int page_id = slot / page_size;
         int tip = slot - page_id * page_size;
         if (page_id < 0 || page_id >= max_pages) continue;
@@ -426,11 +579,156 @@ __global__ void qsa_reconstruct_prefill_uva_kernel(
             host_page_ptrs[static_cast<int64_t>(layer_idx) * max_pages + page_id]
         );
         if (page_base == nullptr) continue;
-        T* dst_k = out_k + ((out_base + t) * H_kv + h) * D;
-        T* dst_v = out_v + ((out_base + t) * H_kv + h) * D;
-        _load_host_token_warp<T>(
-            page_base, tip, h, H_kv, D, quant_tag, off_v, off_ks, off_vs, dst_k, dst_v, lane
+        T* dst_k = out_k + (out_base + t) * tok_stride;
+        T* dst_v = out_v + (out_base + t) * tok_stride;
+        _load_host_token_all_heads_warp<T>(
+            page_base, tip, H_kv, D, quant_tag, off_v, off_ks, off_vs, dst_k, dst_v, lane
         );
+    }
+}
+
+// =========================================================================
+// Kernel 3b: Persistent bounded-SM dense prefix UVA prefetch (2 tokens/warp ILP)
+// =========================================================================
+template <typename T>
+__global__ void qsa_reconstruct_prefill_dense_uva_kernel(
+    const int64_t* __restrict__ host_page_ptrs,
+    int layer_idx,
+    int max_pages,
+    const int32_t* __restrict__ req_to_token,
+    int max_reqs,
+    int max_ctx,
+    const int32_t* __restrict__ req_indices,
+    const int32_t* __restrict__ cu_seqlens_k,
+    const int32_t* __restrict__ prefix_lens,
+    T* __restrict__ out_k,
+    T* __restrict__ out_v,
+    int page_size,
+    int H_kv,
+    int D,
+    int quant_tag,
+    int64_t off_v,
+    int64_t off_ks,
+    int64_t off_vs
+) {
+    // Grid: (persistent_blocks_per_req, B), Block: 256 threads = 8 warps, 16 tokens per tile (2/warp)
+    int b = blockIdx.y;
+    int plen = prefix_lens[b];
+    if (plen <= 0) return;
+
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = req_indices[b];
+    if (r < 0 || r >= max_reqs) return;
+    int64_t out_base = cu_seqlens_k[b];
+    const int32_t* rtt_row = req_to_token + static_cast<int64_t>(r) * max_ctx;
+    const int64_t* layer_ptrs = host_page_ptrs + static_cast<int64_t>(layer_idx) * max_pages;
+    int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+    int n_tiles = (plen + 15) >> 4;
+
+    const bool fast_2tok_i8 =
+        (quant_tag == 1) &&
+        (H_kv <= 32) &&
+        ((D & 15) == 0) &&
+        ((H_kv * (D >> 4)) == 32) &&
+        ((reinterpret_cast<uintptr_t>(out_k) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_v) & 15u) == 0u);
+    int head_chunks = D >> 4;
+    int h_lane = (fast_2tok_i8 && head_chunks > 0) ? (lane / head_chunks) : 0;
+
+    for (int tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+        int t0 = (tile << 4) + warp_id;
+        int t1 = t0 + 8;
+
+        const uint8_t* pb0 = nullptr;
+        int tip0 = 0;
+        if (t0 < plen && t0 < max_ctx) {
+            int slot0 = rtt_row[t0];
+            if (slot0 >= page_size) {
+                int pid0 = slot0 / page_size;
+                if (pid0 >= 0 && pid0 < max_pages) {
+                    pb0 = reinterpret_cast<const uint8_t*>(layer_ptrs[pid0]);
+                    tip0 = slot0 - pid0 * page_size;
+                }
+            }
+        }
+
+        const uint8_t* pb1 = nullptr;
+        int tip1 = 0;
+        if (t1 < plen && t1 < max_ctx) {
+            int slot1 = rtt_row[t1];
+            if (slot1 >= page_size) {
+                int pid1 = slot1 / page_size;
+                if (pid1 >= 0 && pid1 < max_pages) {
+                    pb1 = reinterpret_cast<const uint8_t*>(layer_ptrs[pid1]);
+                    tip1 = slot1 - pid1 * page_size;
+                }
+            }
+        }
+
+        if (fast_2tok_i8) {
+            uint4 pk0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 pv0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 pk1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 pv1 = make_uint4(0u, 0u, 0u, 0u);
+            float my_ks0 = 0.0f, my_vs0 = 0.0f;
+            float my_ks1 = 0.0f, my_vs1 = 0.0f;
+
+            // Issue both tokens' K_i8, V_i8, and scale PCIe loads together for 2x latency hiding
+            if (pb0 != nullptr) {
+                int64_t vb0 = static_cast<int64_t>(tip0) * H_kv;
+                pk0 = reinterpret_cast<const uint4*>(pb0 + vb0 * D)[lane];
+                pv0 = reinterpret_cast<const uint4*>(pb0 + off_v + vb0 * D)[lane];
+                if (lane < H_kv) {
+                    my_ks0 = reinterpret_cast<const float*>(pb0 + off_ks)[vb0 + lane];
+                    my_vs0 = reinterpret_cast<const float*>(pb0 + off_vs)[vb0 + lane];
+                }
+            }
+            if (pb1 != nullptr) {
+                int64_t vb1 = static_cast<int64_t>(tip1) * H_kv;
+                pk1 = reinterpret_cast<const uint4*>(pb1 + vb1 * D)[lane];
+                pv1 = reinterpret_cast<const uint4*>(pb1 + off_v + vb1 * D)[lane];
+                if (lane < H_kv) {
+                    my_ks1 = reinterpret_cast<const float*>(pb1 + off_ks)[vb1 + lane];
+                    my_vs1 = reinterpret_cast<const float*>(pb1 + off_vs)[vb1 + lane];
+                }
+            }
+
+            float ks0 = __shfl_sync(0xffffffffu, my_ks0, h_lane);
+            float vs0 = __shfl_sync(0xffffffffu, my_vs0, h_lane);
+            float ks1 = __shfl_sync(0xffffffffu, my_ks1, h_lane);
+            float vs1 = __shfl_sync(0xffffffffu, my_vs1, h_lane);
+
+            if (pb0 != nullptr) {
+                uint4* dk0 = reinterpret_cast<uint4*>(out_k + (out_base + t0) * tok_stride);
+                uint4* dv0 = reinterpret_cast<uint4*>(out_v + (out_base + t0) * tok_stride);
+                _dequant_store16_i8<T>(pk0, ks0, dk0, lane);
+                _dequant_store16_i8<T>(pv0, vs0, dv0, lane);
+            }
+            if (pb1 != nullptr) {
+                uint4* dk1 = reinterpret_cast<uint4*>(out_k + (out_base + t1) * tok_stride);
+                uint4* dv1 = reinterpret_cast<uint4*>(out_v + (out_base + t1) * tok_stride);
+                _dequant_store16_i8<T>(pk1, ks1, dk1, lane);
+                _dequant_store16_i8<T>(pv1, vs1, dv1, lane);
+            }
+        } else {
+            if (pb0 != nullptr) {
+                _load_host_token_all_heads_warp<T>(
+                    pb0, tip0, H_kv, D, quant_tag, off_v, off_ks, off_vs,
+                    out_k + (out_base + t0) * tok_stride,
+                    out_v + (out_base + t0) * tok_stride,
+                    lane
+                );
+            }
+            if (pb1 != nullptr) {
+                _load_host_token_all_heads_warp<T>(
+                    pb1, tip1, H_kv, D, quant_tag, off_v, off_ks, off_vs,
+                    out_k + (out_base + t1) * tok_stride,
+                    out_v + (out_base + t1) * tok_stride,
+                    lane
+                );
+            }
+        }
     }
 }
 
@@ -450,13 +748,15 @@ __global__ void qsa_clock_admit_kernel(
     uint8_t* __restrict__ ref_bit,
     int32_t* __restrict__ clock_hand,
     int32_t* __restrict__ req_owner,
+    int32_t* __restrict__ req_max_slen,
     int max_reqs,
     int max_pools,
     int W_pools,
     int32_t* __restrict__ miss_items,
     int max_miss_items,
     int32_t* __restrict__ d_total_misses,
-    int32_t* __restrict__ valid_counts
+    int32_t* __restrict__ valid_counts,
+    int32_t* __restrict__ compacted_topk
 ) {
     int rq = blockIdx.x;
     int tid = threadIdx.x;
@@ -506,64 +806,77 @@ __global__ void qsa_clock_admit_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    // Phase 1: Count valid tokens per row + register hits & deduplicated misses
+    // Phase 1: Count + order-preserving stream-compact valid tokens per row,
+    // track global per-request max seq_len across duplicate blocks, and register CLOCK misses.
     for (int row = row0; row < row_end; ++row) {
         int r_row = row_req_pool_indices[row];
         int slen = (r_row > 0 && r_row < max_reqs) ? seq_lens[row] : 0;
+        if (tid == 0 && r_row > 0 && r_row < max_reqs && slen > 0) {
+            atomicMax(&req_max_slen[r_row], slen);
+        }
         const bool admit_row = owns_clock && (r_row == r);
         if (tid == 0 && admit_row && slen > s_max_slen) s_max_slen = slen;
 
         const int32_t* idx_row = topk_indices + static_cast<int64_t>(row) * topk;
-        int local_cnt = 0;
-        for (int j = tid; j < topk; j += blockDim.x) {
-            int tok = idx_row[j];
-            if (tok >= 0 && tok < slen) {
-                local_cnt += 1;
-                if (admit_row) {
-                    int p = tok / compress_ratio;
-                    bool is_first_in_run = (j == 0);
-                    if (!is_first_in_run) {
-                        int prev = idx_row[j - 1];
-                        is_first_in_run = (prev < 0 || prev >= slen || (prev / compress_ratio) != p);
-                    }
-                    if (is_first_in_run && p < max_pools) {
-                        int slot = p2s[p];
-                        if (slot >= 0 && slot < W_pools) {
-                            rbit[slot] = 1;
-                            atomicOr(&s_pinned[slot >> 5], 1u << (slot & 31));
-                        } else if (slot == -1) {
-                            int prev_val = atomicCAS(&p2s[p], -1, -2);
-                            if (prev_val == -1) {
-                                int m_idx = atomicAdd(&s_n_miss, 1);
-                                if (m_idx < QSA_MAX_MISS_PER_REQ) {
-                                    s_miss_pools[m_idx] = p;
-                                } else {
-                                    // Overflow guard: never leak sentinel -2
-                                    p2s[p] = -1;
-                                }
-                            } else if (prev_val >= 0 && prev_val < W_pools) {
-                                rbit[prev_val] = 1;
-                                atomicOr(&s_pinned[prev_val >> 5], 1u << (prev_val & 31));
+        int32_t* comp_row = (compacted_topk != nullptr)
+            ? (compacted_topk + static_cast<int64_t>(row) * topk)
+            : nullptr;
+        int row_valid = 0;
+        for (int chunk = 0; chunk < topk; chunk += blockDim.x) {
+            int j = chunk + tid;
+            int tok = (j < topk) ? idx_row[j] : -1;
+            bool valid = (j < topk) && (tok >= 0) && (tok < slen);
+            if (valid && admit_row) {
+                int p = tok / compress_ratio;
+                bool is_first_in_run = (j == 0);
+                if (!is_first_in_run) {
+                    int prev = idx_row[j - 1];
+                    is_first_in_run = (prev < 0 || prev >= slen || (prev / compress_ratio) != p);
+                }
+                if (is_first_in_run && p < max_pools) {
+                    int slot = p2s[p];
+                    if (slot >= 0 && slot < W_pools) {
+                        rbit[slot] = 1;
+                        atomicOr(&s_pinned[slot >> 5], 1u << (slot & 31));
+                    } else if (slot == -1) {
+                        int prev_val = atomicCAS(&p2s[p], -1, -2);
+                        if (prev_val == -1) {
+                            int m_idx = atomicAdd(&s_n_miss, 1);
+                            if (m_idx < QSA_MAX_MISS_PER_REQ) {
+                                s_miss_pools[m_idx] = p;
+                            } else {
+                                // Overflow guard: never leak sentinel -2
+                                atomicExch(&p2s[p], -1);
                             }
+                        } else if (prev_val >= 0 && prev_val < W_pools) {
+                            rbit[prev_val] = 1;
+                            atomicOr(&s_pinned[prev_val >> 5], 1u << (prev_val & 31));
                         }
                     }
                 }
             }
-        }
-        // Warp + block reduction for valid_counts[row]
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, off);
-        }
-        if (lane == 0) s_warp_counts[warp] = local_cnt;
-        __syncthreads();
-        if (warp == 0) {
-            int v = (lane < 16) ? s_warp_counts[lane] : 0;
-            #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                v += __shfl_down_sync(0xffffffffu, v, off);
+            uint32_t mask = __ballot_sync(0xffffffffu, valid);
+            int lane_off = __popc(mask & ((1u << lane) - 1u));
+            int warp_tot = __popc(mask);
+            if (lane == 0) s_warp_counts[warp] = warp_tot;
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                for (int w = 0; w < 16; ++w) {
+                    s_best_off[w] = acc;
+                    acc += s_warp_counts[w];
+                }
+                s_chosen_off = acc;
             }
-            if (lane == 0) valid_counts[row] = v;
+            __syncthreads();
+            if (valid && comp_row != nullptr) {
+                comp_row[row_valid + s_best_off[warp] + lane_off] = tok;
+            }
+            row_valid += s_chosen_off;
+            __syncthreads();
+        }
+        if (tid == 0) {
+            valid_counts[row] = row_valid;
         }
         __syncthreads();
     }
@@ -688,7 +1001,9 @@ __global__ void qsa_uva_fill_misses_kernel(
     int layer_idx,
     int max_pages,
     const int32_t* __restrict__ req_to_token,
+    int max_reqs,
     int max_ctx,
+    const int32_t* __restrict__ req_max_slen,
     const int32_t* __restrict__ miss_items,
     const int32_t* __restrict__ d_total_misses,
     int max_miss_items,
@@ -714,22 +1029,26 @@ __global__ void qsa_uva_fill_misses_kernel(
 
     for (int idx = blockIdx.x; idx < total; idx += gridDim.x) {
         int r = miss_items[4 * idx + 0];
-        if (r <= 0) continue;
+        if (r <= 0 || r >= max_reqs) continue;
         int p = miss_items[4 * idx + 1];
         int hslot = miss_items[4 * idx + 2];
         int slen = miss_items[4 * idx + 3];
+        if (req_max_slen != nullptr) {
+            int r_max = req_max_slen[r];
+            if (r_max > slen) slen = r_max;
+        }
+        if (slen > max_ctx) slen = max_ctx;
         int tok0 = p * compress_ratio;
         int n_tok = slen - tok0;
         if (n_tok > compress_ratio) n_tok = compress_ratio;
         if (n_tok <= 0) continue;
 
-        int total_items = n_tok * H_kv;
-        for (int item = warp_id; item < total_items; item += num_warps) {
-            int c = item / H_kv;
-            int h = item - c * H_kv;
+        int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+        for (int c = warp_id; c < n_tok; c += num_warps) {
             int t = tok0 + c;
+            if (t < 0 || t >= max_ctx) continue;
             int full_slot = req_to_token[static_cast<int64_t>(r) * max_ctx + t];
-            if (full_slot <= 0) continue;
+            if (full_slot < page_size) continue;
             int page_id = full_slot / page_size;
             int tip = full_slot - page_id * page_size;
             if (page_id < 0 || page_id >= max_pages) continue;
@@ -738,9 +1057,9 @@ __global__ void qsa_uva_fill_misses_kernel(
             );
             if (page_base == nullptr) continue;
             int64_t dst_off =
-                ((((static_cast<int64_t>(r) * W_pools + hslot) * compress_ratio + c) * H_kv) + h) * D;
-            _load_host_token_warp<T>(
-                page_base, tip, h, H_kv, D, quant_tag, off_v, off_ks, off_vs,
+                ((static_cast<int64_t>(r) * W_pools + hslot) * compress_ratio + c) * tok_stride;
+            _load_host_token_all_heads_warp<T>(
+                page_base, tip, H_kv, D, quant_tag, off_v, off_ks, off_vs,
                 hot_k + dst_off, hot_v + dst_off, lane
             );
         }
@@ -833,15 +1152,13 @@ __global__ void qsa_pack_from_hot_kernel(
     }
 
     int tok = topk_indices[static_cast<int64_t>(row) * topk + col];
-    if (tok < 0 || tok >= slen) {
-        if (zero_fill_cols > 0) {
-            for (int h = 0; h < H_kv; ++h) {
-                T* dk = out_k + ((out_row_base + col) * H_kv + h) * D;
-                T* dv = out_v + ((out_row_base + col) * H_kv + h) * D;
-                for (int d = lane; d < D; d += 32) {
-                    dk[d] = _from_f32<T>(0.0f);
-                    dv[d] = _from_f32<T>(0.0f);
-                }
+    if (tok < 0 || tok >= slen || tok >= max_ctx) {
+        for (int h = 0; h < H_kv; ++h) {
+            T* dk = out_k + ((out_row_base + col) * H_kv + h) * D;
+            T* dv = out_v + ((out_row_base + col) * H_kv + h) * D;
+            for (int d = lane; d < D; d += 32) {
+                dk[d] = _from_f32<T>(0.0f);
+                dv[d] = _from_f32<T>(0.0f);
             }
         }
         return;
@@ -863,14 +1180,24 @@ __global__ void qsa_pack_from_hot_kernel(
     } else {
         // Direct UVA overflow fallback (rare wide-verify overflow when all W_pools are pinned)
         int full_slot = req_to_token[static_cast<int64_t>(r) * max_ctx + tok];
-        if (full_slot <= 0) return;
-        int page_id = full_slot / page_size;
-        int tip = full_slot - page_id * page_size;
-        if (page_id < 0 || page_id >= max_pages) return;
-        const uint8_t* page_base = reinterpret_cast<const uint8_t*>(
-            host_page_ptrs[static_cast<int64_t>(layer_idx) * max_pages + page_id]
-        );
-        if (page_base == nullptr) return;
+        int page_id = (full_slot >= page_size) ? (full_slot / page_size) : -1;
+        int tip = (page_id >= 0) ? (full_slot - page_id * page_size) : 0;
+        const uint8_t* page_base = (page_id >= 0 && page_id < max_pages)
+            ? reinterpret_cast<const uint8_t*>(
+                host_page_ptrs[static_cast<int64_t>(layer_idx) * max_pages + page_id]
+            )
+            : nullptr;
+        if (page_base == nullptr) {
+            for (int h = 0; h < H_kv; ++h) {
+                T* dk = out_k + ((out_row_base + col) * H_kv + h) * D;
+                T* dv = out_v + ((out_row_base + col) * H_kv + h) * D;
+                for (int d = lane; d < D; d += 32) {
+                    dk[d] = _from_f32<T>(0.0f);
+                    dv[d] = _from_f32<T>(0.0f);
+                }
+            }
+            return;
+        }
         for (int h = 0; h < H_kv; ++h) {
             T* dk = out_k + ((out_row_base + col) * H_kv + h) * D;
             T* dv = out_v + ((out_row_base + col) * H_kv + h) * D;
@@ -959,6 +1286,7 @@ int qsa_reconstruct_prefill_uva_launch(
     int layer_idx,
     int max_pages,
     const int32_t* req_to_token,
+    int max_reqs,
     int max_ctx,
     const int32_t* req_indices,
     const int32_t* cu_seqlens_k,
@@ -996,17 +1324,73 @@ int qsa_reconstruct_prefill_uva_launch(
     dim3 block(128);
     if (dtype_tag == 0) {
         qsa_reconstruct_prefill_uva_kernel<__half><<<grid, block, 0, stream>>>(
-            host_page_ptrs, layer_idx, max_pages, req_to_token, max_ctx,
+            host_page_ptrs, layer_idx, max_pages, req_to_token, max_reqs, max_ctx,
             req_indices, cu_seqlens_k, prefix_lens, used_bits, max_words,
             reinterpret_cast<__half*>(out_k), reinterpret_cast<__half*>(out_v),
             page_size, compress_ratio, H_kv, D, quant_tag, off_v, off_ks, off_vs
         );
     } else if (dtype_tag == 1) {
         qsa_reconstruct_prefill_uva_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
-            host_page_ptrs, layer_idx, max_pages, req_to_token, max_ctx,
+            host_page_ptrs, layer_idx, max_pages, req_to_token, max_reqs, max_ctx,
             req_indices, cu_seqlens_k, prefix_lens, used_bits, max_words,
             reinterpret_cast<__nv_bfloat16*>(out_k), reinterpret_cast<__nv_bfloat16*>(out_v),
             page_size, compress_ratio, H_kv, D, quant_tag, off_v, off_ks, off_vs
+        );
+    } else {
+        return -1;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int qsa_reconstruct_prefill_dense_uva_launch(
+    const int64_t* host_page_ptrs,
+    int layer_idx,
+    int max_pages,
+    const int32_t* req_to_token,
+    int max_reqs,
+    int max_ctx,
+    const int32_t* req_indices,
+    const int32_t* cu_seqlens_k,
+    const int32_t* prefix_lens,
+    int max_prefix,
+    int B,
+    void* out_k,
+    void* out_v,
+    int page_size,
+    int H_kv,
+    int D,
+    int dtype_tag,
+    int quant_tag,
+    int64_t off_v,
+    int64_t off_ks,
+    int64_t off_vs,
+    int max_blocks,
+    uintptr_t stream_raw
+) {
+    if (B <= 0 || max_prefix <= 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_raw);
+    int max_tiles = (max_prefix + 15) >> 4;
+    int blocks_x = max_tiles;
+    if (max_blocks > 0) {
+        int per_b = max_blocks / B;
+        if (per_b < 1) per_b = 1;
+        if (blocks_x > per_b) blocks_x = per_b;
+    }
+    dim3 grid(blocks_x, B);
+    dim3 block(256);
+    if (dtype_tag == 0) {
+        qsa_reconstruct_prefill_dense_uva_kernel<__half><<<grid, block, 0, stream>>>(
+            host_page_ptrs, layer_idx, max_pages, req_to_token, max_reqs, max_ctx,
+            req_indices, cu_seqlens_k, prefix_lens,
+            reinterpret_cast<__half*>(out_k), reinterpret_cast<__half*>(out_v),
+            page_size, H_kv, D, quant_tag, off_v, off_ks, off_vs
+        );
+    } else if (dtype_tag == 1) {
+        qsa_reconstruct_prefill_dense_uva_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            host_page_ptrs, layer_idx, max_pages, req_to_token, max_reqs, max_ctx,
+            req_indices, cu_seqlens_k, prefix_lens,
+            reinterpret_cast<__nv_bfloat16*>(out_k), reinterpret_cast<__nv_bfloat16*>(out_v),
+            page_size, H_kv, D, quant_tag, off_v, off_ks, off_vs
         );
     } else {
         return -1;
@@ -1028,6 +1412,7 @@ int qsa_clock_admit_fill_pack_launch(
     uint8_t* ref_bit,
     int32_t* clock_hand,
     int32_t* req_owner,
+    int32_t* req_max_slen,
     int max_reqs,
     int max_pools,
     int W_pools,
@@ -1042,6 +1427,7 @@ int qsa_clock_admit_fill_pack_launch(
     void* hot_k,
     void* hot_v,
     int32_t* valid_counts,
+    int32_t* compacted_topk,
     int32_t* cu_seqlens_k,
     void* out_k,
     void* out_v,
@@ -1065,14 +1451,18 @@ int qsa_clock_admit_fill_pack_launch(
     if (zerr != cudaSuccess) return static_cast<int>(zerr);
     zerr = cudaMemsetAsync(req_owner, 0xff, static_cast<size_t>(max_reqs) * sizeof(int32_t), stream);
     if (zerr != cudaSuccess) return static_cast<int>(zerr);
+    if (req_max_slen != nullptr) {
+        zerr = cudaMemsetAsync(req_max_slen, 0, static_cast<size_t>(max_reqs) * sizeof(int32_t), stream);
+        if (zerr != cudaSuccess) return static_cast<int>(zerr);
+    }
 
     int num_reqs = (batch + rows_per_req - 1) / rows_per_req;
     qsa_clock_admit_kernel<<<num_reqs, 512, 0, stream>>>(
         topk_indices, seq_lens, row_req_pool_indices,
         batch, rows_per_req, topk, compress_ratio,
-        pool_to_slot, slot_to_pool, ref_bit, clock_hand, req_owner,
+        pool_to_slot, slot_to_pool, ref_bit, clock_hand, req_owner, req_max_slen,
         max_reqs, max_pools, W_pools,
-        miss_items, max_miss_items, d_total_misses, valid_counts
+        miss_items, max_miss_items, d_total_misses, valid_counts, compacted_topk
     );
 
     if (cu_seqlens_k != nullptr && zero_fill_cols == 0) {
@@ -1082,10 +1472,11 @@ int qsa_clock_admit_fill_pack_launch(
     int fb = (fill_blocks > 0) ? fill_blocks : 128;
     int num_cols = (zero_fill_cols > 0) ? zero_fill_cols : topk;
     dim3 pack_grid(batch, (num_cols + 3) / 4);
+    const int32_t* pack_topk = (compacted_topk != nullptr) ? compacted_topk : topk_indices;
 
     if (dtype_tag == 0) {
         qsa_uva_fill_misses_kernel<__half><<<fb, 128, 0, stream>>>(
-            host_page_ptrs, layer_idx, max_pages, req_to_token, max_ctx,
+            host_page_ptrs, layer_idx, max_pages, req_to_token, max_reqs, max_ctx, req_max_slen,
             miss_items, d_total_misses, max_miss_items,
             reinterpret_cast<__half*>(hot_k), reinterpret_cast<__half*>(hot_v),
             W_pools, compress_ratio, page_size, H_kv, D, quant_tag, off_v, off_ks, off_vs
@@ -1093,14 +1484,14 @@ int qsa_clock_admit_fill_pack_launch(
         qsa_pack_from_hot_kernel<__half><<<pack_grid, 128, 0, stream>>>(
             reinterpret_cast<const __half*>(hot_k), reinterpret_cast<const __half*>(hot_v),
             pool_to_slot, host_page_ptrs, layer_idx, max_pages, req_to_token, max_ctx,
-            row_req_pool_indices, topk_indices, seq_lens, valid_counts, cu_seqlens_k,
+            row_req_pool_indices, pack_topk, seq_lens, valid_counts, cu_seqlens_k,
             reinterpret_cast<__half*>(out_k), reinterpret_cast<__half*>(out_v),
             batch, topk, zero_fill_cols, max_reqs, max_pools, W_pools, compress_ratio,
             page_size, H_kv, D, quant_tag, off_v, off_ks, off_vs
         );
     } else if (dtype_tag == 1) {
         qsa_uva_fill_misses_kernel<__nv_bfloat16><<<fb, 128, 0, stream>>>(
-            host_page_ptrs, layer_idx, max_pages, req_to_token, max_ctx,
+            host_page_ptrs, layer_idx, max_pages, req_to_token, max_reqs, max_ctx, req_max_slen,
             miss_items, d_total_misses, max_miss_items,
             reinterpret_cast<__nv_bfloat16*>(hot_k), reinterpret_cast<__nv_bfloat16*>(hot_v),
             W_pools, compress_ratio, page_size, H_kv, D, quant_tag, off_v, off_ks, off_vs
@@ -1108,7 +1499,7 @@ int qsa_clock_admit_fill_pack_launch(
         qsa_pack_from_hot_kernel<__nv_bfloat16><<<pack_grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(hot_k), reinterpret_cast<const __nv_bfloat16*>(hot_v),
             pool_to_slot, host_page_ptrs, layer_idx, max_pages, req_to_token, max_ctx,
-            row_req_pool_indices, topk_indices, seq_lens, valid_counts, cu_seqlens_k,
+            row_req_pool_indices, pack_topk, seq_lens, valid_counts, cu_seqlens_k,
             reinterpret_cast<__nv_bfloat16*>(out_k), reinterpret_cast<__nv_bfloat16*>(out_v),
             batch, topk, zero_fill_cols, max_reqs, max_pools, W_pools, compress_ratio,
             page_size, H_kv, D, quant_tag, off_v, off_ks, off_vs
@@ -1143,7 +1534,7 @@ class _QsaSglangCudaLib:
         self._recon = cdll.qsa_reconstruct_prefill_uva_launch
         self._recon.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p,
@@ -1153,16 +1544,29 @@ class _QsaSglangCudaLib:
         ]
         self._recon.restype = ctypes.c_int
 
+        self._recon_dense = cdll.qsa_reconstruct_prefill_dense_uva_launch
+        self._recon_dense.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int, ctypes.c_uint64,
+        ]
+        self._recon_dense.restype = ctypes.c_int
+
         self._admit_pack = cdll.qsa_clock_admit_fill_pack_launch
         self._admit_pack.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_uint64,
         ]
@@ -1219,6 +1623,11 @@ class _QsaSglangCudaLib:
         ):
             r_t = req_pool_indices.to(dtype=torch.int32).contiguous()
             pos_t = positions.to(dtype=torch.int32).contiguous()
+            if r_t.numel() < N or pos_t.numel() < N:
+                raise ValueError(
+                    f"store_tokens_uva requires req_pool_indices/positions numel >= N ({N}), "
+                    f"got {r_t.numel()}/{pos_t.numel()}"
+                )
             r_ptr = r_t.data_ptr()
             p_ptr = pos_t.data_ptr()
             p2s_ptr = pool_to_slot.data_ptr()
@@ -1263,6 +1672,7 @@ class _QsaSglangCudaLib:
         if B == 0 or max_prefix_pools <= 0:
             return
         max_pages = int(host_page_ptrs.shape[1])
+        max_reqs = int(req_to_token.shape[0])
         max_ctx = int(req_to_token.shape[1])
         H_kv, D = int(out_k.shape[1]), int(out_k.shape[2])
         req_i32 = req_indices.to(dtype=torch.int32).contiguous()
@@ -1276,6 +1686,11 @@ class _QsaSglangCudaLib:
         ub_ptr = 0
         max_words = 0
         if topk_indices is not None and token_to_batch_idx is not None and used_bits is not None:
+            if not used_bits.is_contiguous() or used_bits.dtype != torch.int32:
+                raise ValueError(
+                    f"reconstruct_prefill_uva requires contiguous int32 used_bits, "
+                    f"got contiguous={used_bits.is_contiguous()} dtype={used_bits.dtype}"
+                )
             tk_i32 = topk_indices if topk_indices.dtype == torch.int32 and topk_indices.is_contiguous() else topk_indices.to(dtype=torch.int32).contiguous()
             t2b_i32 = token_to_batch_idx if token_to_batch_idx.dtype == torch.int32 and token_to_batch_idx.is_contiguous() else token_to_batch_idx.to(dtype=torch.int32).contiguous()
             N_q, topk = int(tk_i32.shape[0]), int(tk_i32.shape[1])
@@ -1287,7 +1702,7 @@ class _QsaSglangCudaLib:
         rc = self._recon(
             topk_ptr, t2b_ptr, N_q, topk,
             host_page_ptrs.data_ptr(), int(layer_idx), max_pages,
-            rtt_i32.data_ptr(), max_ctx,
+            rtt_i32.data_ptr(), max_reqs, max_ctx,
             req_i32.data_ptr(), cuk_i32.data_ptr(), plen_i32.data_ptr(),
             ub_ptr, max_words, int(max_prefix_pools), B,
             out_k.data_ptr(), out_v.data_ptr(),
@@ -1297,6 +1712,50 @@ class _QsaSglangCudaLib:
         )
         if rc != 0:
             raise RuntimeError(f"qsa_reconstruct_prefill_uva_launch failed with rc={rc}")
+
+    def reconstruct_prefill_dense_uva(
+        self,
+        *,
+        host_page_ptrs: torch.Tensor,
+        layer_idx: int,
+        req_to_token: torch.Tensor,
+        req_indices: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        max_prefix: int,
+        out_k: torch.Tensor,
+        out_v: torch.Tensor,
+        page_size: int,
+        quant_tag: int,
+        off_v: int,
+        off_ks: int,
+        off_vs: int,
+        max_blocks: int = 0,
+    ) -> None:
+        B = int(req_indices.shape[0])
+        if B == 0 or max_prefix <= 0:
+            return
+        max_pages = int(host_page_ptrs.shape[1])
+        max_reqs = int(req_to_token.shape[0])
+        max_ctx = int(req_to_token.shape[1])
+        H_kv, D = int(out_k.shape[1]), int(out_k.shape[2])
+        req_i32 = req_indices if req_indices.dtype == torch.int32 and req_indices.is_contiguous() else req_indices.to(dtype=torch.int32).contiguous()
+        cuk_i32 = cu_seqlens_k if cu_seqlens_k.dtype == torch.int32 and cu_seqlens_k.is_contiguous() else cu_seqlens_k.to(dtype=torch.int32).contiguous()
+        plen_i32 = prefix_lens if prefix_lens.dtype == torch.int32 and prefix_lens.is_contiguous() else prefix_lens.to(dtype=torch.int32).contiguous()
+        rtt_i32 = req_to_token if req_to_token.dtype == torch.int32 and req_to_token.is_contiguous() else req_to_token.to(dtype=torch.int32).contiguous()
+        stream = torch.cuda.current_stream(out_k.device).cuda_stream
+        rc = self._recon_dense(
+            host_page_ptrs.data_ptr(), int(layer_idx), max_pages,
+            rtt_i32.data_ptr(), max_reqs, max_ctx,
+            req_i32.data_ptr(), cuk_i32.data_ptr(), plen_i32.data_ptr(),
+            int(max_prefix), B,
+            out_k.data_ptr(), out_v.data_ptr(),
+            int(page_size), H_kv, D,
+            _dtype_tag(out_k.dtype), int(quant_tag), int(off_v), int(off_ks), int(off_vs),
+            int(max_blocks), stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"qsa_reconstruct_prefill_dense_uva_launch failed with rc={rc}")
 
     def clock_admit_fill_and_pack(
         self,
@@ -1312,6 +1771,7 @@ class _QsaSglangCudaLib:
         ref_bit: torch.Tensor,
         clock_hand: torch.Tensor,
         req_owner: torch.Tensor,
+        req_max_slen: torch.Tensor | None = None,
         miss_items: torch.Tensor,
         d_total_misses: torch.Tensor,
         host_page_ptrs: torch.Tensor,
@@ -1320,6 +1780,7 @@ class _QsaSglangCudaLib:
         hot_k: torch.Tensor,
         hot_v: torch.Tensor,
         valid_counts: torch.Tensor,
+        compacted_topk: torch.Tensor | None = None,
         cu_seqlens_k: torch.Tensor | None,
         out_k: torch.Tensor,
         out_v: torch.Tensor,
@@ -1344,17 +1805,26 @@ class _QsaSglangCudaLib:
         max_ctx = int(rtt.shape[1])
         max_miss_items = int(miss_items.shape[0])
         cuk_ptr = cu_seqlens_k.data_ptr() if cu_seqlens_k is not None else 0
+        rms_ptr = req_max_slen.data_ptr() if req_max_slen is not None else 0
+        ctk_ptr = 0
+        if compacted_topk is not None:
+            if not compacted_topk.is_contiguous() or compacted_topk.dtype != torch.int32 or compacted_topk.numel() < batch * topk:
+                raise ValueError(
+                    f"compacted_topk must be contiguous int32 with numel >= {batch * topk}, "
+                    f"got shape={tuple(compacted_topk.shape)} dtype={compacted_topk.dtype}"
+                )
+            ctk_ptr = compacted_topk.data_ptr()
         stream = torch.cuda.current_stream(out_k.device).cuda_stream
         rc = self._admit_pack(
             tk.data_ptr(), sl.data_ptr(), rr.data_ptr(),
             batch, int(rows_per_req), topk, int(zero_fill_cols), int(compress_ratio),
             pool_to_slot.data_ptr(), slot_to_pool.data_ptr(), ref_bit.data_ptr(), clock_hand.data_ptr(),
-            req_owner.data_ptr(),
+            req_owner.data_ptr(), rms_ptr,
             max_reqs, max_pools, W_pools,
             miss_items.data_ptr(), max_miss_items, d_total_misses.data_ptr(),
             host_page_ptrs.data_ptr(), int(layer_idx), max_pages, rtt.data_ptr(), max_ctx,
             hot_k.data_ptr(), hot_v.data_ptr(),
-            valid_counts.data_ptr(), cuk_ptr, out_k.data_ptr(), out_v.data_ptr(),
+            valid_counts.data_ptr(), ctk_ptr, cuk_ptr, out_k.data_ptr(), out_v.data_ptr(),
             int(page_size), H_kv, D, _dtype_tag(out_k.dtype), int(quant_tag),
             int(off_v), int(off_ks), int(off_vs), int(fill_blocks), stream,
         )

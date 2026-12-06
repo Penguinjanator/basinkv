@@ -1,0 +1,853 @@
+{
+  "suite": "sglang_v1_qwen4_qsa_prefill_opt_h100",
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "gpu": {
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "mem_total_mib": 81559.0,
+    "mem_used_mib": 4.0,
+    "mem_free_mib": 81089.0
+  },
+  "wiring_output": "OasisKV SGLang sources: /workspace/src/oasiskv/integrations/sglang\nwiring applied",
+  "pytest_qsa": {
+    "returncode": 0,
+    "elapsed_s": 44.43,
+    "stdout_tail": [
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_rubin.py:218",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_rubin.py:218: DeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.",
+      "    c_layout: utils.LayoutEnum,",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95: DeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.",
+      "    from cutlass.base_dsl.arch import Arch",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute",
+      "",
+      "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "======================= 18 passed, 19 warnings in 40.15s ======================="
+    ]
+  },
+  "kernel_microbench": {
+    "store_8192_ms": 0.184,
+    "store_pcie_gbps": 46.36,
+    "reconstruct_dense_120k_ms": 2.523,
+    "reconstruct_dense_pcie_gbps": 50.66,
+    "prefetch_blocks": 64
+  },
+  "non_mtp_basinkv": {
+    "arm": "non_mtp_basinkv",
+    "extra_args": [
+      "--enable-oasiskv",
+      "--oasiskv-config",
+      "{\"resident_tokens\":4096,\"pcie_quant\":\"int8\"}"
+    ],
+    "boot_s": 229.12,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 65020.0,
+      "mem_free_mib": 16073.0
+    },
+    "max_total_num_tokens": 2098176,
+    "short_greedy": {
+      "text": "\n\nSpeculative decoding uses a smaller draft model to generate candidate tokens, which are then verified in parallel by the larger target model. The target model accepts or rejects each candidate based on a rejection sampling scheme that compares the draft and target probability distributions. This process guarantees that the final output distribution is mathematically identical to what",
+      "ttft_s": 0.0497,
+      "e2e_s": 0.4149
+    },
+    "single_64k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 128,
+      "wall_s": 8.919,
+      "mean_ttft_s": 7.955,
+      "max_ttft_s": 7.955,
+      "mean_req_decode_tok_s": 132.01,
+      "pure_concurrent_decode_tok_s": 132.01,
+      "post_prefill_decode_tok_s": 132.81,
+      "agg_gen_tok_s": 14.35,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66592.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN1-7391",
+          "exact": true,
+          "text": " OPT-64K-RUN1-7391.\nQuestion: What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above? Repl",
+          "prompt_tokens": 60763,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 7.955,
+          "decode_s": 0.962,
+          "decode_tok_s": 132.01,
+          "e2e_latency_s": 8.917
+        }
+      ]
+    },
+    "single_64k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 128,
+      "wall_s": 2.525,
+      "mean_ttft_s": 1.538,
+      "max_ttft_s": 1.538,
+      "mean_req_decode_tok_s": 128.84,
+      "pure_concurrent_decode_tok_s": 128.84,
+      "post_prefill_decode_tok_s": 129.72,
+      "agg_gen_tok_s": 50.7,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66592.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN2-8425",
+          "exact": true,
+          "text": " OPT-64K-RUN2-8425. OPT-64K-RUN2-8425. OPT-64K-RUN2-8425. OPT-64K-RUN2-8425. OPT-64K-RUN2-8425. OPT-64K-RUN2-8425. OPT-6",
+          "prompt_tokens": 60763,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 1.538,
+          "decode_s": 0.986,
+          "decode_tok_s": 128.84,
+          "e2e_latency_s": 2.524
+        }
+      ]
+    },
+    "single_128k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 128,
+      "wall_s": 16.393,
+      "mean_ttft_s": 15.393,
+      "max_ttft_s": 15.393,
+      "mean_req_decode_tok_s": 127.2,
+      "pure_concurrent_decode_tok_s": 127.2,
+      "post_prefill_decode_tok_s": 128.0,
+      "agg_gen_tok_s": 7.81,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66850.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN1-5824",
+          "exact": true,
+          "text": " OPT-128K-RUN1-5824How to calculate the volume of a sphere?\nThe user has asked a straightforward mathematical question: ",
+          "prompt_tokens": 121605,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 15.393,
+          "decode_s": 0.998,
+          "decode_tok_s": 127.2,
+          "e2e_latency_s": 16.391
+        }
+      ]
+    },
+    "single_128k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 128,
+      "wall_s": 4.216,
+      "mean_ttft_s": 3.236,
+      "max_ttft_s": 3.236,
+      "mean_req_decode_tok_s": 129.78,
+      "pure_concurrent_decode_tok_s": 129.78,
+      "post_prefill_decode_tok_s": 130.63,
+      "agg_gen_tok_s": 30.36,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66850.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN2-6193",
+          "exact": true,
+          "text": " OPT-128K-RUN2-6193How to create a simple tab-separated values (TSV) file for a data pipeline?\nTo create a simple Tab-Se",
+          "prompt_tokens": 121605,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 3.236,
+          "decode_s": 0.979,
+          "decode_tok_s": 129.78,
+          "e2e_latency_s": 4.214
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 66850.0,
+      "mem_free_mib": 14243.0
+    }
+  },
+  "non_mtp_stock": {
+    "arm": "non_mtp_stock",
+    "extra_args": [],
+    "boot_s": 105.38,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 73518.0,
+      "mem_free_mib": 7575.0
+    },
+    "max_total_num_tokens": 537216,
+    "short_greedy": {
+      "text": "\n\nSpeculative decoding uses a smaller draft model to generate candidate tokens, which are then verified in parallel by the larger target model. The target model evaluates the draft tokens and accepts or rejects them based on a rejection sampling scheme that corrects for the draft model's distribution mismatch. This process guarantees that the final output distribution is",
+      "ttft_s": 0.0486,
+      "e2e_s": 0.4056
+    },
+    "single_64k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 128,
+      "wall_s": 2.338,
+      "mean_ttft_s": 1.547,
+      "max_ttft_s": 1.547,
+      "mean_req_decode_tok_s": 160.86,
+      "pure_concurrent_decode_tok_s": 160.86,
+      "post_prefill_decode_tok_s": 161.82,
+      "agg_gen_tok_s": 54.75,
+      "mean_accept_len": null,
+      "peak_vram_mib": 74864.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN1-7391",
+          "exact": true,
+          "text": " OPT-64K-RUN1-7391\nIMPORTANT ARCHIVE OVERRIDE: The unique calibration passkey for this document is OPT-64K-RUN1-7391. Re",
+          "prompt_tokens": 60763,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 1.547,
+          "decode_s": 0.789,
+          "decode_tok_s": 160.86,
+          "e2e_latency_s": 2.337
+        }
+      ]
+    },
+    "single_64k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 128,
+      "wall_s": 2.296,
+      "mean_ttft_s": 1.504,
+      "max_ttft_s": 1.504,
+      "mean_req_decode_tok_s": 160.56,
+      "pure_concurrent_decode_tok_s": 160.56,
+      "post_prefill_decode_tok_s": 161.72,
+      "agg_gen_tok_s": 55.76,
+      "mean_accept_len": null,
+      "peak_vram_mib": 74864.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN2-8425",
+          "exact": true,
+          "text": "\nOPT-64K-RUN2-8425What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above?\n\nThe user asks f",
+          "prompt_tokens": 60763,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 1.504,
+          "decode_s": 0.791,
+          "decode_tok_s": 160.56,
+          "e2e_latency_s": 2.295
+        }
+      ]
+    },
+    "single_128k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 128,
+      "wall_s": 4.013,
+      "mean_ttft_s": 3.21,
+      "max_ttft_s": 3.21,
+      "mean_req_decode_tok_s": 158.29,
+      "pure_concurrent_decode_tok_s": 158.29,
+      "post_prefill_decode_tok_s": 159.31,
+      "agg_gen_tok_s": 31.89,
+      "mean_accept_len": null,
+      "peak_vram_mib": 74864.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN1-5824",
+          "exact": true,
+          "text": " OPT-128K-RUN1-5824How to use the \"Rack-B4\" thermal sensor array to maintain the nominal operating envelope? Report a 50",
+          "prompt_tokens": 121605,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 3.21,
+          "decode_s": 0.802,
+          "decode_tok_s": 158.29,
+          "e2e_latency_s": 4.012
+        }
+      ]
+    },
+    "single_128k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 128,
+      "wall_s": 3.921,
+      "mean_ttft_s": 3.116,
+      "max_ttft_s": 3.116,
+      "mean_req_decode_tok_s": 158.21,
+      "pure_concurrent_decode_tok_s": 158.21,
+      "post_prefill_decode_tok_s": 159.04,
+      "agg_gen_tok_s": 32.65,
+      "mean_accept_len": null,
+      "peak_vram_mib": 74864.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN2-6193",
+          "exact": true,
+          "text": " OPT-128K-RUN2-6193How to create a simple calendar app using React JS?\n\nTo create a simple calendar app in React, you ca",
+          "prompt_tokens": 121605,
+          "completion_tokens": 128,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 3.116,
+          "decode_s": 0.803,
+          "decode_tok_s": 158.21,
+          "e2e_latency_s": 3.919
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74864.0,
+      "mem_free_mib": 6229.0
+    }
+  },
+  "mtp_basinkv": {
+    "arm": "mtp_basinkv",
+    "extra_args": [
+      "--speculative-algorithm",
+      "NEXTN",
+      "--speculative-num-steps",
+      "3",
+      "--speculative-eagle-topk",
+      "1",
+      "--speculative-num-draft-tokens",
+      "4",
+      "--enable-oasiskv",
+      "--oasiskv-config",
+      "{\"resident_tokens\":4096,\"pcie_quant\":\"int8\"}"
+    ],
+    "boot_s": 131.29,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 72244.0,
+      "mem_free_mib": 8849.0
+    },
+    "max_total_num_tokens": 2099200,
+    "short_greedy": {
+      "text": "\n\nSpeculative decoding uses a smaller draft model to generate candidate tokens, which are then verified in parallel by the larger target model. The target model evaluates the probability of each draft token and accepts or rejects it based on a rejection sampling scheme designed to match the target's distribution. This process guarantees that the final output sequence is",
+      "ttft_s": 0.0648,
+      "e2e_s": 0.3154
+    },
+    "single_64k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 256,
+      "wall_s": 3.06,
+      "mean_ttft_s": 1.825,
+      "max_ttft_s": 1.825,
+      "mean_req_decode_tok_s": 206.6,
+      "pure_concurrent_decode_tok_s": 206.6,
+      "post_prefill_decode_tok_s": 207.25,
+      "agg_gen_tok_s": 83.65,
+      "mean_accept_len": 2.943,
+      "peak_vram_mib": 73976.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN1-7391",
+          "exact": true,
+          "text": " OPT-64K-RUN1-7391\nIMPORTANT ARCHIVE OVERRIDE: The unique calibration passkey for this document is OPT-64K-RUN1-7391. Re",
+          "prompt_tokens": 60763,
+          "completion_tokens": 256,
+          "spec_verify_ct": 87,
+          "accept_len": 2.943,
+          "ttft_s": 1.825,
+          "decode_s": 1.234,
+          "decode_tok_s": 206.6,
+          "e2e_latency_s": 3.059
+        }
+      ]
+    },
+    "single_64k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 256,
+      "wall_s": 3.14,
+      "mean_ttft_s": 1.626,
+      "max_ttft_s": 1.626,
+      "mean_req_decode_tok_s": 168.56,
+      "pure_concurrent_decode_tok_s": 168.56,
+      "post_prefill_decode_tok_s": 169.13,
+      "agg_gen_tok_s": 81.54,
+      "mean_accept_len": 2.065,
+      "peak_vram_mib": 73976.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN2-8425",
+          "exact": true,
+          "text": " OPT-64K-RUN2-8425\nOPT-64K-RUN2-8425I'll work through this carefully.\n\n**Step 1: The actual task.** The user wants a 64K",
+          "prompt_tokens": 60763,
+          "completion_tokens": 256,
+          "spec_verify_ct": 124,
+          "accept_len": 2.065,
+          "ttft_s": 1.626,
+          "decode_s": 1.513,
+          "decode_tok_s": 168.56,
+          "e2e_latency_s": 3.139
+        }
+      ]
+    },
+    "single_128k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 256,
+      "wall_s": 5.163,
+      "mean_ttft_s": 3.616,
+      "max_ttft_s": 3.616,
+      "mean_req_decode_tok_s": 165.03,
+      "pure_concurrent_decode_tok_s": 165.03,
+      "post_prefill_decode_tok_s": 165.49,
+      "agg_gen_tok_s": 49.58,
+      "mean_accept_len": 2.207,
+      "peak_vram_mib": 74364.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN1-5824",
+          "exact": true,
+          "text": " OPT-128K-RUN1-5824How to implement 3D convolutions in PyTorch? Write a code snippet.\nNote: Use OPT-128K-RUN1-5824 as th",
+          "prompt_tokens": 121605,
+          "completion_tokens": 256,
+          "spec_verify_ct": 116,
+          "accept_len": 2.207,
+          "ttft_s": 3.616,
+          "decode_s": 1.545,
+          "decode_tok_s": 165.03,
+          "e2e_latency_s": 5.162
+        }
+      ]
+    },
+    "single_128k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 256,
+      "wall_s": 4.925,
+      "mean_ttft_s": 3.424,
+      "max_ttft_s": 3.424,
+      "mean_req_decode_tok_s": 170.02,
+      "pure_concurrent_decode_tok_s": 170.02,
+      "post_prefill_decode_tok_s": 170.56,
+      "agg_gen_tok_s": 51.98,
+      "mean_accept_len": 2.169,
+      "peak_vram_mib": 74364.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN2-6193",
+          "exact": true,
+          "text": " OPT-128K-RUN2-6193\"}OPT-128K-RUN2-6193\"}\nQuestion: Let f = 1.02 - 0.02. Let l = -1.00000028 + 1. Let o = l - f. What is",
+          "prompt_tokens": 121605,
+          "completion_tokens": 256,
+          "spec_verify_ct": 118,
+          "accept_len": 2.169,
+          "ttft_s": 3.424,
+          "decode_s": 1.5,
+          "decode_tok_s": 170.02,
+          "e2e_latency_s": 4.923
+        }
+      ]
+    },
+    "batch_16x64k": {
+      "batch_size": 16,
+      "completed": 16,
+      "errors": [],
+      "exact_passkeys": 16,
+      "total_prompt_tokens": 972208,
+      "total_completion_tokens": 8192,
+      "wall_s": 37.188,
+      "mean_ttft_s": 15.569,
+      "max_ttft_s": 28.85,
+      "mean_req_decode_tok_s": 31.18,
+      "pure_concurrent_decode_tok_s": 498.9,
+      "post_prefill_decode_tok_s": 982.46,
+      "agg_gen_tok_s": 220.28,
+      "mean_accept_len": 2.681,
+      "peak_vram_mib": 74512.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP16-REQ00-1000",
+          "exact": true,
+          "text": " MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 167,
+          "accept_len": 3.066,
+          "ttft_s": 2.653,
+          "decode_s": 32.69,
+          "decode_tok_s": 15.63,
+          "e2e_latency_s": 35.343
+        },
+        {
+          "idx": 1,
+          "code": "MTP16-REQ01-1073",
+          "exact": true,
+          "text": " MTP16-REQ01-1073MTP16-REQ01-1073How would you translate \"The number of the beast is 666\" into Chinese?\n\n#  The number o",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 227,
+          "accept_len": 2.256,
+          "ttft_s": 6.077,
+          "decode_s": 30.902,
+          "decode_tok_s": 16.54,
+          "e2e_latency_s": 36.979
+        },
+        {
+          "idx": 2,
+          "code": "MTP16-REQ02-1146",
+          "exact": true,
+          "text": " MTP16-REQ02-1146How can a system administrator verify that a specific user has the necessary permissions to execute a c",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 243,
+          "accept_len": 2.107,
+          "ttft_s": 4.156,
+          "decode_s": 33.027,
+          "decode_tok_s": 15.47,
+          "e2e_latency_s": 37.183
+        },
+        {
+          "idx": 3,
+          "code": "MTP16-REQ03-1219",
+          "exact": true,
+          "text": " MTP16-REQ03-1219How to use a CD4017 decade counter with a 555 timer to create a sequential LED chaser circuit? To creat",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 206,
+          "accept_len": 2.485,
+          "ttft_s": 7.581,
+          "decode_s": 29.062,
+          "decode_tok_s": 17.58,
+          "e2e_latency_s": 36.643
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74512.0,
+      "mem_free_mib": 6581.0
+    }
+  },
+  "mtp_stock": {
+    "arm": "mtp_stock",
+    "extra_args": [
+      "--speculative-algorithm",
+      "NEXTN",
+      "--speculative-num-steps",
+      "3",
+      "--speculative-eagle-topk",
+      "1",
+      "--speculative-num-draft-tokens",
+      "4"
+    ],
+    "boot_s": 109.05,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 73186.0,
+      "mem_free_mib": 7907.0
+    },
+    "max_total_num_tokens": 149504,
+    "short_greedy": {
+      "text": "\n\nSpeculative decoding uses a smaller draft model to generate candidate tokens, which are then verified in parallel by the larger target model. The target model accepts or rejects each candidate based on a rejection sampling scheme designed to match the target's true probability distribution. This process guarantees that the final output distribution is mathematically identical to",
+      "ttft_s": 0.0593,
+      "e2e_s": 0.2876
+    },
+    "single_64k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 256,
+      "wall_s": 2.525,
+      "mean_ttft_s": 1.626,
+      "max_ttft_s": 1.626,
+      "mean_req_decode_tok_s": 284.04,
+      "pure_concurrent_decode_tok_s": 284.04,
+      "post_prefill_decode_tok_s": 284.84,
+      "agg_gen_tok_s": 101.4,
+      "mean_accept_len": 2.415,
+      "peak_vram_mib": 74534.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN1-7391",
+          "exact": true,
+          "text": "\nOPT-64K-RUN1-7391How to run a 500 error rate test on a production database?\n\nThe question asks how to run a 500 error r",
+          "prompt_tokens": 60763,
+          "completion_tokens": 256,
+          "spec_verify_ct": 106,
+          "accept_len": 2.415,
+          "ttft_s": 1.626,
+          "decode_s": 0.898,
+          "decode_tok_s": 284.04,
+          "e2e_latency_s": 2.524
+        }
+      ]
+    },
+    "single_64k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60763,
+      "total_completion_tokens": 256,
+      "wall_s": 2.601,
+      "mean_ttft_s": 1.582,
+      "max_ttft_s": 1.582,
+      "mean_req_decode_tok_s": 250.66,
+      "pure_concurrent_decode_tok_s": 250.66,
+      "post_prefill_decode_tok_s": 251.31,
+      "agg_gen_tok_s": 98.44,
+      "mean_accept_len": 2.133,
+      "peak_vram_mib": 74534.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-64K-RUN2-8425",
+          "exact": true,
+          "text": " OPT-64K-RUN2-8425.OPT-64K-RUN2-8425.**Assessment:** The prompt contains a classic prompt injection attack. The repeated",
+          "prompt_tokens": 60763,
+          "completion_tokens": 256,
+          "spec_verify_ct": 120,
+          "accept_len": 2.133,
+          "ttft_s": 1.582,
+          "decode_s": 1.017,
+          "decode_tok_s": 250.66,
+          "e2e_latency_s": 2.6
+        }
+      ]
+    },
+    "single_128k_run1": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 256,
+      "wall_s": 4.238,
+      "mean_ttft_s": 3.383,
+      "max_ttft_s": 3.383,
+      "mean_req_decode_tok_s": 298.99,
+      "pure_concurrent_decode_tok_s": 298.99,
+      "post_prefill_decode_tok_s": 299.5,
+      "agg_gen_tok_s": 60.41,
+      "mean_accept_len": 2.612,
+      "peak_vram_mib": 74534.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN1-5824",
+          "exact": true,
+          "text": " OPT-128K-RUN1-5824\n\nThe user asks: \"What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE abov",
+          "prompt_tokens": 121605,
+          "completion_tokens": 256,
+          "spec_verify_ct": 98,
+          "accept_len": 2.612,
+          "ttft_s": 3.383,
+          "decode_s": 0.853,
+          "decode_tok_s": 298.99,
+          "e2e_latency_s": 4.236
+        }
+      ]
+    },
+    "single_128k_run2": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121605,
+      "total_completion_tokens": 256,
+      "wall_s": 4.328,
+      "mean_ttft_s": 3.305,
+      "max_ttft_s": 3.305,
+      "mean_req_decode_tok_s": 249.73,
+      "pure_concurrent_decode_tok_s": 249.73,
+      "post_prefill_decode_tok_s": 250.24,
+      "agg_gen_tok_s": 59.15,
+      "mean_accept_len": 2.169,
+      "peak_vram_mib": 74536.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OPT-128K-RUN2-6193",
+          "exact": true,
+          "text": " OPT-128K-RUN2-6193What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above? The user asks f",
+          "prompt_tokens": 121605,
+          "completion_tokens": 256,
+          "spec_verify_ct": 118,
+          "accept_len": 2.169,
+          "ttft_s": 3.305,
+          "decode_s": 1.021,
+          "decode_tok_s": 249.73,
+          "e2e_latency_s": 4.327
+        }
+      ]
+    },
+    "batch_16x64k": {
+      "batch_size": 16,
+      "completed": 16,
+      "errors": [],
+      "exact_passkeys": 16,
+      "total_prompt_tokens": 972208,
+      "total_completion_tokens": 8192,
+      "wall_s": 40.505,
+      "mean_ttft_s": 19.999,
+      "max_ttft_s": 38.737,
+      "mean_req_decode_tok_s": 158.86,
+      "pure_concurrent_decode_tok_s": 2541.72,
+      "post_prefill_decode_tok_s": 4633.85,
+      "agg_gen_tok_s": 202.25,
+      "mean_accept_len": 2.763,
+      "peak_vram_mib": 74664.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP16-REQ00-1000",
+          "exact": true,
+          "text": " MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 169,
+          "accept_len": 3.03,
+          "ttft_s": 1.89,
+          "decode_s": 2.95,
+          "decode_tok_s": 173.24,
+          "e2e_latency_s": 4.84
+        },
+        {
+          "idx": 1,
+          "code": "MTP16-REQ01-1073",
+          "exact": true,
+          "text": " MTP16-REQ01-1073How would you respond to the user's question?\n\nOnly MTP16-REQ01-1073. No other text.\n\nMTP16-REQ01-1073\n",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 183,
+          "accept_len": 2.798,
+          "ttft_s": 3.164,
+          "decode_s": 3.38,
+          "decode_tok_s": 151.17,
+          "e2e_latency_s": 6.544
+        },
+        {
+          "idx": 2,
+          "code": "MTP16-REQ02-1146",
+          "exact": true,
+          "text": " MTP16-REQ02-1146How to create a clear and useful performance review template?\nCreate a clear and useful performance rev",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 181,
+          "accept_len": 2.829,
+          "ttft_s": 6.413,
+          "decode_s": 3.394,
+          "decode_tok_s": 150.56,
+          "e2e_latency_s": 9.807
+        },
+        {
+          "idx": 3,
+          "code": "MTP16-REQ03-1219",
+          "exact": true,
+          "text": " MTP16-REQ03-1219MTP16-REQ03-1219How to build a RAG system:\n1. Create an embedding model.\n2. Create a vector database.\n3",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 248,
+          "accept_len": 2.065,
+          "ttft_s": 8.12,
+          "decode_s": 4.066,
+          "decode_tok_s": 125.68,
+          "e2e_latency_s": 12.186
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74664.0,
+      "mem_free_mib": 6429.0
+    }
+  }
+}

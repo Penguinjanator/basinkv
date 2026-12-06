@@ -1,6 +1,6 @@
 # BasinKV for SGLang
 
-Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned tag `v1.0.0` `168f85b3a1d85935da845cef2dd7fdd777329db1`, plus the official `qwen4` PR `#55182` branch `b69214f35e86050e9e7663fefb0836c2b630b323` / `lmsysorg/sglang:qwen4` for public `Qwen/Qwen4-35B-A3B` checkpoints), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, Native QSA-guided `Qwen4-35B-A3B` sparse KV offload (`OasisQSAFullKVPool` + `OasisQSAAttnBackend`), SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching and session spill/restore (including paged `SWAKVPool` SWA hybrids; `swa_req_ring=True`, Inkling 2 `rel_extent > 0`, and Native QSA currently require `cache_mode = "off"`).
+Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned tag `v1.0.0` `168f85b3a1d85935da845cef2dd7fdd777329db1`, plus the official `qwen4` PR `#55182` branch `b69214f35e86050e9e7663fefb0836c2b630b323` / `lmsysorg/sglang:qwen4` for public `Qwen/Qwen4-35B-A3B` checkpoints), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, Native QSA-guided `Qwen4-35B-A3B` sparse KV offload (`OasisQSAFullKVPool` + `OasisQSAAttnBackend`, including multimodal/vision, `NEXTN` MTP, `OKQ2` RAM/NVMe prefix caching with MTP bigram keying and `TP > 1` consensus), SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` / `OKQ2` RAM/NVMe prefix caching and session spill/restore (`swa_req_ring=True` and Inkling 2 `rel_extent > 0` currently require `cache_mode = "off"`).
 
 For v0.1 compatibility, server flags and Python modules retain the `oasiskv` namespace.
 
@@ -92,7 +92,7 @@ The same config works for `google/gemma-4-E4B-it` (Shared-KV tail layers are ded
 
 For Qwen4 models with a native compressed QSA indexer (`QSATokenToKVPool`), BasinKV attaches automatically when you pass `--enable-oasiskv --disable-radix-cache` without changing `--attention-backend` (keep SGLang's default `fa3` / `QwenSparseAttnBackend` and `--page-size 64`). BasinKV preserves the model's exact learned QSA indexer on GPU (`--qsa-indexer-dtype fp8_e4m3`, 320 B/tok) while offloading full KV to pinned host INT8 (`pcie_quant: "int8"`, 10.4 KB/tok) or lossless BF16/FP16 (`pcie_quant: "none"`) behind a bounded GPU CLOCK working set (`resident_tokens: 4096` = 80 MiB/req across 10 QSA layers).
 
-Phase 2 adds **native `NEXTN` / `EAGLE` MTP speculative decoding** (both 10-layer target and 1-layer draft QSA pools share `OasisQSAPagedAllocator` in lockstep; pass `--mamba-ssm-dtype float32`, required by FlashInfer's `gated_delta_rule_mtp` kernel, and `--speculative-eagle-topk 1`), **tiered RAM/NVMe prefix caching (`OKQ2`)** (`cache_mode` in `{"off", "ram", "nvme", "mixed"}`, atomically snapshotting page-aligned host KV + GPU compressed QSA K + full `MambaPool`/PLE sibling state with header+payload CRC32 and async background NVMe writes), and **high concurrency (`--max-running-requests 32`)**. Combining QSA MTP + QSA prefix cache simultaneously, multi-rank (`tp > 1` / `pp > 1`) QSA prefix caching, `wht_int4`, `DFLASH`, PD disaggregation, hierarchical cache, and CP/DCP are rejected cleanly at startup.
+Phase 2 & 3 add **native `NEXTN` / `EAGLE` MTP speculative decoding** (both 10-layer target and 1-layer draft QSA pools share `OasisQSAPagedAllocator` in lockstep; pass `--mamba-ssm-dtype float32`, required by FlashInfer's `gated_delta_rule_mtp` kernel, and `--speculative-eagle-topk 1`), **tiered RAM/NVMe prefix caching (`OKQ2`)** (`cache_mode` in `{"off", "ram", "nvme", "mixed"}`, atomically snapshotting page-aligned host KV + GPU compressed QSA K + full `MambaPool`/PLE sibling state + 1-layer MTP draft pool under EAGLE bigram keying with header+payload CRC32, async background NVMe writes, and `TP > 1` `all_reduce(MIN)` consensus + rollback), **async ping-pong prefill prefetch + vectorized `D = 256` INT8 UVA kernels** (+2.3% to +3.9% warm TTFT vs stock), **vision / multimodal inputs** (byte-identical vs stock; multimodal requests automatically bypass `OKQ2`), and **high concurrency (`--max-running-requests 32`)**. Pipeline parallelism (`pp_size > 1`) with `OKQ2`, `--enable-dp-attention` with `OKQ2`, `--enable-two-batch-overlap` / `--enable-single-batch-overlap`, `wht_int4`, `DFLASH`, PD disaggregation, hierarchical cache, and CP/DCP are rejected cleanly at startup.
 
 ```bash
 # Base high-concurrency serving on `lmsysorg/sglang:qwen4` (use --max-running-requests 32 for 4.20M KV tokens):
@@ -114,21 +114,23 @@ python3 -m sglang.launch_server \
   --speculative-num-draft-tokens 4 --mem-fraction-static 0.85 --trust-remote-code \
   --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8"}'
 
-# With tiered RAM + NVMe OKQ2 prefix caching (persists across server restarts):
+# With tiered RAM + NVMe OKQ2 prefix caching (also works combined with NEXTN MTP flags above and TP > 1):
 python3 -m sglang.launch_server \
   --model-path Qwen/Qwen4-35B-A3B-FP8 --context-length 131072 --max-running-requests 16 \
   --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding \
   --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer \
-  --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 \
-  --mem-fraction-static 0.85 --trust-remote-code \
+  --linear-attn-decode-backend flashinfer --mamba-ssm-dtype float32 \
+  --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 --mem-fraction-static 0.85 --trust-remote-code \
   --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8","cache_mode":"mixed","prefix_cache_dir":"/nvme/basinkv_qsa","prefix_cache_ram_gb":8.0,"prefix_cache_nvme_gb":64.0}'
 ```
 
 On 1x H100-80GB (`Qwen/Qwen4-35B-A3B-FP8`, `lmsysorg/sglang:qwen4`):
-- **Base (`--max-running-requests 16`):** 3.91x KV capacity (2,098,176 vs 537,216 tokens), 8.05 GiB less VRAM (65.19 vs 73.24 GiB peak), 1.48x pure concurrent decode at `B = 12 x 128K` (759.9 vs 515.1 tok/s in 1 wave vs 3 stock waves), 1.08x at `B = 16 x 64K` (908.3 vs 842.5 tok/s), 30/30 exact passkeys.
+- **Base (`--max-running-requests 16`):** 3.91x KV capacity (2,098,176 vs 537,216 tokens), 8.05 GiB less VRAM (65.19 vs 73.24 GiB peak), **+2.3% to +3.9%** warm prefill TTFT vs stock (async ping-pong UVA prefetch + vectorized `D = 256` INT8 kernels), 1.48x pure concurrent decode at `B = 12 x 128K` (759.9 vs 515.1 tok/s in 1 wave vs 3 stock waves), 1.08x at `B = 16 x 64K` (908.3 vs 842.5 tok/s), 30/30 exact passkeys.
 - **High concurrency (`--max-running-requests 32`):** 7.81x KV capacity (4,196,352 tokens), single-wave `B = 32 x 64K` (1,944,608 active prompt tokens + 8,192 gen tokens), 982.6 tok/s post-prefill concurrent decode, 32/32 exact passkeys at 67.75 GiB peak VRAM (11.44 GiB still free).
-- **`NEXTN` MTP (`3/1/4`):** **14.04x** KV capacity (2,099,200 vs 149,504 stock tokens, -0.35 GiB peak VRAM), 198.3 tok/s single-64K decode (2.844 accept length; 171.3 tok/s at 128K), single-wave `B = 16 x 64K` (750.7 tok/s post-prefill, 2.732 mean accept length), 18/18 exact passkeys.
-- **`OKQ2` RAM/NVMe prefix cache (58.6K doc):** **18.5x** faster TTFT on warm RAM shared-doc queries (0.181 s vs 3.352 s cold), **17.5x** on multi-turn follow-ups (0.192 s), 0.513 s mean TTFT on batched `B = 4 x 64K` (4/4 exact), and **5.49x** faster TTFT on fresh-process NVMe restart reload (0.611 s, CRC32-verified, 1/1 exact).
+- **`NEXTN` MTP (`3/1/4`):** **14.04x** KV capacity (2,099,200 vs 149,504 stock tokens, lower VRAM: 74,512 vs 74,664 MiB), **beats Stock E2E on `B = 16 x 64K` across every metric**: **37.19 s vs 40.51 s wall (-8.2%)**, **15.57 s vs 20.00 s mean TTFT (-22.2%)**, **220.28 vs 202.25 tok/s agg gen (+8.9%)**, **982.46 tok/s** post-prefill decode, 24/24 exact passkeys.
+- **`OKQ2` RAM/NVMe prefix cache (58.6K doc, standalone & combined with MTP):** Standalone hits **18.5x** faster warm RAM TTFT (0.181 s vs 3.352 s cold), **17.5x** multi-turn (0.192 s), and **5.49x** fresh-process NVMe restart reload (0.611 s); combined with `NEXTN` MTP `3/1/4` hits **0.272 s** warm RAM (238.6 tok/s, 2.91 accept length; **7.87x** vs warm cold on `doc2`), **0.676 s** mean TTFT on `B = 4 x 64K`, and **0.608-0.712 s** cross-restart NVMe reload (11/11 exact passkeys).
+- **Vision / Multimodal:** byte-identical greedy output vs stock on single-image, 3-image + 22.8K text/passkey (straddling chunk boundary), and mixed image+text waves (both base and `NEXTN` MTP), with automatic `OKQ2` bypass for image requests.
 
 ---
 

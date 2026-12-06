@@ -136,6 +136,11 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
             raise ValueError(
                 "--enable-oasiskv with QSA does not support --enable-hierarchical-cache."
             )
+        if getattr(cfg, "enable_two_batch_overlap", False) or getattr(cfg, "enable_single_batch_overlap", False):
+            raise ValueError(
+                "--enable-oasiskv with QSA does not support two-batch/single-batch overlap "
+                "(--enable-two-batch-overlap / --enable-single-batch-overlap)."
+            )
         if (
             int(getattr(cfg, "attn_dcp_size", 1) or 1) > 1
             or int(getattr(cfg, "prefill_cp_size", 1) or 1) > 1
@@ -151,14 +156,17 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
             compress_ratio=_qsa_prof.compress_ratio,
             indexer_budget=_qsa_prof.budget,
         )
-        if _qsa_cfg.cache_mode != "off" and (
-            int(getattr(cfg, "tp_size", 1) or 1) > 1
-            or int(getattr(cfg, "pp_size", 1) or 1) > 1
-        ):
+        # tp_size > 1 is supported: OasisQSAPrefixCoordinator agrees on hit lengths with
+        # all_reduce(MIN) over the TP CPU group and rolls back partial restores.
+        if _qsa_cfg.cache_mode != "off" and int(getattr(cfg, "pp_size", 1) or 1) > 1:
             raise ValueError(
                 "--enable-oasiskv with QSA prefix caching (cache_mode="
-                f"{_qsa_cfg.cache_mode!r}) currently requires tp_size=1 and pp_size=1 "
-                "(multi-rank hit-length consensus is not yet implemented)."
+                f"{_qsa_cfg.cache_mode!r}) does not support pipeline parallelism (--pp-size > 1)."
+            )
+        if _qsa_cfg.cache_mode != "off" and getattr(cfg, "enable_dp_attention", False):
+            raise ValueError(
+                "--enable-oasiskv with QSA prefix caching does not support --enable-dp-attention "
+                "(DP ranks schedule different requests, so TP hit-length consensus would deadlock)."
             )
         _spec_alg = cfg.speculative_algorithm
         if _spec_alg is not None and str(_spec_alg).upper() != "NONE":
@@ -167,11 +175,8 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
                 raise ValueError(
                     f"--enable-oasiskv with QSA supports NEXTN/EAGLE MTP speculative decoding only, got {_spec_alg!r}."
                 )
-            if _qsa_cfg.cache_mode != "off":
-                raise ValueError(
-                    "--enable-oasiskv with QSA does not yet combine speculative/MTP decoding with "
-                    f"cache_mode={_qsa_cfg.cache_mode!r}; disable one of them."
-                )
+            # MTP + cache_mode != "off" is supported: OKQ2 checkpoints also carry the 1-layer
+            # draft QSA pool, keyed on the bigram tail token the draft consumed.
     elif backends != {"oasiskv"}:
         raise ValueError(
             f"--enable-oasiskv requires --attention-backend oasiskv, got {sorted(backends)}."
@@ -1296,6 +1301,8 @@ edit("model_executor/model_runner.py",
                     tp_size=int(getattr(_par, "tp_size", 1) or 1),
                     pp_rank=int(getattr(_par, "pp_rank", 0) or 0),
                     pp_size=int(getattr(_par, "pp_size", 1) or 1),
+                    expect_draft=not self.spec_algorithm.is_none(),
+                    tp_group=getattr(getattr(_par, "tp_group", None), "cpu_group", None),
                 )
             return
         oasis_pool = (
@@ -1454,7 +1461,12 @@ edit("speculative/eagle_worker_common.py",
         if post_verify_graphs is None or clears_c128
 ''',
 '''    clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
-    has_oasiskv = getattr(target_worker.model_runner, "oasiskv_coordinator", None) is not None
+    _oasis_coord = getattr(target_worker.model_runner, "oasiskv_coordinator", None)
+    # Native QSA's OasisQSAPrefixCoordinator has no post-verify commit (QSA verify KV is
+    # written straight to host pages), so it keeps SGLang's post-verify graphs.
+    has_oasiskv = _oasis_coord is not None and not getattr(
+        _oasis_coord, "is_oasiskv_qsa", False
+    )
     # SGLang's post-verify graphs when they are on, for a batch they can replay;
     # they skip the c128 / OasisKV post-verify commit below, so disable them when active.
     post = (
@@ -1474,6 +1486,8 @@ edit("speculative/eagle_worker_common.py",
             accept_indices=accept_index,
         )
     oasiskv = getattr(target_worker.model_runner, "oasiskv_coordinator", None)
+    if getattr(oasiskv, "is_oasiskv_qsa", False):
+        oasiskv = None  # QSA prefix coordinator: nothing to commit post-verify
     if oasiskv is not None and not batch.forward_mode.is_idle():
         # deliberate: one host read of accept_lens per verify step (linear spec only).
         rows_cpu = (
@@ -2217,6 +2231,11 @@ edit("managers/schedule_batch.py",
                         _matched = 0
                         try:
                             if _oasis_is_qsa:
+                                _ps_qsa = max(1, int(getattr(self.token_to_kv_pool_allocator, "page_size", 1)))
+                                _rem_after = max(1, len(_full_fill) - int(_hit[0]))
+                                if _r.extend_end is not None and _r.extend_end > 0:
+                                    _rem_after = min(_rem_after, max(1, int(_r.extend_end)))
+                                _min_free_after = ((_rem_after + _ps_qsa - 1) // _ps_qsa + 1) * _ps_qsa
                                 _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
                                     _full_fill,
                                     _row,
@@ -2225,6 +2244,7 @@ edit("managers/schedule_batch.py",
                                     extra_key=_extra_key,
                                     max_prefix_len=_max_pref,
                                     prematched=_hit,
+                                    min_free_after_restore=_min_free_after,
                                 )
                             else:
                                 _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
@@ -2246,6 +2266,16 @@ edit("managers/schedule_batch.py",
                                 if _r.extend_end >= len(_full_fill) and getattr(self, "chunked_req", None) is _r:
                                     self.chunked_req = None
                                     self.contains_last_prefill_chunk = True
+                                if hasattr(self, "chunked_req_next_prompt_token"):
+                                    # EAGLE/NEXTN draft extend reads this as the last-position tail
+                                    # token; it was computed from the pre-restore extend_end.
+                                    self.chunked_req_next_prompt_token = (
+                                        _compute_chunked_req_next_prompt_token(
+                                            self.chunked_req,
+                                            getattr(self.model_config, "token_id_vocab_size", None)
+                                            or self.model_config.vocab_size,
+                                        )
+                                    )
         input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
 ''')
 
@@ -2257,7 +2287,7 @@ if _ic_path.exists():
     _ic_anchor = "        full_available = ps.full_available_size\n"
     _ic_repl = (
         "        full_available = ps.full_available_size\n"
-        '        if getattr(allocator, "is_oasiskv", False):\n'
+        '        if getattr(allocator, "is_oasiskv", False) or getattr(allocator, "is_oasiskv_qsa", False):\n'
         "            full_available = allocator.conserve_available_size()\n"
     )
     if _ic_anchor in _ic_src:
@@ -2268,7 +2298,8 @@ if _ic_path.exists():
         _ic_old = "            available=ps.full_available_size,\n"
         _ic_new = (
             '            available=(self.token_to_kv_pool_allocator.conserve_available_size() '
-            'if getattr(self.token_to_kv_pool_allocator, "is_oasiskv", False) '
+            'if (getattr(self.token_to_kv_pool_allocator, "is_oasiskv", False) '
+            'or getattr(self.token_to_kv_pool_allocator, "is_oasiskv_qsa", False)) '
             'else ps.full_available_size),\n'
         )
         if _ic_old in _ic_src:
@@ -2410,6 +2441,21 @@ edit("mem_cache/kv_cache_configurator.py",
             token_to_kv_pool_allocator.register_draft_pool(
                 token_to_kv_pool.full_kv_pool
             )
+            # MTP + OKQ2: hand the draft QSATokenToKVPool to the target's prefix coordinator
+            # (or stash it for a coordinator created later) so checkpoints carry draft KV.
+            _oasis_drafts = getattr(
+                token_to_kv_pool_allocator, "_oasiskv_qsa_draft_kv_pools", None
+            )
+            if _oasis_drafts is None:
+                _oasis_drafts = []
+                token_to_kv_pool_allocator._oasiskv_qsa_draft_kv_pools = _oasis_drafts
+            if token_to_kv_pool not in _oasis_drafts:
+                _oasis_drafts.append(token_to_kv_pool)
+            _oasis_coord = getattr(
+                token_to_kv_pool_allocator, "_oasiskv_qsa_prefix_coordinator", None
+            )
+            if _oasis_coord is not None:
+                _oasis_coord.register_draft_qsa_kv_pool(token_to_kv_pool)
         if token_to_kv_pool_allocator is None:
 ''')
 

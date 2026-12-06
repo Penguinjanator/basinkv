@@ -1244,3 +1244,84 @@ Cross-vendor read-only reviews (Step 5 and Claude Opus) caught 4 startup/lifecyc
 | **Post-batch idle leak invariant** | `post_idle_alive = true` | **`post_idle_alive = true`** (**30/30** exact passkeys) | Zero leaks |
 
 - **Tradeoff note:** Warm chunked prefill adds ~22-25% PCIe reconstruction overhead (64K: ~1.8-2.2 s vs 1.4-1.8 s stock; 128K: ~4.0 s vs 3.1-3.3 s stock), so on short 512-token bursts E2E wall time is 14-21% longer than stock even though BasinKV's pure concurrent decode phase is already 1.08x-1.48x faster by avoiding stock's 2-wave and 3-wave serialization. Longer decode generations or higher `--max-running-requests` convert the pure-decode win directly into an E2E wall-time win.
+
+---
+
+### 8.30 SGLang Native QSA Phase 2 (`Qwen4-35B-A3B-FP8` on H100-80GB): `NEXTN` MTP, `OKQ2` RAM/NVMe Prefix Caching, and `B = 32 x 64K` (1.94M Active Tokens)
+
+- **Artifact:** `benchmarks/oasiskv/results/sglang_v1_qwen4_h100_qsa_phase2.json` (`benchmarks/oasiskv/modal_sglang_qwen4_qsa_phase2.py`)
+- **Environment:** 1x NVIDIA H100-80GB HBM3, `lmsysorg/sglang:qwen4` (`Qwen/Qwen4-35B-A3B-FP8`), `--context-length 131072 --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer --mem-fraction-static 0.85`.
+- **H100 Unit & CUDA-Graph Suite (`tests/test_sglang_qsa.py`):** **13/13 PASSED** in 44.98 s (including CUDA parity + CUDA graph capture/replay, MTP target+draft lockstep allocator backing, and `OKQ2` RAM/NVMe cross-restart reload, header+payload CRC32 corruption checks, `extra_key` isolation, and page-alignment guards).
+
+#### Arm 1 — Paired `NEXTN` MTP (`3/1/4`, `--mamba-ssm-dtype float32`, `--max-running-requests 16`)
+FlashInfer's `gated_delta_rule_mtp` kernel requires `--mamba-ssm-dtype float32` on both Stock and BasinKV. Under FP32 SSM state + 1-layer MTP draft KV, Stock SGLang's KV pool shrinks to 149,504 tokens (at most 2 concurrent 64K sessions), whereas BasinKV offloads both the 10-layer target and 1-layer draft QSA pools in lockstep over `OasisQSAPagedAllocator`:
+
+| Metric | Stock SGLang `qwen4` + MTP | BasinKV QSA INT8 + MTP | Delta / Note |
+|---|---:|---:|---|
+| `max_total_num_tokens` (KV cap) | 149,504 | **2,099,200** | **14.04x capacity** |
+| Peak GPU VRAM (`B = 16 x 64K`) | 72.91 GiB (74,662 MiB) | **72.56 GiB** (74,302 MiB) | **-0.35 GiB** (14.04x more KV) |
+| Short greedy `spec_accept_length` | 2.286 | **2.286** | Exact match |
+| Single 64K decode / accept length / passkey | 243.0 tok/s / 2.065 / 1/1 | **198.3 tok/s** / **2.844** / **1/1** | +48% vs non-MTP 134 tok/s |
+| Single 128K decode / accept length / passkey | 297.2 tok/s / 2.612 / 1/1 | **171.3 tok/s** / **2.667** / **1/1** | 1/1 exact |
+| `B = 16 x 64K` (972K prompt, 512 gen/req) | 8 waves of 2 reqs (41.9 s wall, 2.598 acc, 16/16) | **1 concurrent wave** (52.1 s wall, **750.7 tok/s** post-prefill, **2.732 acc**, **16/16**) | Holds all 16 x 64K live simultaneously; `post_idle_alive = true` |
+
+#### Arm 2 — Tiered RAM / NVMe Prefix Caching (`OKQ2`, 58.6K Shared Multi-Needle Document)
+Atomically snapshots and restores page-aligned host KV pages, GPU compressed QSA indexer K, and full `MambaPool` state (conv, temporal, sibling PLE short-conv & n-gram pools) with header + payload CRC32 integrity and a non-blocking background NVMe writer (`cache_mode = "mixed"` -> clean server restart -> fresh process `cache_mode = "nvme"`):
+
+| Probe (58,597-58,628 tok prompt) | TTFT | Speedup vs Cold | Decode | Exact Passkeys | Peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| Cold 64K prefill (`qA`, saves 57,344-tok `OKQ2` 617.8 MiB) | 3.352 s | 1.00x | 133.5 tok/s | 1/1 (`ALPHA`) | 65.10 GiB |
+| Warm RAM hit (`qB`, same doc + different question) | **0.181 s** | **18.5x faster** | 133.4 tok/s | **1/1** (`BETA`) | 65.10 GiB |
+| Warm RAM multi-turn follow-up (`q_turn2`, 58,628 tok) | **0.192 s** | **17.5x faster** | 134.3 tok/s | **1/1** (`DELTA`) | 65.10 GiB |
+| Warm RAM batched `B = 4 x 64K` (234K total prompt tokens) | **0.513 s** mean (1.540 s wall all 4) | **6.5x** per-req | 353.5 tok/s post-prefill | **4/4** (`ALPHA..DELTA`) | 65.11 GiB |
+| **Fresh-process NVMe restart** (`cache_mode="nvme"`, `qC`) | **0.611 s** | **5.49x faster** | 133.3 tok/s | **1/1** (`GAMMA`) | 63.98 GiB |
+
+Both phase-1 and phase-2 servers reported `post_idle_alive = true` with zero slot leaks.
+
+#### Arm 3 — High-Concurrency Single-Wave `B = 32 x 64K` (`--max-running-requests 32`)
+- **KV Cache Capacity:** **4,196,352 tokens** on 1x H100-80GB (**7.81x** Stock non-MTP's 537,216 tokens).
+- **Single-Wave `B = 32 x 64K`:** **1,944,608 active prompt tokens** + 8,192 completion tokens (256 gen/req) served concurrently in one wave; **32/32 exact passkeys (100%)**; **982.6 tok/s** post-prefill concurrent decode; **67.75 GiB** peak VRAM (69,376 MiB, **11.44 GiB still free**); `post_idle_alive = true`.
+
+---
+
+### 8.31 SGLang Native QSA Phase 3 (`Qwen4-35B-A3B-FP8` on H100-80GB): Prefill/MTP E2E Beat, Vision/Multimodal, Combined MTP + `OKQ2`, `TP > 1` Consensus & Cross-Vendor Hardening (`2026-12-05`)
+
+#### Track 1 — Vision / Multimodal Live H100 Verification (`benchmarks/oasiskv/results/sglang_v1_qwen4_h100_qsa_vision.json`, `modal_sglang_qwen4_qsa_vision.py`)
+- Verified `Qwen4-35B-A3B-FP8` multimodal chat completions (base64 PNGs with unseen colored shapes + printed OCR codes) across Stock, BasinKV QSA `INT8`, and BasinKV + `NEXTN` MTP `3/1/4` (`--mamba-ssm-dtype float32`) with zero code changes needed in `oasiskv_qsa.py` or `apply_wiring.py`:
+  - **Single-image prompts:** 3/3 exact, **byte-identical greedy output vs Stock** on every image prompt.
+  - **3 images + 22,850-token text + passkey (image 1 straddling the 8,192 chunk boundary):** all fields exact on Stock (0.616 s TTFT), BasinKV QSA `INT8` (0.719 s TTFT), and BasinKV + `NEXTN` MTP (0.767 s TTFT, 6.37x KV cap: 2,098,176 vs 329,344).
+  - **Mixed concurrent wave (2 image + 2 text requests):** 4/4 exact on all 3 arms; `post_idle_alive = true`.
+  - **`OKQ2` multimodal gate:** cleanly bypasses image prompts (0 cache files written for multimodal requests) while caching text-only prompts (0.16 s warm RAM hit vs 0.67 s cold).
+
+#### Track 2a — Prefill & MTP TTFT Optimization (`benchmarks/oasiskv/results/sglang_v1_qwen4_h100_qsa_prefill_opt.json`, `modal_sglang_qwen4_qsa_prefill_opt.py`)
+- Root-caused prior ~6x MTP TTFT outlier to cold Triton/FlashInfer JIT compilation (real warm overhead was +26% to +30%), then optimized the prefill UVA data path:
+  - 1-pass `uint4`/`uint2` vectorized `D = 256` INT8 store kernel (**46.36 GB/s**, 1.55x faster).
+  - Full-warp all-heads coalesced load + persistent 2-tokens-in-flight `qsa_reconstruct_prefill_dense_uva_kernel` (**50.66 GB/s**, 3.20x faster: 8.06 ms -> 2.523 ms per 128K layer).
+  - Ping-pong 2-slot async `_prefetch_stream` overlap hiding PCIe UVA prefix reads behind GDN + MoE layers (hard VRAM cap `slot0 + slot1 <= 2 * max_context_len`), passing `max_q` to `sparse_gqa_fwd_interface_triton_ck` (eliminating 165 `.item()` syncs per 128K), and zero-sync `reset_request_rows_tensor`.
+- **Live Paired H100-80GB Results (`Qwen/Qwen4-35B-A3B-FP8`, warm steady-state):**
+
+| Workload (1x H100-80GB) | Stock SGLang `qwen4` | **BasinKV QSA `INT8` (Opt)** | Delta vs Stock |
+|---|---:|---:|---|
+| Non-MTP 64K warm TTFT | 1.504 s | **1.538 s** | **+2.3%** (down from +26%) |
+| Non-MTP 128K warm TTFT | 3.116 s | **3.236 s** | **+3.9%** (down from +25%) |
+| `NEXTN` MTP `3/1/4` 64K warm TTFT | 1.582 s | **1.626 s** | **+2.8%** |
+| `NEXTN` MTP `3/1/4` 128K warm TTFT | 3.305 s | **3.424 s** | **+3.6%** |
+| **`NEXTN` MTP `B = 16 x 64K` E2E wall** | 40.51 s (8 waves of 2) | **37.19 s** (1 concurrent wave) | **-8.2% faster E2E!** |
+| **`NEXTN` MTP `B = 16 x 64K` mean TTFT** | 20.00 s | **15.57 s** | **-22.2% lower TTFT** |
+| **`NEXTN` MTP `B = 16 x 64K` agg gen / post-prefill** | 202.25 tok/s agg | **220.28 tok/s agg (+8.9%)** / **982.46 tok/s post-prefill** | **Beats stock on every metric** |
+| Peak VRAM (`B = 16 x 64K` MTP) | 74,664 MiB | **74,512 MiB** (14.04x KV cap) | **-152 MiB**; 24/24 passkeys |
+
+#### Track 2b — Combined `NEXTN` MTP + `OKQ2` Prefix Caching & `TP > 1` Consensus (`benchmarks/oasiskv/results/sglang_v1_qwen4_h100_qsa_mtp_okq2.json`, `modal_sglang_qwen4_qsa_mtp_okq2.py`)
+- Extended `OasisQSAPrefixCoordinator` with `register_draft_qsa_kv_pool()` to checkpoint and restore the 1-layer MTP draft QSA pool (host pages + GPU compressed indexer K + CLOCK reset) in lockstep with the target pool using EAGLE bigram tail-token keying (`prefix + next_token`).
+- Added `TP > 1` `all_reduce(MIN)` hit-length consensus over the TP CPU group plus a post-restore rollback barrier so mismatched ranks always agree on the largest common cached prefix and roll back cleanly on single-rank failure; lifted `tp_size > 1` and MTP + `OKQ2` rejections (keeps `pp_size > 1` and `--enable-dp-attention` rejected).
+- **Live H100-80GB Combined MTP `3/1/4` + `OKQ2` Results (`58.6K` multi-needle doc, 11/11 exact passkeys, `post_idle_alive = true`):**
+  - Warm RAM hit (`qB`, shared doc): **0.272 s** TTFT, **238.6 tok/s** decode, **2.91** accept length.
+  - Multi-turn follow-up (`q_turn2`): **0.282 s** TTFT, **246.5 tok/s** decode, **3.05** accept length.
+  - Second document (`doc2`): **0.304 s** warm RAM vs **2.391 s** warm cold (**7.87x faster**), **227.8 tok/s**, **2.78** accept length.
+  - Batched `B = 4 x 64K` under MTP + `OKQ2`: **0.676 s** mean TTFT, **2.98** accept length, 4/4 exact.
+  - Cross-restart fresh-process NVMe reload (`706.4 MiB` `OKQ2` target+draft+Mamba file): **0.608-0.712 s** TTFT (**3.4x-3.9x** vs warm cold), **201.8-241.7 tok/s**, **2.46-2.91** accept length.
+
+#### Cross-Vendor `fullreview` Hardening & Upstream Status
+- Completed 2 rounds of independent multi-vendor reviews (Gemini 4 Neon, Claude Opus 5.5, Step 5; Codex unauthenticated, Grok disabled), fixing all P0/P1/P2 findings: per-request `req_max_slen` atomicMax across duplicate speculative rows, 512-thread order-preserving `compacted_topk` stream compaction with retired-buffer retention for CUDA-graph safety, marginal target+draft `host_ram_gb` growth math, `TP > 1` deterministic `available_size()` + `conserve_available_size()` for `invariant_checker.py`, retracted-request Mamba save guards, mandatory Mamba schema/index checks, pre-allocation shape/headroom validation, `_pending_nvme_bytes` staging cap, `_known_lengths` spill fix, `get()` vs eviction race guard, slot0/slot1 reverse-order VRAM cap, and `edit_any` AST anchor verification.
+- Verified clean `apply_wiring.py` + `compileall` on BOTH SGLang `v1.0.0` and `Qwen4` PR `#55182` (`b69214f`), plus **28/28 PASS (0 skipped, 40.41 s)** on live 1x H100 80GB Modal (`tests/test_sglang_qsa.py`).
+- **Upstream Scout (`2026-12-05`):** `llama.cpp` Qwen4 vision (`mmproj`/`mtmd`, PR `#33626`) is already included in our pinned commit `15dd330d55` (ready for immediate live testing); `vLLM` `v0.34.0` predates Qwen4 while `vllm/main` merged both `Qwen4 MoE` (`#71659`) and `HiSparse for QSA` (`#59209`), so Track 3 waits for the `v0.35.0` release.

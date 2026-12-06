@@ -27,6 +27,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -482,18 +483,47 @@ class OasisQSAFullKVPool(_KVCacheBase):
                 device=dev,
             )
 
-        # Static CUDA-graph scratch buffers for CLOCK miss fill & per-launch owner claim
+        # Static CUDA-graph scratch buffers for CLOCK miss fill, per-launch owner claim,
+        # per-request max seq_len (across duplicate speculative rows), and compacted valid top-k.
         self._miss_items = torch.zeros(
             (self.num_rows * _QSA_MAX_MISS_PER_REQ, 4), dtype=torch.int32, device=dev
         )
         self._d_total_misses = torch.zeros((1,), dtype=torch.int32, device=dev)
         self._req_owner = torch.full((self.num_rows,), -1, dtype=torch.int32, device=dev)
+        self._req_max_slen = torch.zeros((self.num_rows,), dtype=torch.int32, device=dev)
+        init_ctk_elems = max(self.num_rows * 8, 256) * max(int(qsa_cfg.indexer_budget), 2048)
+        self._compacted_topk = torch.empty((init_ctk_elems,), dtype=torch.int32, device=dev)
+        # Keep any replaced buffers alive so previously captured CUDA graphs never write freed VRAM
+        self._retired_compacted_topk: list[torch.Tensor] = []
 
         # Shared 1-layer GPU prefill scratch (lazily grown, released on decode)
         self._prefill_k: torch.Tensor | None = None
         self._prefill_v: torch.Tensor | None = None
         self._prefill_cap: int = 0
         self._used_bits: torch.Tensor | None = None
+        # Ping-pong 2nd scratch slot (total <= 2 * max_context_len) + async prefetch stream
+        self._prefill_k_alt: torch.Tensor | None = None
+        self._prefill_v_alt: torch.Tensor | None = None
+        self._prefill_alt_cap: int = 0
+        self._prefetch_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream(device=dev)
+            if dev.type == "cuda" and self._cuda_lib is not None
+            else None
+        )
+        self._prefetch_start_events: list[torch.cuda.Event] = (
+            [torch.cuda.Event(), torch.cuda.Event()] if self._prefetch_stream is not None else []
+        )
+        self._prefetch_ready_events: list[torch.cuda.Event] = (
+            [torch.cuda.Event(), torch.cuda.Event()] if self._prefetch_stream is not None else []
+        )
+        self._prefetch_consumed_events: list[torch.cuda.Event] = (
+            [torch.cuda.Event(), torch.cuda.Event()] if self._prefetch_stream is not None else []
+        )
+        self._prefetch_slot_has_consumed: list[bool] = [False, False]
+        self._prefetch_pending: tuple[int, int, int] | None = None  # (d_layer, slot, total_k)
+        # Bounded SM footprint (~50% SMs, capped at 64 blocks) so async prefetch overlaps cleanly
+        # with GDN + MoE GEMMs on main_stream while saturating PCIe Gen5 read bandwidth.
+        self._prefetch_blocks: int = min(64, max(16, self._sm_count // 2))
 
         # Views for any introspection expecting k_buffer / v_buffer lists (zero extra VRAM)
         self.k_buffer = [
@@ -571,23 +601,51 @@ class OasisQSAFullKVPool(_KVCacheBase):
     def get_kv_cache_quant_method(self) -> Any:
         return self.quant_method
 
-    def max_growable_host_pages(self) -> int:
-        """Upper bound on additional host pages permitted under host_ram_gb and MemAvailable."""
+    def max_growable_host_pages(self, *, check_os_mem: bool = True) -> int:
+        """Upper bound on additional host pages permitted under host_ram_gb and (optionally) MemAvailable.
+
+        For a shared target+draft host RAM group, accounts for marginal catch-up cost: pages
+        already backed on a peer do not charge that peer again, while growth past a peer's
+        backed horizon reserves budget for the peer to catch up in lockstep.
+        """
         rem_slots = max(0, self.max_pages - self.backed_pages)
         if rem_slots == 0:
             return 0
         group = self._host_ram_group if self._host_ram_group else [self]
-        bytes_per_logical_page = sum(p.layer_num * p.host_page_bytes for p in group)
+        self_bpp = self.layer_num * self.host_page_bytes
+        peers = [(p.backed_pages, p.layer_num * p.host_page_bytes) for p in group if p is not self]
         total_allocated = sum(p.host_bytes_allocated for p in group)
+
+        def _max_k_for_budget(rem_bytes: int) -> int:
+            if rem_bytes <= 0:
+                return 0
+            if not peers:
+                return min(rem_slots, rem_bytes // self_bpp)
+            lo, hi = 0, rem_slots
+            cur_backed = self.backed_pages
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                horizon = cur_backed + mid
+                cost = mid * self_bpp
+                for pb, pbpp in peers:
+                    if horizon > pb:
+                        cost += (horizon - pb) * pbpp
+                if cost <= rem_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo
+
         cap = rem_slots
         if self._host_ram_cap_bytes is not None:
             rem_cap = max(0, self._host_ram_cap_bytes - total_allocated)
-            cap = min(cap, rem_cap // bytes_per_logical_page)
-        avail = _read_host_mem_available_bytes()
-        if avail is not None:
-            reserve = _host_os_reserve_bytes()
-            usable = max(0, avail - reserve)
-            cap = min(cap, usable // bytes_per_logical_page)
+            cap = min(cap, _max_k_for_budget(rem_cap))
+        if check_os_mem:
+            avail = _read_host_mem_available_bytes()
+            if avail is not None:
+                reserve = _host_os_reserve_bytes()
+                usable = max(0, avail - reserve)
+                cap = min(cap, _max_k_for_budget(usable))
         return max(0, int(cap))
 
     def grow_host_pages(self, min_new_pages: int, chunk_pages: int | None = None) -> int:
@@ -703,6 +761,10 @@ class OasisQSAFullKVPool(_KVCacheBase):
             + self.clock_hand.numel() * self.clock_hand.element_size()
             + self.host_page_ptrs.numel() * self.host_page_ptrs.element_size()
             + self._miss_items.numel() * self._miss_items.element_size()
+            + self._req_owner.numel() * self._req_owner.element_size()
+            + self._req_max_slen.numel() * self._req_max_slen.element_size()
+            + self._compacted_topk.numel() * self._compacted_topk.element_size()
+            + sum(t.numel() * t.element_size() for t in self._retired_compacted_topk)
         )
         return int(k_bytes + meta_bytes), int(v_bytes)
 
@@ -746,6 +808,20 @@ class OasisQSAFullKVPool(_KVCacheBase):
             self.ref_bit[:, idx, :] = 0
             self.clock_hand[:, idx] = 0
 
+    def reset_request_rows_tensor(
+        self, req_pool_indices: torch.Tensor, positions: Sequence[int]
+    ) -> None:
+        """Reset GPU CLOCK state for fresh request slots without any GPU->CPU `.item()` sync."""
+        if not positions:
+            return
+        pos_t = torch.tensor(positions, dtype=torch.long, device=req_pool_indices.device)
+        idx = req_pool_indices.index_select(0, pos_t).to(device=self.dev, dtype=torch.long)
+        idx = idx.clamp(0, self.num_rows - 1)
+        self.pool_to_slot[:, idx, :] = -1
+        self.slot_to_pool[:, idx, :] = -1
+        self.ref_bit[:, idx, :] = 0
+        self.clock_hand[:, idx] = 0
+
     def clear(self) -> None:
         self.pool_to_slot.fill_(-1)
         self.slot_to_pool.fill_(-1)
@@ -754,35 +830,106 @@ class OasisQSAFullKVPool(_KVCacheBase):
         self.release_prefill_scratch()
 
     def release_prefill_scratch(self) -> None:
+        if self._prefetch_stream is not None and (
+            self._prefetch_pending is not None
+            or self._prefill_k is not None
+            or self._prefill_k_alt is not None
+        ):
+            torch.cuda.current_stream(self.dev).wait_stream(self._prefetch_stream)
+            self._prefetch_pending = None
+            self._prefetch_slot_has_consumed = [False, False]
         if self._prefill_k is not None:
             self._prefill_k = None
             self._prefill_v = None
             self._prefill_cap = 0
             self._used_bits = None
+        if self._prefill_k_alt is not None:
+            self._prefill_k_alt = None
+            self._prefill_v_alt = None
+            self._prefill_alt_cap = 0
+
+    def _release_alt_prefill_scratch(self) -> None:
+        if self._prefill_k_alt is not None:
+            if self._prefetch_stream is not None:
+                torch.cuda.current_stream(self.dev).wait_stream(self._prefetch_stream)
+                if self._prefetch_pending is not None and self._prefetch_pending[1] == 1:
+                    self._prefetch_pending = None
+                self._prefetch_slot_has_consumed[1] = False
+            self._prefill_k_alt = None
+            self._prefill_v_alt = None
+            self._prefill_alt_cap = 0
+
+    def _next_scratch_cap(self, total_k: int) -> int:
+        tk = int(total_k)
+        if tk <= self.max_context_len:
+            floor = min(4096, self.max_context_len)
+            eff = max(floor, tk)
+            pow2 = 1 << (eff - 1).bit_length()
+            return min(self.max_context_len, pow2)
+        return tk
+
+    def _get_prefill_scratch_slot(self, slot: int, total_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        s = int(slot) & 1
+        if s == 0:
+            if total_k > self.max_context_len and self._prefill_k_alt is not None:
+                # Hard VRAM invariant: total scratch across slots <= 2 * max_context_len.
+                self._release_alt_prefill_scratch()
+            if total_k > self._prefill_cap or self._prefill_k is None or self._prefill_v is None:
+                new_cap = self._next_scratch_cap(total_k)
+                self._prefill_k = torch.empty(
+                    (new_cap, self.head_num, self.head_dim), dtype=self.dtype, device=self.dev
+                )
+                self._prefill_v = torch.empty(
+                    (new_cap, self.head_num, self.head_dim), dtype=self.dtype, device=self.dev
+                )
+                self._prefill_cap = new_cap
+            return self._prefill_k[:total_k], self._prefill_v[:total_k]
+        if total_k > self.max_context_len:
+            raise ValueError(
+                f"Ping-pong alt prefill scratch requires total_k ({total_k}) <= max_context_len ({self.max_context_len})."
+            )
+        if total_k > self._prefill_alt_cap or self._prefill_k_alt is None or self._prefill_v_alt is None:
+            new_cap = self._next_scratch_cap(total_k)
+            if self._prefill_cap + new_cap > 2 * self.max_context_len and self._prefill_k is not None:
+                # Hard VRAM invariant: total scratch across slots <= 2 * max_context_len.
+                if self._prefetch_stream is not None:
+                    torch.cuda.current_stream(self.dev).wait_stream(self._prefetch_stream)
+                    if self._prefetch_pending is not None and self._prefetch_pending[1] == 0:
+                        self._prefetch_pending = None
+                    self._prefetch_slot_has_consumed[0] = False
+                self._prefill_k = None
+                self._prefill_v = None
+                self._prefill_cap = 0
+            self._prefill_k_alt = torch.empty(
+                (new_cap, self.head_num, self.head_dim), dtype=self.dtype, device=self.dev
+            )
+            self._prefill_v_alt = torch.empty(
+                (new_cap, self.head_num, self.head_dim), dtype=self.dtype, device=self.dev
+            )
+            self._prefill_alt_cap = new_cap
+        return self._prefill_k_alt[:total_k], self._prefill_v_alt[:total_k]
 
     def _get_prefill_scratch(self, total_k: int) -> tuple[torch.Tensor, torch.Tensor]:
-        if total_k > self._prefill_cap or self._prefill_k is None or self._prefill_v is None:
-            # Allocate exact needed capacity (floor 4096) to stay within fixed GPU reservation.
-            new_cap = max(4096, int(total_k))
-            self._prefill_k = torch.empty(
-                (new_cap, self.head_num, self.head_dim), dtype=self.dtype, device=self.dev
-            )
-            self._prefill_v = torch.empty(
-                (new_cap, self.head_num, self.head_dim), dtype=self.dtype, device=self.dev
-            )
-            self._prefill_cap = new_cap
-        return self._prefill_k[:total_k], self._prefill_v[:total_k]
+        return self._get_prefill_scratch_slot(0, total_k)
 
     def _get_used_bits(self, B: int, max_words: int) -> torch.Tensor:
-        if (
-            self._used_bits is None
-            or self._used_bits.shape[0] < B
-            or self._used_bits.shape[1] < max_words
-        ):
-            self._used_bits = torch.zeros(
-                (max(B, 1), max(max_words, 64)), dtype=torch.int32, device=self.dev
-            )
-        return self._used_bits[:B, :max_words]
+        need = max(int(B), 1) * max(int(max_words), 1)
+        if self._used_bits is None or self._used_bits.numel() < need:
+            self._used_bits = torch.zeros((max(need, 64),), dtype=torch.int32, device=self.dev)
+        return self._used_bits[:need].view(int(B), int(max_words))
+
+    def _get_compacted_topk(self, batch: int, topk: int) -> torch.Tensor:
+        need = int(batch) * int(topk)
+        if self._compacted_topk.numel() < need:
+            if self.dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"OasisQSAFullKVPool compacted_topk capacity ({self._compacted_topk.numel()}) < "
+                    f"batch*topk ({need}) during CUDA graph capture."
+                )
+            # Retain the replaced buffer so previously captured CUDA graphs never touch freed VRAM.
+            self._retired_compacted_topk.append(self._compacted_topk)
+            self._compacted_topk = torch.empty((need,), dtype=torch.int32, device=self.dev)
+        return self._compacted_topk[:need].view(int(batch), int(topk))
 
     # ------------------------------------------------------------------
     # Host page CPU reference helpers (used when _cuda_lib is None)
@@ -852,6 +999,14 @@ class OasisQSAFullKVPool(_KVCacheBase):
         k3 = k3[:N].to(self.dtype)
         v3 = v3[:N].to(self.dtype)
         loc = out_cache_loc[:N]
+        if req_pool_indices is not None and int(req_pool_indices.numel()) < N:
+            raise ValueError(
+                f"store_tokens_uva requires req_pool_indices numel >= N ({N}), got {req_pool_indices.numel()}"
+            )
+        if positions is not None and int(positions.numel()) < N:
+            raise ValueError(
+                f"store_tokens_uva requires positions numel >= N ({N}), got {positions.numel()}"
+            )
 
         if self._cuda_lib is not None and k3.is_cuda:
             self._cuda_lib.store_tokens_uva(
@@ -880,7 +1035,7 @@ class OasisQSAFullKVPool(_KVCacheBase):
         pos_cpu = positions[:N].detach().cpu().tolist() if positions is not None else None
         for i in range(N):
             slot = int(loc_cpu[i])
-            if slot <= 0:
+            if slot < self.page_size:
                 continue
             pid = slot // self.page_size
             tip = slot % self.page_size
@@ -898,6 +1053,156 @@ class OasisQSAFullKVPool(_KVCacheBase):
                             self.hot_k[d_layer, r, hslot, c].copy_(k3[i])
                             self.hot_v[d_layer, r, hslot, c].copy_(v3[i])
 
+    def _copy_current_chunk_into_scratch(
+        self,
+        packed_k: torch.Tensor,
+        packed_v: torch.Tensor,
+        k_chunk: torch.Tensor,
+        v_chunk: torch.Tensor,
+        extend_lens: Sequence[int],
+        sequence_lens: Sequence[int],
+        prefix_lens: Sequence[int],
+    ) -> None:
+        k_c = k_chunk.reshape(-1, self.head_num, self.head_dim)
+        v_c = v_chunk.reshape(-1, self.head_num, self.head_dim)
+        if k_c.dtype != self.dtype:
+            k_c = k_c.to(self.dtype)
+        if v_c.dtype != self.dtype:
+            v_c = v_c.to(self.dtype)
+        q_off = 0
+        k_off = 0
+        for b in range(len(sequence_lens)):
+            elen = int(extend_lens[b])
+            plen = int(prefix_lens[b])
+            if elen > 0:
+                packed_k[k_off + plen : k_off + plen + elen].copy_(k_c[q_off : q_off + elen])
+                packed_v[k_off + plen : k_off + plen + elen].copy_(v_c[q_off : q_off + elen])
+            q_off += elen
+            k_off += int(sequence_lens[b])
+
+    @torch.no_grad()
+    def start_prefetch_prefill_layer(
+        self,
+        *,
+        layer_id: int,
+        slot: int,
+        req_to_token: torch.Tensor,
+        req_indices: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        prefix_lens_t: torch.Tensor,
+        max_prefix: int,
+        total_k: int,
+    ) -> bool:
+        """Asynchronously reconstruct full prefix `[0..prefix_len)` on `_prefetch_stream`."""
+        if (
+            self._prefetch_stream is None
+            or self._cuda_lib is None
+            or max_prefix <= 0
+            or total_k <= 0
+            or total_k > self.max_context_len
+        ):
+            return False
+        d_layer = self._dense_layer_idx(layer_id)
+        s = int(slot) & 1
+        if s == 1:
+            req_alt_cap = max(self._prefill_alt_cap, self._next_scratch_cap(total_k))
+            if self._prefill_cap + req_alt_cap > 2 * self.max_context_len:
+                return False
+        main_stream = torch.cuda.current_stream(self.dev)
+
+        packed_k, packed_v = self._get_prefill_scratch_slot(s, total_k)
+        packed_k.record_stream(self._prefetch_stream)
+        packed_v.record_stream(self._prefetch_stream)
+
+        req_i32 = (
+            req_indices
+            if req_indices.dtype == torch.int32 and req_indices.is_contiguous()
+            else req_indices.to(dtype=torch.int32).contiguous()
+        )
+        cuk_i32 = (
+            cu_seqlens_k
+            if cu_seqlens_k.dtype == torch.int32 and cu_seqlens_k.is_contiguous()
+            else cu_seqlens_k.to(dtype=torch.int32).contiguous()
+        )
+        plen_i32 = (
+            prefix_lens_t
+            if prefix_lens_t.dtype == torch.int32 and prefix_lens_t.is_contiguous()
+            else prefix_lens_t.to(dtype=torch.int32).contiguous()
+        )
+        req_i32.record_stream(self._prefetch_stream)
+        cuk_i32.record_stream(self._prefetch_stream)
+        plen_i32.record_stream(self._prefetch_stream)
+
+        # Record AFTER all main_stream allocations/casts (e.g. int64->int32 req_indices) so
+        # _prefetch_stream strictly observes initialized inputs and prior store_tokens_uva writes.
+        ev_start = self._prefetch_start_events[s]
+        ev_start.record(main_stream)
+
+        with torch.cuda.stream(self._prefetch_stream):
+            self._prefetch_stream.wait_event(ev_start)
+            if self._prefetch_slot_has_consumed[s]:
+                self._prefetch_stream.wait_event(self._prefetch_consumed_events[s])
+            self._cuda_lib.reconstruct_prefill_dense_uva(
+                host_page_ptrs=self.host_page_ptrs,
+                layer_idx=d_layer,
+                req_to_token=req_to_token,
+                req_indices=req_i32,
+                cu_seqlens_k=cuk_i32,
+                prefix_lens=plen_i32,
+                max_prefix=max_prefix,
+                out_k=packed_k,
+                out_v=packed_v,
+                page_size=self.page_size,
+                quant_tag=self.quant_tag,
+                off_v=self.off_v,
+                off_ks=self.off_ks,
+                off_vs=self.off_vs,
+                max_blocks=self._prefetch_blocks,
+            )
+            self._prefetch_ready_events[s].record(self._prefetch_stream)
+
+        self._prefetch_pending = (d_layer, s, total_k)
+        return True
+
+    @torch.no_grad()
+    def finish_prefetched_prefill_layer(
+        self,
+        *,
+        layer_id: int,
+        k_chunk: torch.Tensor,
+        v_chunk: torch.Tensor,
+        extend_lens: Sequence[int],
+        sequence_lens: Sequence[int],
+        prefix_lens: Sequence[int],
+        output_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        """Join an in-flight prefetch for `layer_id`, copy current chunk, and return `(k, v, slot)`."""
+        if self._prefetch_pending is None or self._prefetch_stream is None:
+            return None
+        d_layer = self._dense_layer_idx(layer_id)
+        pend_layer, s, pend_total_k = self._prefetch_pending
+        total_k = int(sum(sequence_lens))
+        if pend_layer != d_layer or pend_total_k != total_k:
+            torch.cuda.current_stream(self.dev).wait_event(self._prefetch_ready_events[s])
+            self._prefetch_pending = None
+            return None
+
+        self._prefetch_pending = None
+        torch.cuda.current_stream(self.dev).wait_event(self._prefetch_ready_events[s])
+        packed_k, packed_v = self._get_prefill_scratch_slot(s, total_k)
+        self._copy_current_chunk_into_scratch(
+            packed_k, packed_v, k_chunk, v_chunk, extend_lens, sequence_lens, prefix_lens
+        )
+        if output_dtype != self.dtype:
+            return packed_k.to(output_dtype), packed_v.to(output_dtype), s
+        return packed_k, packed_v, s
+
+    def mark_prefill_slot_consumed(self, slot: int) -> None:
+        if self._prefetch_stream is not None:
+            s = int(slot) & 1
+            self._prefetch_consumed_events[s].record(torch.cuda.current_stream(self.dev))
+            self._prefetch_slot_has_consumed[s] = True
+
     @torch.no_grad()
     def reconstruct_prefill_layer(
         self,
@@ -913,6 +1218,7 @@ class OasisQSAFullKVPool(_KVCacheBase):
         sequence_lens: Sequence[int],
         cu_seqlens_k: torch.Tensor,
         output_dtype: torch.dtype,
+        prefix_lens_t: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reconstruct 1-layer `[sum(seq_lens), H_kv, D]` K/V for chunked prefill.
 
@@ -923,12 +1229,17 @@ class OasisQSAFullKVPool(_KVCacheBase):
         total_k = int(sum(sequence_lens))
         prefix_lens = [int(s) - int(e) for s, e in zip(sequence_lens, extend_lens)]
         max_prefix = max(prefix_lens, default=0)
+        if self._prefetch_pending is not None and self._prefetch_stream is not None:
+            _, pend_s, _ = self._prefetch_pending
+            torch.cuda.current_stream(self.dev).wait_event(self._prefetch_ready_events[pend_s])
+            self._prefetch_pending = None
         packed_k, packed_v = self._get_prefill_scratch(total_k)
 
         B = len(sequence_lens)
         max_prefix_pools = (max_prefix + self.compress_ratio - 1) // self.compress_ratio
         if max_prefix_pools > 0:
-            prefix_lens_t = torch.tensor(prefix_lens, dtype=torch.int32, device=self.dev)
+            if prefix_lens_t is None:
+                prefix_lens_t = torch.tensor(prefix_lens, dtype=torch.int32, device=self.dev)
             if self._cuda_lib is not None and packed_k.is_cuda:
                 max_words = (max_prefix_pools + 31) // 32
                 used_bits = self._get_used_bits(B, max_words)
@@ -965,35 +1276,32 @@ class OasisQSAFullKVPool(_KVCacheBase):
                             used_sets[b].add(tok // self.compress_ratio)
                 req_cpu = req_indices.detach().cpu().tolist()
                 cuk_cpu = cu_seqlens_k.detach().cpu().tolist()
+                max_ctx = int(req_to_token.shape[1])
                 for b in range(B):
                     r = int(req_cpu[b])
+                    if r < 0 or r >= self.num_rows:
+                        continue
                     base = int(cuk_cpu[b])
                     plen = prefix_lens[b]
                     for p in used_sets[b]:
                         for c in range(self.compress_ratio):
                             t = p * self.compress_ratio + c
-                            if t >= plen:
+                            if t >= plen or t >= max_ctx:
                                 break
                             slot = int(req_to_token[r, t].item())
-                            if slot <= 0:
+                            if slot < self.page_size:
                                 continue
-                            kt, vt = self._cpu_read_token(d_layer, slot // self.page_size, slot % self.page_size)
+                            pid = slot // self.page_size
+                            if pid < 0 or pid >= self.backed_pages:
+                                continue
+                            kt, vt = self._cpu_read_token(d_layer, pid, slot % self.page_size)
                             packed_k[base + t].copy_(kt)
                             packed_v[base + t].copy_(vt)
 
         # Copy current chunk [prefix_len .. seq_len) straight from GPU (k_chunk, v_chunk)
-        k_c = k_chunk.reshape(-1, self.head_num, self.head_dim).to(self.dtype)
-        v_c = v_chunk.reshape(-1, self.head_num, self.head_dim).to(self.dtype)
-        q_off = 0
-        k_off = 0
-        for b in range(B):
-            elen = int(extend_lens[b])
-            plen = prefix_lens[b]
-            if elen > 0:
-                packed_k[k_off + plen : k_off + plen + elen].copy_(k_c[q_off : q_off + elen])
-                packed_v[k_off + plen : k_off + plen + elen].copy_(v_c[q_off : q_off + elen])
-            q_off += elen
-            k_off += int(sequence_lens[b])
+        self._copy_current_chunk_into_scratch(
+            packed_k, packed_v, k_chunk, v_chunk, extend_lens, sequence_lens, prefix_lens
+        )
 
         if output_dtype != self.dtype:
             return packed_k.to(output_dtype), packed_v.to(output_dtype)
@@ -1025,6 +1333,8 @@ class OasisQSAFullKVPool(_KVCacheBase):
                     f"OasisQSAFullKVPool out_k/out_v dtype ({out_k.dtype}/{out_v.dtype}) "
                     f"must match pool dtype ({self.dtype}) on CUDA."
                 )
+            batch, topk = int(topk_indices.shape[0]), int(topk_indices.shape[1])
+            compacted_topk = self._get_compacted_topk(batch, topk) if batch > 0 and topk > 0 else None
             self._cuda_lib.clock_admit_fill_and_pack(
                 topk_indices=topk_indices,
                 seq_lens=seq_lens,
@@ -1037,6 +1347,7 @@ class OasisQSAFullKVPool(_KVCacheBase):
                 ref_bit=self.ref_bit[d_layer],
                 clock_hand=self.clock_hand[d_layer],
                 req_owner=self._req_owner,
+                req_max_slen=self._req_max_slen,
                 miss_items=self._miss_items,
                 d_total_misses=self._d_total_misses,
                 host_page_ptrs=self.host_page_ptrs,
@@ -1045,6 +1356,7 @@ class OasisQSAFullKVPool(_KVCacheBase):
                 hot_k=self.hot_k[d_layer],
                 hot_v=self.hot_v[d_layer],
                 valid_counts=valid_counts,
+                compacted_topk=compacted_topk,
                 cu_seqlens_k=cu_seqlens_k,
                 out_k=out_k,
                 out_v=out_v,
@@ -1057,13 +1369,25 @@ class OasisQSAFullKVPool(_KVCacheBase):
             )
             return
 
-        # Exact CPU / PyTorch reference implementation (matches CUDA 2-sweep CLOCK)
+        # Exact CPU / PyTorch reference implementation (matches CUDA 2-sweep CLOCK,
+        # global per-request max_slen across duplicate rows, and compacted valid top-k).
         batch, topk = int(topk_indices.shape[0]), int(topk_indices.shape[1])
+        max_ctx = int(req_to_token.shape[1])
         tk_cpu = topk_indices.detach().cpu().tolist()
         sl_cpu = seq_lens.detach().cpu().tolist()
         rr_cpu = row_req_pool_indices.detach().cpu().tolist()
         vc_list = [0] * batch
+        compacted_rows: list[list[int]] = [[] for _ in range(batch)]
 
+        req_max_slen: dict[int, int] = {}
+        for row in range(batch):
+            r_row = int(rr_cpu[row])
+            if 0 < r_row < self.num_rows:
+                sl = int(sl_cpu[row])
+                if sl > req_max_slen.get(r_row, 0):
+                    req_max_slen[r_row] = sl
+
+        claimed_reqs: set[int] = set()
         # Group consecutive rows per request
         step = max(1, int(rows_per_req))
         for row0 in range(0, batch, step):
@@ -1071,28 +1395,40 @@ class OasisQSAFullKVPool(_KVCacheBase):
             r = int(rr_cpu[row0])
             if r <= 0 or r >= self.num_rows:
                 continue
+            owns_clock = r not in claimed_reqs
+            if owns_clock:
+                claimed_reqs.add(r)
             pinned: set[int] = set()
             misses: list[int] = []
             seen_miss: set[int] = set()
             max_slen = 0
             for row in range(row0, row_end):
-                slen = int(sl_cpu[row])
-                max_slen = max(max_slen, slen)
-                vc = 0
+                r_row = int(rr_cpu[row])
+                slen = int(sl_cpu[row]) if 0 < r_row < self.num_rows else 0
+                admit_row = owns_clock and (r_row == r)
+                if admit_row:
+                    max_slen = max(max_slen, slen)
+                comp_row: list[int] = []
                 for tok in tk_cpu[row]:
                     if 0 <= tok < slen:
-                        vc += 1
-                        p = tok // self.compress_ratio
-                        if p < self.max_pools:
-                            hslot = int(self.pool_to_slot[d_layer, r, p].item())
-                            if 0 <= hslot < self.W_pools:
-                                self.ref_bit[d_layer, r, hslot] = 1
-                                pinned.add(hslot)
-                            elif p not in seen_miss:
-                                seen_miss.add(p)
-                                misses.append(p)
-                vc_list[row] = vc
+                        comp_row.append(int(tok))
+                        if admit_row:
+                            p = tok // self.compress_ratio
+                            if p < self.max_pools:
+                                hslot = int(self.pool_to_slot[d_layer, r, p].item())
+                                if 0 <= hslot < self.W_pools:
+                                    self.ref_bit[d_layer, r, hslot] = 1
+                                    pinned.add(hslot)
+                                elif p not in seen_miss:
+                                    seen_miss.add(p)
+                                    misses.append(p)
+                compacted_rows[row] = comp_row
+                vc_list[row] = len(comp_row)
 
+            if not owns_clock or not misses:
+                continue
+
+            fill_slen = min(max(max_slen, req_max_slen.get(r, 0)), max_ctx)
             hand = int(self.clock_hand[d_layer, r].item()) % self.W_pools
             for p in misses:
                 victim = -1
@@ -1128,14 +1464,14 @@ class OasisQSAFullKVPool(_KVCacheBase):
                 self.ref_bit[d_layer, r, victim] = 1
                 pinned.add(victim)
                 hand = (victim + 1) % self.W_pools
-                # Fill pool from host
+                # Fill pool from host up to global per-request max_slen
                 tok0 = p * self.compress_ratio
                 for c in range(self.compress_ratio):
                     t = tok0 + c
-                    if t >= max_slen:
+                    if t >= fill_slen:
                         break
                     slot = int(req_to_token[r, t].item())
-                    if slot <= 0:
+                    if slot < self.page_size:
                         continue
                     kt, vt = self._cpu_read_token(d_layer, slot // self.page_size, slot % self.page_size)
                     self.hot_k[d_layer, r, victim, c].copy_(kt)
@@ -1156,18 +1492,17 @@ class OasisQSAFullKVPool(_KVCacheBase):
             slen = int(sl_cpu[row])
             vc = vc_list[row]
             out_base = row * zero_fill_cols if zero_fill_cols > 0 else cu_list[row]
-            num_cols = zero_fill_cols if zero_fill_cols > 0 else vc
             if zero_fill_cols > 0 and vc < zero_fill_cols:
                 out_k[out_base + vc : out_base + zero_fill_cols].zero_()
                 out_v[out_base + vc : out_base + zero_fill_cols].zero_()
             if r <= 0 or r >= self.num_rows:
                 continue
+            comp_row = compacted_rows[row]
             for col in range(min(vc, topk)):
-                tok = int(tk_cpu[row][col])
-                if tok < 0 or tok >= slen:
-                    if zero_fill_cols > 0:
-                        out_k[out_base + col].zero_()
-                        out_v[out_base + col].zero_()
+                tok = comp_row[col]
+                if tok < 0 or tok >= slen or tok >= max_ctx:
+                    out_k[out_base + col].zero_()
+                    out_v[out_base + col].zero_()
                     continue
                 p = tok // self.compress_ratio
                 c = tok % self.compress_ratio
@@ -1177,10 +1512,13 @@ class OasisQSAFullKVPool(_KVCacheBase):
                     out_v[out_base + col].copy_(self.hot_v[d_layer, r, hslot, c].to(out_v.dtype))
                 else:
                     slot = int(req_to_token[r, tok].item())
-                    if slot > 0:
+                    if slot >= self.page_size:
                         kt, vt = self._cpu_read_token(d_layer, slot // self.page_size, slot % self.page_size)
                         out_k[out_base + col].copy_(kt.to(out_k.dtype))
                         out_v[out_base + col].copy_(vt.to(out_v.dtype))
+                    else:
+                        out_k[out_base + col].zero_()
+                        out_v[out_base + col].zero_()
 
 
 class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
@@ -1208,6 +1546,13 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
         )
         self._total_pages = int(size) // int(page_size)
         self._draft_qsa_pools: list[OasisQSAFullKVPool] = []
+        self._tp_size = 1
+        try:
+            from sglang.srt.distributed.parallel_state import get_tp_group
+
+            self._tp_size = max(1, int(get_tp_group().world_size))
+        except Exception:
+            self._tp_size = 1
         # Initialize before super().__init__ because upstream PagedTokenToKVPoolAllocator.__init__
         # invokes self.clear().
         self._unbacked_next = 1
@@ -1261,9 +1606,8 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
             self.merge_and_sort_free()
         if need_pages <= len(self.free_pages):
             return
-        deficit = need_pages - len(self.free_pages)
         rem_total = max(0, (1 + self._total_pages) - self._unbacked_next)
-        if rem_total < deficit:
+        if rem_total <= 0:
             return
         # If host pages beyond _unbacked_next were already backed on all pools, expose them first
         already_backed = min(1 + self._total_pages, self._min_backed_pages())
@@ -1273,15 +1617,27 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
             self._unbacked_next = already_backed
             if need_pages <= len(self.free_pages):
                 return
-            deficit = need_pages - len(self.free_pages)
-        target_backed = min(1 + self._total_pages, self._unbacked_next + deficit)
+            rem_total = max(0, (1 + self._total_pages) - self._unbacked_next)
+            if rem_total <= 0:
+                return
+        deficit = need_pages - len(self.free_pages)
+        # Never refuse growth simply because a loose upper-bound `deficit` exceeds remaining
+        # unbacked pages or remaining host budget: grow as much as possible up to `min(deficit, rem_total)`.
+        grow_need = min(deficit, rem_total)
+        target_backed = min(1 + self._total_pages, self._unbacked_next + grow_need)
         if self._qsa_full_pool.backed_pages < target_backed:
-            self._qsa_full_pool.grow_host_pages(target_backed - self._qsa_full_pool.backed_pages)
+            need_t = target_backed - self._qsa_full_pool.backed_pages
+            added = self._qsa_full_pool.grow_host_pages(need_t)
+            if added == 0 and need_t > 1:
+                self._qsa_full_pool.grow_host_pages(1, chunk_pages=need_t)
         # Grow every attached draft pool to match target's backed horizon so page IDs stay in lockstep.
         desired = min(1 + self._total_pages, self._qsa_full_pool.backed_pages)
         for dp in self._draft_qsa_pools:
             if dp.backed_pages < desired:
-                dp.grow_host_pages(desired - dp.backed_pages)
+                need_d = desired - dp.backed_pages
+                added_d = dp.grow_host_pages(need_d, chunk_pages=need_d)
+                if added_d == 0 and need_d > 1:
+                    dp.grow_host_pages(1, chunk_pages=need_d)
         end = min(1 + self._total_pages, self._min_backed_pages())
         if end > self._unbacked_next:
             new_ids = torch.arange(self._unbacked_next, end, dtype=torch.int64, device=self.device)
@@ -1292,14 +1648,28 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
     def size_full(self) -> int:
         return int(self.size)
 
-    def available_size(self) -> int:
-        # Report stable logical capacity (zero /proc/meminfo polling; satisfies SGLang's
-        # idle invariant checker even under transient host RAM pressure).
+    def conserve_available_size(self) -> int:
+        """Stable logical conservation view for SGLang's idle StateCheck invariant checker."""
         rem_unbacked = max(0, (1 + self._total_pages) - self._unbacked_next)
         return (len(self.free_pages) + self.num_staged_pages + rem_unbacked) * self.page_size
 
+    def available_size(self) -> int:
+        """Live schedulable capacity bounded by current host_ram_gb (and OS MemAvailable on TP=1).
+
+        When tp_size > 1, omit per-rank OS MemAvailable polling so every TP rank observes the
+        exact same deterministic schedulable capacity and schedules identical batches.
+        """
+        rem_unbacked = max(0, (1 + self._total_pages) - self._unbacked_next)
+        if rem_unbacked <= 0:
+            return (len(self.free_pages) + self.num_staged_pages) * self.page_size
+        pools = (self._qsa_full_pool, *self._draft_qsa_pools)
+        check_os_mem = self._tp_size <= 1
+        reachable = min(p.backed_pages + p.max_growable_host_pages(check_os_mem=check_os_mem) for p in pools)
+        growable_unbacked = min(rem_unbacked, max(0, reachable - self._unbacked_next))
+        return (len(self.free_pages) + self.num_staged_pages + growable_unbacked) * self.page_size
+
     def alloc(self, need_size: int):
-        num_pages = int(need_size) // self.page_size
+        num_pages = (int(need_size) + self.page_size - 1) // self.page_size
         self._maybe_grow_for(num_pages)
         return super().alloc(need_size)
 
@@ -1385,9 +1755,188 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
         )
         # Disable upstream fused GPU-pool store unconditionally
         self._fused_kv_pool_eligible = False
+        self._prefill_step_cache: dict[str, Any] | None = None
+        self._triton_ck_accepts_max_q: bool = (
+            sparse_gqa_fwd_interface_triton_ck is not None
+            and "max_q" in inspect.signature(sparse_gqa_fwd_interface_triton_ck).parameters
+        )
 
     def _try_fused_kv_attention(self, *args: Any, **kwargs: Any):
         return None
+
+    def _layer_schedule(self) -> tuple[int | None, dict[int, int]]:
+        q_pool = self._qsa_full_pool
+        ids = (
+            tuple(q_pool.model_layer_ids)
+            if q_pool.model_layer_ids
+            else tuple(range(q_pool.start_layer, q_pool.start_layer + q_pool.layer_num))
+        )
+        first_id = ids[0] if ids else None
+        nxt = {ids[i]: ids[i + 1] for i in range(len(ids) - 1)}
+        return first_id, nxt
+
+    def _should_dense_prefetch(self, extend_lens: Sequence[int], prefix_lens: Sequence[int]) -> bool:
+        total_pref = sum(prefix_lens)
+        if total_pref <= 0:
+            return False
+        total_ext = sum(extend_lens)
+        budget = int(self._qsa_full_pool.qsa_cfg.indexer_budget)
+        # Chunked prefill (large extend_len) references nearly all prefix pools, so async full-prefix
+        # prefetch hides PCIe latency behind GDN + MoE layers; small-extend prefix-cache hits stay on
+        # the sparse used_bits path so only referenced pools cross PCIe.
+        return total_ext >= 256 and (total_ext * budget >= total_pref * 2)
+
+    def _build_prefill_step_cache(
+        self, forward_batch: Any, device: torch.device
+    ) -> dict[str, Any]:
+        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+        prefix_lens = [s - e for s, e in zip(sequence_lens, extend_lens)]
+        B = len(sequence_lens)
+        cu_q_list = [0]
+        acc_q = 0
+        for e in extend_lens:
+            acc_q += e
+            cu_q_list.append(acc_q)
+        cu_k_list = [0]
+        acc_k = 0
+        for s in sequence_lens:
+            acc_k += s
+            cu_k_list.append(acc_k)
+        # Pack all 4 small int32 metadata vectors into ONE H2D transfer per forward step.
+        packed_meta = torch.tensor(
+            cu_q_list + cu_k_list + sequence_lens + prefix_lens,
+            dtype=torch.int32,
+            device=device,
+        )
+        cu_seqlens_q = packed_meta[: B + 1]
+        cu_seqlens_k = packed_meta[B + 1 : 2 * B + 2]
+        sequence_lens_tensor = packed_meta[2 * B + 2 : 3 * B + 2]
+        prefix_lens_t = packed_meta[3 * B + 2 : 4 * B + 2]
+        req_raw = forward_batch.req_pool_indices[:B]
+        req_indices_i32 = (
+            req_raw
+            if req_raw.dtype == torch.int32 and req_raw.is_contiguous()
+            else req_raw.to(device=device, dtype=torch.int32).contiguous()
+        )
+        max_prefix = max(prefix_lens, default=0)
+        total_k = acc_k
+        q_pool = self._qsa_full_pool
+        use_dense_prefetch = (
+            q_pool._prefetch_stream is not None
+            and max_prefix > 0
+            and total_k <= q_pool.max_context_len
+            and self._should_dense_prefetch(extend_lens, prefix_lens)
+        )
+        try:
+            fb_ref = weakref.ref(forward_batch)
+        except TypeError:
+            fb_ref = None
+        return {
+            "fb_id": id(forward_batch),
+            "fb_ref": fb_ref,
+            "extend_lens": extend_lens,
+            "sequence_lens": sequence_lens,
+            "prefix_lens": prefix_lens,
+            "max_q": max(extend_lens, default=1),
+            "max_prefix": max_prefix,
+            "total_k": total_k,
+            "packed_meta": packed_meta,
+            "cu_seqlens_q": cu_seqlens_q,
+            "cu_seqlens_k": cu_seqlens_k,
+            "sequence_lens_tensor": sequence_lens_tensor,
+            "prefix_lens_t": prefix_lens_t,
+            "req_indices_i32": req_indices_i32,
+            "use_dense_prefetch": use_dense_prefetch,
+        }
+
+    def _get_prefill_step_cache(
+        self, forward_batch: Any, device: torch.device
+    ) -> dict[str, Any]:
+        c = self._prefill_step_cache
+        if c is not None and c["fb_id"] == id(forward_batch):
+            ref = c["fb_ref"]
+            if ref is None or ref() is forward_batch:
+                return c
+        c = self._build_prefill_step_cache(forward_batch, device)
+        self._prefill_step_cache = c
+        return c
+
+    def _prepare_prefill_step(self, forward_batch: Any) -> None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        self._prefill_step_cache = None
+        fm = getattr(forward_batch, "forward_mode", None)
+        if fm is None or fm.is_decode_or_idle() or self._is_speculative_paged_mode(fm):
+            return
+        if getattr(forward_batch, "attn_cp_metadata", None) is not None and _is_cp_active(forward_batch):
+            return
+        if (
+            getattr(forward_batch, "extend_seq_lens_cpu", None) is None
+            or getattr(forward_batch, "seq_lens_cpu", None) is None
+            or getattr(forward_batch, "req_pool_indices", None) is None
+        ):
+            return
+        q_pool = self._qsa_full_pool
+        step = self._build_prefill_step_cache(forward_batch, q_pool.dev)
+        self._prefill_step_cache = step
+        if step["use_dense_prefetch"]:
+            if q_pool._prefill_cap > q_pool.max_context_len:
+                # Reclaim oversized sync-path slot 0 before starting ping-pong dense prefetch
+                q_pool.release_prefill_scratch()
+            first_lid, _ = self._layer_schedule()
+            if first_lid is not None:
+                q_pool.start_prefetch_prefill_layer(
+                    layer_id=first_lid,
+                    slot=0,
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    req_indices=step["req_indices_i32"],
+                    cu_seqlens_k=step["cu_seqlens_k"],
+                    prefix_lens_t=step["prefix_lens_t"],
+                    max_prefix=step["max_prefix"],
+                    total_k=step["total_k"],
+                )
+
+    def init_forward_metadata(self, forward_batch: Any) -> None:
+        parent_init = getattr(super(), "init_forward_metadata", None)
+        if callable(parent_init):
+            parent_init(forward_batch)
+        self._prepare_prefill_step(forward_batch)
+
+    def _call_triton_ck(
+        self,
+        q: torch.Tensor,
+        packed_k: torch.Tensor,
+        packed_v: torch.Tensor,
+        topk_indices: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        sequence_lens_tensor: torch.Tensor,
+        scaling: float,
+        max_q: int,
+    ) -> torch.Tensor:
+        if self._triton_ck_accepts_max_q:
+            return sparse_gqa_fwd_interface_triton_ck(
+                q,
+                packed_k,
+                packed_v,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+                scaling,
+                max_q=max_q,
+            )
+        return sparse_gqa_fwd_interface_triton_ck(
+            q,
+            packed_k,
+            packed_v,
+            topk_indices,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            sequence_lens_tensor,
+            scaling,
+        )
 
     def on_after_cuda_graph_warmup(self) -> None:
         # Clear any CLOCK entries touched on dummy padding row 0 during warmup
@@ -1462,10 +2011,15 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
 
         is_spec_paged = self._is_speculative_paged_mode(forward_batch.forward_mode)
         if is_spec_paged:
+            self._prefill_step_cache = None
             if num_valid_rows == 0:
                 return q.new_zeros((num_output_rows, layer.tp_q_head_num * layer.head_dim))
             metadata = self._resolve_metadata(forward_batch)
-            if not metadata.is_cuda_graph and q_pool._prefill_k is not None:
+            if not metadata.is_cuda_graph and (
+                q_pool._prefill_k is not None
+                or q_pool._prefill_k_alt is not None
+                or q_pool._prefetch_pending is not None
+            ):
                 q_pool.release_prefill_scratch()
             if save_kv_cache:
                 pos = metadata.indexer_metadata.decode_logical_positions
@@ -1486,31 +2040,47 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
             output = self._forward_paged_attention(q_valid, layer, forward_batch, topk_indices)
             return self._pad_extend_output(output, num_output_rows)
 
-        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
-        prefix_lens = [s - e for s, e in zip(sequence_lens, extend_lens)]
+        step = self._get_prefill_step_cache(forward_batch, q.device)
+        extend_lens = step["extend_lens"]
+        sequence_lens = step["sequence_lens"]
+        prefix_lens = step["prefix_lens"]
+        first_lid, next_map = self._layer_schedule()
+        if self._first_qsa_layer_id is None and first_lid is not None:
+            self._first_qsa_layer_id = first_lid
 
-        # Defense-in-depth: clear CLOCK state on fresh request prefill (prefix_len == 0)
+        # Defense-in-depth: clear CLOCK state on fresh request prefill (prefix_len == 0), zero host sync
         if self._first_qsa_layer_id is None or layer.layer_id == self._first_qsa_layer_id:
-            fresh_reqs = [
-                int(forward_batch.req_pool_indices[i].item())
-                for i, plen in enumerate(prefix_lens)
-                if plen == 0
-            ]
-            if fresh_reqs:
-                q_pool.reset_request_rows(fresh_reqs)
+            fresh_pos = [i for i, plen in enumerate(prefix_lens) if plen == 0]
+            if fresh_pos:
+                q_pool.reset_request_rows_tensor(forward_batch.req_pool_indices, fresh_pos)
+
+        # If this layer's prefix was prefetched on _prefetch_stream, join it BEFORE store_tokens_uva
+        # so host-page reads for this layer complete strictly before any host-page writes for this layer
+        # (eliminates even sub-page cacheline sharing when prefix_len is not page-aligned).
+        prefetched_pair: tuple[torch.Tensor, torch.Tensor, int] | None = None
+        if step["use_dense_prefetch"] and (step["total_k"] <= max(2 * q_pool.max_context_len, max(sequence_lens, default=1)) or len(sequence_lens) <= 1):
+            prefetched_pair = q_pool.finish_prefetched_prefill_layer(
+                layer_id=layer.layer_id,
+                k_chunk=k[:num_valid_rows],
+                v_chunk=v[:num_valid_rows],
+                extend_lens=extend_lens,
+                sequence_lens=sequence_lens,
+                prefix_lens=prefix_lens,
+                output_dtype=q.dtype,
+            )
 
         if save_kv_cache:
             q_pool.store_tokens_uva(layer.layer_id, forward_batch.out_cache_loc, k, v)
 
         q = q[:num_valid_rows]
-        topk_indices = topk_indices.to(torch.int32).contiguous()
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
-            (1, 0),
-        ).contiguous()
+        topk_indices = (
+            topk_indices
+            if topk_indices.dtype == torch.int32 and topk_indices.is_contiguous()
+            else topk_indices.to(torch.int32).contiguous()
+        )
+        cu_seqlens_q = step["cu_seqlens_q"]
 
-        if not any(prefix_lens):
+        if step["max_prefix"] <= 0:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].reshape(-1, layer.tp_k_head_num, layer.head_dim).contiguous(),
@@ -1520,31 +2090,63 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
                 cu_seqlens_q,
                 layer.scaling,
             )
+            if layer.layer_id not in next_map:
+                self._prefill_step_cache = None
             return self._pad_extend_output(output, num_output_rows)
 
-        # Chunked prefill (prefix_len > 0): reconstruct ONLY referenced prefix pools via UVA.
-        # When batched prefix hits exceed the reserved 2 * max_context_len GPU scratch cap,
-        # sub-batch contiguous request groups so peak scratch never exceeds the GPU budget.
-        metadata = self._resolve_metadata(forward_batch)
+        # Chunked prefill (prefix_len > 0):
+        # 1) Dense chunked prefill (total_k <= max_context_len): consume async inter-layer
+        #    prefetched prefix from ping/pong slot and immediately overlap next QSA layer's
+        #    prefix UVA transfer with this layer's attention + downstream GDN/MoE compute.
+        # 2) Sparse prefix-cache hits or oversized batches: reconstruct ONLY referenced prefix
+        #    pools via used_bits, sub-batching above 2 * max_context_len to keep VRAM bounded.
         scratch_cap = max(2 * q_pool.max_context_len, max(sequence_lens, default=1))
-        total_k_all = sum(sequence_lens)
-        if total_k_all <= scratch_cap or len(sequence_lens) <= 1:
-            sequence_lens_tensor = torch.tensor(sequence_lens, dtype=torch.int32, device=q.device)
-            cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-            packed_k, packed_v = q_pool.reconstruct_prefill_layer(
-                layer_id=layer.layer_id,
-                k_chunk=k[:num_valid_rows],
-                v_chunk=v[:num_valid_rows],
-                topk_indices=topk_indices,
-                token_to_batch_idx=metadata.indexer_metadata.token_to_batch_idx,
-                req_to_token=self.req_to_token_pool.req_to_token,
-                req_indices=forward_batch.req_pool_indices[: len(sequence_lens)],
-                extend_lens=extend_lens,
-                sequence_lens=sequence_lens,
-                cu_seqlens_k=cu_seqlens_k,
-                output_dtype=q.dtype,
-            )
-            output = sparse_gqa_fwd_interface_triton_ck(
+        total_k_all = step["total_k"]
+        B = len(sequence_lens)
+        if total_k_all <= scratch_cap or B <= 1:
+            sequence_lens_tensor = step["sequence_lens_tensor"]
+            cu_seqlens_k = step["cu_seqlens_k"]
+            prefix_lens_t = step["prefix_lens_t"]
+            next_lid = next_map.get(layer.layer_id)
+            used_slot: int | None = None
+
+            if prefetched_pair is not None:
+                packed_k, packed_v, used_slot = prefetched_pair
+
+            if used_slot is None:
+                metadata = self._resolve_metadata(forward_batch)
+                packed_k, packed_v = q_pool.reconstruct_prefill_layer(
+                    layer_id=layer.layer_id,
+                    k_chunk=k[:num_valid_rows],
+                    v_chunk=v[:num_valid_rows],
+                    topk_indices=topk_indices,
+                    token_to_batch_idx=metadata.indexer_metadata.token_to_batch_idx,
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    req_indices=step["req_indices_i32"],
+                    extend_lens=extend_lens,
+                    sequence_lens=sequence_lens,
+                    cu_seqlens_k=cu_seqlens_k,
+                    output_dtype=q.dtype,
+                    prefix_lens_t=prefix_lens_t,
+                )
+                if step["use_dense_prefetch"]:
+                    used_slot = 0
+
+            # Overlap next QSA layer's prefix reconstruction on _prefetch_stream while
+            # this layer runs attention + MLP + 3 GDN layers on main_stream.
+            if step["use_dense_prefetch"] and next_lid is not None and used_slot is not None:
+                q_pool.start_prefetch_prefill_layer(
+                    layer_id=next_lid,
+                    slot=1 - used_slot,
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    req_indices=step["req_indices_i32"],
+                    cu_seqlens_k=cu_seqlens_k,
+                    prefix_lens_t=prefix_lens_t,
+                    max_prefix=step["max_prefix"],
+                    total_k=total_k_all,
+                )
+
+            output = self._call_triton_ck(
                 q.contiguous(),
                 packed_k,
                 packed_v,
@@ -1553,21 +2155,27 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
                 cu_seqlens_k,
                 sequence_lens_tensor,
                 layer.scaling,
+                max_q=step["max_q"],
             )
+            if used_slot is not None:
+                q_pool.mark_prefill_slot_consumed(used_slot)
+            if next_lid is None:
+                self._prefill_step_cache = None
             return self._pad_extend_output(output, num_output_rows)
 
+        metadata = self._resolve_metadata(forward_batch)
         output = torch.empty(
             (num_valid_rows, layer.tp_q_head_num, layer.head_dim),
             dtype=q.dtype,
             device=q.device,
         )
         t2b_all = metadata.indexer_metadata.token_to_batch_idx
-        req_all = forward_batch.req_pool_indices[: len(sequence_lens)]
+        req_all = forward_batch.req_pool_indices[:B]
         k_valid = k[:num_valid_rows]
         v_valid = v[:num_valid_rows]
         b_start = 0
         q_start = 0
-        n_reqs = len(sequence_lens)
+        n_reqs = B
         while b_start < n_reqs:
             b_end = b_start + 1
             grp_k = sequence_lens[b_start]
@@ -1579,7 +2187,9 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
             q_end = q_start + grp_q
             sub_seq = sequence_lens[b_start:b_end]
             sub_ext = extend_lens[b_start:b_end]
+            sub_pref = prefix_lens[b_start:b_end]
             sub_seq_t = torch.tensor(sub_seq, dtype=torch.int32, device=q.device)
+            sub_pref_t = torch.tensor(sub_pref, dtype=torch.int32, device=q.device)
             sub_cuk = F.pad(sub_seq_t.cumsum(0), (1, 0)).contiguous()
             sub_cuq = (cu_seqlens_q[b_start : b_end + 1] - cu_seqlens_q[b_start]).contiguous()
             sub_topk = topk_indices[q_start:q_end].contiguous()
@@ -1596,8 +2206,9 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
                 sequence_lens=sub_seq,
                 cu_seqlens_k=sub_cuk,
                 output_dtype=q.dtype,
+                prefix_lens_t=sub_pref_t,
             )
-            sub_out = sparse_gqa_fwd_interface_triton_ck(
+            sub_out = self._call_triton_ck(
                 q[q_start:q_end].contiguous(),
                 packed_k,
                 packed_v,
@@ -1606,10 +2217,13 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
                 sub_cuk,
                 sub_seq_t,
                 layer.scaling,
+                max_q=max(sub_ext, default=1),
             )
             output[q_start:q_end].copy_(sub_out.reshape(grp_q, layer.tp_q_head_num, layer.head_dim))
             b_start = b_end
             q_start = q_end
+        if layer.layer_id not in next_map:
+            self._prefill_step_cache = None
         return self._pad_extend_output(output, num_output_rows)
 
     def forward_decode(
@@ -1626,9 +2240,14 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("OasisKV QSA sparse attention requires topk_indices")
+        self._prefill_step_cache = None
         metadata = self._resolve_metadata(forward_batch)
         q_pool = self._qsa_full_pool
-        if not metadata.is_cuda_graph and q_pool._prefill_k is not None:
+        if not metadata.is_cuda_graph and (
+            q_pool._prefill_k is not None
+            or q_pool._prefill_k_alt is not None
+            or q_pool._prefetch_pending is not None
+        ):
             q_pool.release_prefill_scratch()
         if save_kv_cache:
             row_reqs = (
@@ -1902,8 +2521,8 @@ def _tensor_raw_bytes(t: torch.Tensor) -> memoryview:
     c = t.detach().cpu().contiguous()
     if c.numel() == 0:
         return memoryview(b"")
-    # View as uint8 so BF16/FP8 dtypes serialize cleanly without numpy dtype gaps
-    return memoryview(c.view(torch.uint8).reshape(-1).numpy())
+    # View as uint8 so BF16/FP8 (and 0-D scalar) dtypes serialize cleanly without numpy dtype gaps
+    return memoryview(c.reshape(-1).view(torch.uint8).numpy())
 
 
 def _okq2_write_file(
@@ -2089,6 +2708,7 @@ class OasisQSAPrefixCache:
         verify_crc: bool = True,
         fsync: bool = True,
         async_nvme: bool = True,
+        max_pending_nvme_bytes: int | None = None,
     ) -> None:
         self.cache_mode = str(cache_mode).strip().lower()
         if self.cache_mode not in ("off", "ram", "nvme", "mixed"):
@@ -2103,6 +2723,11 @@ class OasisQSAPrefixCache:
         self.verify_crc = bool(verify_crc)
         self.fsync = bool(fsync)
         self._async_nvme = bool(async_nvme)
+        self._max_pending_nvme_bytes: int = (
+            max(0, int(max_pending_nvme_bytes))
+            if max_pending_nvme_bytes is not None
+            else max(self.ram_budget_bytes, 2 << 30)
+        )
 
         self._lock = threading.RLock()
         self._ram: OrderedDict[str, _QSACacheEntry] = OrderedDict()
@@ -2114,6 +2739,7 @@ class OasisQSAPrefixCache:
         self._nvme_bytes: int = 0
         # Entries currently queued/writing on the background NVMe thread (immediately readable!)
         self._pending_nvme: dict[str, _QSACacheEntry] = {}
+        self._pending_nvme_bytes: int = 0
         # num_tokens -> active distinct-key count across RAM + NVMe + pending
         self._known_lengths: dict[int, int] = {}
 
@@ -2345,18 +2971,24 @@ class OasisQSAPrefixCache:
             if not self._is_present_locked(old_k):
                 self._dec_length(old_len)
 
+    def _pop_pending_locked(self, key: str) -> _QSACacheEntry | None:
+        popped = self._pending_nvme.pop(key, None)
+        if popped is not None:
+            self._pending_nvme_bytes = max(0, self._pending_nvme_bytes - popped.nbytes)
+        return popped
+
     def _write_nvme_sync(self, entry: _QSACacheEntry, *, from_pending: bool = False) -> bool:
         if self.cache_dir is None or self.nvme_budget_bytes <= 0:
             if from_pending:
                 with self._lock:
-                    if self._pending_nvme.pop(entry.key, None) is not None and not self._is_present_locked(entry.key):
+                    if self._pop_pending_locked(entry.key) is not None and not self._is_present_locked(entry.key):
                         self._dec_length(entry.num_tokens)
             return False
         with self._lock:
             if entry.key in self._nvme:
                 self._nvme.move_to_end(entry.key)
                 if from_pending:
-                    self._pending_nvme.pop(entry.key, None)
+                    self._pop_pending_locked(entry.key)
                 return True
         path = self._entry_path(entry.key)
         meta = {
@@ -2367,11 +2999,11 @@ class OasisQSAPrefixCache:
         }
         try:
             fsize = _okq2_write_file(path, meta=meta, tensors=entry.tensors, fsync=self.fsync)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             logger.warning("Failed to write OKQ2 file %s: %s", path, exc)
             if from_pending:
                 with self._lock:
-                    if self._pending_nvme.pop(entry.key, None) is not None and not self._is_present_locked(entry.key):
+                    if self._pop_pending_locked(entry.key) is not None and not self._is_present_locked(entry.key):
                         self._dec_length(entry.num_tokens)
             return False
         if fsize > self.nvme_budget_bytes:
@@ -2381,7 +3013,7 @@ class OasisQSAPrefixCache:
                 pass
             if from_pending:
                 with self._lock:
-                    if self._pending_nvme.pop(entry.key, None) is not None and not self._is_present_locked(entry.key):
+                    if self._pop_pending_locked(entry.key) is not None and not self._is_present_locked(entry.key):
                         self._dec_length(entry.num_tokens)
             return False
         with self._lock:
@@ -2389,7 +3021,7 @@ class OasisQSAPrefixCache:
             self._nvme[entry.key] = (path, entry.num_tokens, fsize)
             self._nvme_bytes += fsize
             if from_pending:
-                self._pending_nvme.pop(entry.key, None)
+                self._pop_pending_locked(entry.key)
             if not was_present:
                 self._inc_length(entry.num_tokens)
             self._evict_nvme_to_budget()
@@ -2397,6 +3029,8 @@ class OasisQSAPrefixCache:
 
     def _enqueue_nvme_write_locked(self, entry: _QSACacheEntry) -> bool:
         if self.cache_dir is None or self.nvme_budget_bytes <= 0:
+            return False
+        if entry.nbytes > self.nvme_budget_bytes:
             return False
         if entry.key in self._nvme:
             self._nvme.move_to_end(entry.key)
@@ -2406,15 +3040,27 @@ class OasisQSAPrefixCache:
         q = self._write_queue
         if q is None or self._closed:
             return self._write_nvme_sync(entry, from_pending=False)
+        if self._max_pending_nvme_bytes > 0 and (
+            self._pending_nvme_bytes + entry.nbytes > self._max_pending_nvme_bytes
+        ):
+            logger.warning(
+                "OKQ2 background NVMe staging byte cap reached (%d + %d > %d B); skipping NVMe persist for key=%s",
+                self._pending_nvme_bytes,
+                entry.nbytes,
+                self._max_pending_nvme_bytes,
+                entry.key,
+            )
+            return False
         was_present = self._is_present_locked(entry.key)
         self._pending_nvme[entry.key] = entry
+        self._pending_nvme_bytes += entry.nbytes
         if not was_present:
             self._inc_length(entry.num_tokens)
         try:
             q.put_nowait(entry)
             return True
         except queue.Full:
-            self._pending_nvme.pop(entry.key, None)
+            self._pop_pending_locked(entry.key)
             if not self._is_present_locked(entry.key):
                 self._dec_length(entry.num_tokens)
             logger.warning("OKQ2 background NVMe write queue full; skipping NVMe persist for key=%s", entry.key)
@@ -2460,12 +3106,11 @@ class OasisQSAPrefixCache:
                 while self._ram and (self._ram_bytes + nbytes > self.ram_budget_bytes):
                     ev_k, ev_e = self._ram.popitem(last=False)
                     self._ram_bytes -= ev_e.nbytes
-                    if self.cache_mode == "mixed" and allow_nvme and ev_k not in self._nvme and ev_k not in self._pending_nvme:
-                        # Spill evicted RAM entry to NVMe asynchronously (only when allow_nvme=True)
-                        if self._enqueue_nvme_write_locked(ev_e):
-                            continue
                     if not self._is_present_locked(ev_k):
                         self._dec_length(ev_e.num_tokens)
+                    if self.cache_mode == "mixed" and allow_nvme and ev_k not in self._nvme and ev_k not in self._pending_nvme:
+                        # Spill evicted RAM entry to NVMe asynchronously (only when allow_nvme=True)
+                        self._enqueue_nvme_write_locked(ev_e)
                 was_present = self._is_present_locked(key)
                 self._ram[key] = entry
                 self._ram_bytes += nbytes
@@ -2500,14 +3145,15 @@ class OasisQSAPrefixCache:
         except Exception as exc:
             logger.warning("Dropping corrupted/invalid OKQ2 entry %s (%s): %s", key, path, exc)
             with self._lock:
-                self._nvme.pop(key, None)
-                try:
-                    path.unlink(missing_ok=True)
-                    self._nvme_bytes = max(0, self._nvme_bytes - fsize)
-                except OSError:
-                    pass
-                if not self._is_present_locked(key):
-                    self._dec_length(num_tokens)
+                if self._nvme.get(key) == nvme_info:
+                    self._nvme.pop(key, None)
+                    try:
+                        path.unlink(missing_ok=True)
+                        self._nvme_bytes = max(0, self._nvme_bytes - fsize)
+                    except OSError:
+                        pass
+                    if not self._is_present_locked(key):
+                        self._dec_length(num_tokens)
             return None
         try:
             os.utime(path, None)
@@ -2531,13 +3177,28 @@ class OasisQSAPrefixCache:
                     self._ram_bytes -= ev_e.nbytes
                     if not self._is_present_locked(ev_k):
                         self._dec_length(ev_e.num_tokens)
+                was_present = self._is_present_locked(key)
                 self._ram[key] = entry
                 self._ram_bytes += nbytes
+                if not was_present:
+                    self._inc_length(entry.num_tokens)
         return entry
 
 
 class OasisQSAPrefixCoordinator:
-    """Lightweight QSA-native prefix cache coordinator (compatible with SGLang scheduler hooks)."""
+    """Lightweight QSA-native prefix cache coordinator (compatible with SGLang scheduler hooks).
+
+    MTP (`NEXTN`/`EAGLE`): when constructed with `expect_draft=True`, checkpoints also carry
+    the 1-layer draft `QSATokenToKVPool` (host pages + compressed indexer K), and entries are
+    keyed on the prefix plus the one token the draft consumed at the last cached position
+    (draft KV at position `p` encodes `(target_hidden[p], embed(token[p + 1]))`, the same
+    reason SGLang's radix cache uses bigram keys under EAGLE). Caching stays disabled until
+    `register_draft_qsa_kv_pool` attaches the draft pool.
+
+    TP > 1: hit lengths are agreed with `all_reduce(MIN)` over the TP CPU group before any
+    rank restores, and a post-restore `all_reduce(MIN)` barrier rolls every rank back if one
+    rank's restore failed, so all ranks always schedule identical extend batches.
+    """
 
     is_oasiskv_qsa: bool = True
 
@@ -2553,6 +3214,8 @@ class OasisQSAPrefixCoordinator:
         tp_size: int = 1,
         pp_rank: int = 0,
         pp_size: int = 1,
+        expect_draft: bool = False,
+        tp_group: Any = None,
     ) -> None:
         self.qsa_kv_pool = qsa_kv_pool
         self.full_pool: OasisQSAFullKVPool = qsa_kv_pool.full_kv_pool
@@ -2563,7 +3226,25 @@ class OasisQSAPrefixCoordinator:
         self.device = self.full_pool.dev
         self.forward_stream: Any = None
         self.min_tokens = int(qsa_cfg.prefix_cache_min_tokens)
-        self.stats = {"saves": 0, "hits": 0, "misses": 0, "tokens_restored": 0}
+        self.stats = {
+            "saves": 0,
+            "hits": 0,
+            "misses": 0,
+            "tokens_restored": 0,
+            "tp_consensus_rounds": 0,
+            "tp_rollbacks": 0,
+        }
+        self.tp_rank = int(tp_rank)
+        self.tp_size = int(tp_size)
+        self.pp_rank = int(pp_rank)
+        self.pp_size = int(pp_size)
+        if self.pp_size > 1 and self.cache_mode != "off":
+            raise ValueError("OasisQSAPrefixCoordinator does not support pipeline parallelism (pp_size > 1)")
+        self._tp_group = tp_group
+        self.expect_draft = bool(expect_draft)
+        self.draft_kv_pool: Any = None
+        self.draft_full_pool: OasisQSAFullKVPool | None = None
+        self._warned_no_draft = False
 
         mamba_pool = getattr(qsa_kv_pool, "mamba_pool", None)
         mamba_sig = "none"
@@ -2579,42 +3260,132 @@ class OasisQSAPrefixCoordinator:
             mamba_sig = json.dumps({"conv": conv_sig, "temp": temp_sig, "sib": sib_sig}, sort_keys=True)
 
         eff_model_id = qsa_cfg.prefix_cache_model_id or str(model_id or "")
-        namespace = json.dumps(
-            {
-                "v": 2,
-                "model": eff_model_id,
-                "tp": [int(tp_rank), int(tp_size)],
-                "pp": [int(pp_rank), int(pp_size)],
-                "page_size": self.full_pool.page_size,
-                "compress_ratio": self.full_pool.compress_ratio,
-                "layers": self.full_pool.layer_num,
-                "head_num": self.full_pool.head_num,
-                "head_dim": self.full_pool.head_dim,
-                "dtype": str(self.full_pool.dtype),
-                "pcie_quant": self.full_pool.qsa_cfg.pcie_quant,
-                "qsa_comp_dtype": str(getattr(qsa_kv_pool, "qsa_compressed_dtype", "")),
-                "qsa_idx_heads": int(getattr(qsa_kv_pool, "qsa_index_kv_heads", 0)),
-                "qsa_idx_dim": int(getattr(qsa_kv_pool, "qsa_index_head_dim", 0)),
-                "mamba": mamba_sig,
-            },
-            sort_keys=True,
-        )
-        rank_dir: Path | None = None
+        # Non-MTP namespace is byte-identical to Phase 2 so existing OKQ2 caches stay valid.
+        self._ns_base: dict[str, Any] = {
+            "v": 2,
+            "model": eff_model_id,
+            "tp": [self.tp_rank, self.tp_size],
+            "pp": [self.pp_rank, self.pp_size],
+            "page_size": self.full_pool.page_size,
+            "compress_ratio": self.full_pool.compress_ratio,
+            "layers": self.full_pool.layer_num,
+            "head_num": self.full_pool.head_num,
+            "head_dim": self.full_pool.head_dim,
+            "dtype": str(self.full_pool.dtype),
+            "pcie_quant": self.full_pool.qsa_cfg.pcie_quant,
+            "qsa_comp_dtype": str(getattr(qsa_kv_pool, "qsa_compressed_dtype", "")),
+            "qsa_idx_heads": int(getattr(qsa_kv_pool, "qsa_index_kv_heads", 0)),
+            "qsa_idx_dim": int(getattr(qsa_kv_pool, "qsa_index_head_dim", 0)),
+            "mamba": mamba_sig,
+        }
+        self._rank_dir: Path | None = None
         if qsa_cfg.prefix_cache_dir is not None:
-            rank_dir = Path(qsa_cfg.prefix_cache_dir)
-            if int(tp_size) > 1 or int(pp_size) > 1:
-                rank_dir = rank_dir / f"tp{tp_rank}_pp{pp_rank}"
+            self._rank_dir = Path(qsa_cfg.prefix_cache_dir)
+            if self.tp_size > 1 or self.pp_size > 1:
+                self._rank_dir = self._rank_dir / f"tp{self.tp_rank}_pp{self.pp_rank}"
 
-        self.cache = OasisQSAPrefixCache(
-            cache_mode=qsa_cfg.cache_mode,
-            namespace=namespace,
+        if self.expect_draft:
+            # Placeholder until the draft pool registers: never scans/evicts the cache dir
+            # and never matches, so target-only entries cannot be served to an MTP server.
+            self.cache = OasisQSAPrefixCache(
+                cache_mode="off", namespace="pending-mtp-draft", page_size=self.full_pool.page_size
+            )
+        else:
+            self.cache = self._build_cache()
+
+        # Let the draft worker's KV configurator find this coordinator through the shared allocator.
+        try:
+            setattr(allocator, "_oasiskv_qsa_prefix_coordinator", self)
+        except AttributeError:
+            pass
+        for dkv in list(getattr(allocator, "_oasiskv_qsa_draft_kv_pools", None) or []):
+            self.register_draft_qsa_kv_pool(dkv)
+
+    # ------------------------------------------------------------------ namespace / draft
+
+    def _namespace(self) -> str:
+        ns = dict(self._ns_base)
+        if self.expect_draft:
+            dkv = self.draft_kv_pool
+            dfp = self.draft_full_pool
+            ns["mtp"] = {
+                "bigram": 1,
+                "draft_layers": int(dfp.layer_num) if dfp is not None else -1,
+                "draft_head_num": int(dfp.head_num) if dfp is not None else -1,
+                "draft_head_dim": int(dfp.head_dim) if dfp is not None else -1,
+                "draft_dtype": str(dfp.dtype) if dfp is not None else "",
+                "draft_pcie_quant": dfp.qsa_cfg.pcie_quant if dfp is not None else "",
+                "draft_comp_layers": len(getattr(dkv, "qsa_compressed_k_buffer_pool", None) or []),
+                "draft_comp_dtype": str(getattr(dkv, "qsa_compressed_dtype", "")),
+                "draft_idx_heads": int(getattr(dkv, "qsa_index_kv_heads", 0)),
+                "draft_idx_dim": int(getattr(dkv, "qsa_index_head_dim", 0)),
+            }
+        return json.dumps(ns, sort_keys=True)
+
+    def _build_cache(self) -> OasisQSAPrefixCache:
+        return OasisQSAPrefixCache(
+            cache_mode=self.qsa_cfg.cache_mode,
+            namespace=self._namespace(),
             page_size=self.full_pool.page_size,
-            ram_budget_bytes=int(qsa_cfg.prefix_cache_ram_gb * (1 << 30)),
-            nvme_budget_bytes=int(qsa_cfg.prefix_cache_nvme_gb * (1 << 30)),
-            cache_dir=rank_dir,
-            verify_crc=qsa_cfg.prefix_cache_verify_crc,
-            fsync=qsa_cfg.prefix_cache_fsync,
+            ram_budget_bytes=int(self.qsa_cfg.prefix_cache_ram_gb * (1 << 30)),
+            nvme_budget_bytes=int(self.qsa_cfg.prefix_cache_nvme_gb * (1 << 30)),
+            cache_dir=self._rank_dir,
+            verify_crc=self.qsa_cfg.prefix_cache_verify_crc,
+            fsync=self.qsa_cfg.prefix_cache_fsync,
         )
+
+    def register_draft_qsa_kv_pool(self, draft_kv_pool: Any) -> None:
+        """Attach the 1-layer MTP draft `QSATokenToKVPool` so its pages checkpoint with the target."""
+        if draft_kv_pool is self.draft_kv_pool:
+            return
+        if self.draft_kv_pool is not None:
+            raise RuntimeError("OasisQSAPrefixCoordinator supports exactly one MTP draft pool")
+        dfp = getattr(draft_kv_pool, "full_kv_pool", None)
+        if not getattr(dfp, "is_oasiskv_qsa", False):
+            raise TypeError(
+                f"Draft pool must wrap OasisQSAFullKVPool, got {type(dfp).__name__}"
+            )
+        if dfp.page_size != self.full_pool.page_size or dfp.compress_ratio != self.full_pool.compress_ratio:
+            raise ValueError(
+                f"Draft QSA pool page_size/compress_ratio ({dfp.page_size}/{dfp.compress_ratio}) "
+                f"!= target ({self.full_pool.page_size}/{self.full_pool.compress_ratio})"
+            )
+        if dfp.num_rows != self.full_pool.num_rows:
+            raise ValueError(
+                f"Draft QSA pool num_rows ({dfp.num_rows}) != target ({self.full_pool.num_rows})"
+            )
+        if dfp is self.full_pool:
+            raise ValueError("Draft QSA pool must be distinct from the target pool")
+        self.draft_kv_pool = draft_kv_pool
+        self.draft_full_pool = dfp
+        self.expect_draft = True
+        old = self.cache
+        self.cache = self._build_cache()
+        old.close()
+        logger.info(
+            "OasisQSAPrefixCoordinator: MTP draft pool registered (layers=%d, comp_layers=%d); "
+            "OKQ2 namespace=%s",
+            dfp.layer_num,
+            len(getattr(draft_kv_pool, "qsa_compressed_k_buffer_pool", None) or []),
+            self.cache.ns_hash[:16],
+        )
+
+    @property
+    def _draft_ready(self) -> bool:
+        return not self.expect_draft or self.draft_kv_pool is not None
+
+    def _check_draft_ready(self) -> bool:
+        if self._draft_ready:
+            return True
+        if not self._warned_no_draft:
+            self._warned_no_draft = True
+            logger.warning(
+                "OasisQSAPrefixCoordinator: MTP is enabled but no draft QSA pool was registered; "
+                "QSA prefix caching is disabled for this server."
+            )
+        return False
+
+    # ------------------------------------------------------------------ scheduler hooks
 
     def set_forward_stream(self, stream: Any) -> None:
         self.forward_stream = stream
@@ -2657,8 +3428,113 @@ class OasisQSAPrefixCoordinator:
             return False
         return True
 
-    def _save_req_prefix(self, req: Any, *, num_tokens: int, allow_nvme: bool) -> bool:
+    # ------------------------------------------------------------------ snapshot / restore
+
+    @staticmethod
+    def _ring_slots(kv_pool: Any, row: int, base_pos: int, rem: int, cr: int, device: Any) -> torch.Tensor:
+        ring_size = int(getattr(kv_pool, "qsa_ring_size", cr))
+        return torch.tensor(
+            [row * ring_size + ((base_pos + j) % ring_size) for j in range(rem)],
+            dtype=torch.long,
+            device=device,
+        )
+
+    def _snapshot_qsa_pool(
+        self,
+        kv_pool: Any,
+        full_pool: OasisQSAFullKVPool,
+        prefix: str,
+        *,
+        row: int,
+        row_locs: torch.Tensor,
+        page_ids: Sequence[int],
+        num_tokens: int,
+        tensors: dict[str, torch.Tensor],
+    ) -> None:
+        cr = full_pool.compress_ratio
+        tensors[f"{prefix}host_pages"] = full_pool.snapshot_host_pages(page_ids)
+
+        # GPU compressed QSA indexer K for all completed compress_ratio groups
+        n_comp = num_tokens // cr
+        comp_bufs = getattr(kv_pool, "qsa_compressed_k_buffer_pool", None) or []
+        if n_comp > 0 and comp_bufs:
+            comp_slots = (row_locs[0 : n_comp * cr : cr] // cr).to(torch.long)
+            tensors[f"{prefix}qsa_compressed_k"] = torch.stack(
+                [buf[comp_slots].detach().cpu().contiguous() for buf in comp_bufs], dim=0
+            )
+
+        # Pending QSA ring if num_tokens is not a multiple of compress_ratio
+        rem = num_tokens % cr
+        pend_bufs = getattr(kv_pool, "qsa_key_state_buffer_pool", None) or []
+        if rem > 0 and pend_bufs:
+            ring_slots = self._ring_slots(kv_pool, row, n_comp * cr, rem, cr, self.device)
+            tensors[f"{prefix}qsa_pending_k"] = torch.stack(
+                [buf[ring_slots].detach().cpu().contiguous() for buf in pend_bufs], dim=0
+            )
+            tensors[f"{prefix}qsa_pending_pos"] = (
+                kv_pool.qsa_rope_position_buffer[ring_slots].detach().cpu().contiguous()
+            )
+
+    def _restore_qsa_pool(
+        self,
+        kv_pool: Any,
+        full_pool: OasisQSAFullKVPool,
+        prefix: str,
+        *,
+        entry: _QSACacheEntry,
+        row: int,
+        locs: torch.Tensor,
+        page_ids: Sequence[int],
+        matched_len: int,
+    ) -> None:
+        cr = full_pool.compress_ratio
+        host_key = f"{prefix}host_pages"
+        if host_key not in entry.tensors:
+            raise RuntimeError(f"OKQ2 entry is missing {host_key!r}")
+        # 1. Full KV directly into pinned host slabs (zero GPU H2D)
+        full_pool.restore_host_pages(page_ids, entry.tensors[host_key])
+
+        # 2. GPU compressed QSA indexer K
+        n_comp = matched_len // cr
+        comp_bufs = getattr(kv_pool, "qsa_compressed_k_buffer_pool", None) or []
+        if n_comp > 0 and comp_bufs:
+            comp_key = f"{prefix}qsa_compressed_k"
+            comp_k = entry.tensors.get(comp_key)
+            if comp_k is None or comp_k.shape[0] != len(comp_bufs) or comp_k.shape[1] != n_comp:
+                raise RuntimeError(
+                    f"OKQ2 entry {comp_key!r} shape {None if comp_k is None else tuple(comp_k.shape)} "
+                    f"does not match {len(comp_bufs)} layers x {n_comp} groups"
+                )
+            comp_slots = (locs[0 : n_comp * cr : cr] // cr).to(torch.long)
+            for l_idx, buf in enumerate(comp_bufs):
+                buf[comp_slots] = comp_k[l_idx].to(buf.device, non_blocking=True)
+
+        # 3. Pending QSA ring if non-multiple of compress_ratio
+        rem = matched_len % cr
+        pend_bufs = getattr(kv_pool, "qsa_key_state_buffer_pool", None) or []
+        if rem > 0 and pend_bufs:
+            pend_k = entry.tensors.get(f"{prefix}qsa_pending_k")
+            pend_pos = entry.tensors.get(f"{prefix}qsa_pending_pos")
+            if pend_k is None or pend_pos is None:
+                raise RuntimeError(f"OKQ2 entry is missing {prefix}qsa_pending_k/pos for rem={rem}")
+            ring_slots = self._ring_slots(kv_pool, row, n_comp * cr, rem, cr, self.device)
+            for l_idx, buf in enumerate(pend_bufs):
+                buf[ring_slots] = pend_k[l_idx].to(buf.device, non_blocking=True)
+            kv_pool.qsa_rope_position_buffer[ring_slots] = pend_pos.to(
+                kv_pool.qsa_rope_position_buffer.device, non_blocking=True
+            )
+
+    def _save_req_prefix(
+        self,
+        req: Any,
+        *,
+        num_tokens: int,
+        allow_nvme: bool,
+        tail_token: int | None = None,
+    ) -> bool:
         if self.cache_mode == "off" or num_tokens < self.min_tokens:
+            return False
+        if not self._check_draft_ready():
             return False
         # Upstream SGLang QSA extend assumes group- and page-aligned prefixes
         # (`prefix_len % page_size == 0`, implying `prefix_len % compress_ratio == 0`);
@@ -2667,7 +3543,19 @@ class OasisQSAPrefixCoordinator:
             return False
         if not self._req_is_cacheable(req):
             return False
+        if getattr(req, "is_retracted", False):
+            return False
+        mtp = self.draft_kv_pool is not None
+        if mtp and tail_token is None:
+            # Without the token the draft consumed at position num_tokens-1 the draft KV
+            # there cannot be keyed safely.
+            return False
         kv = getattr(req, "kv", None)
+        kv_alloc_len = getattr(kv, "kv_allocated_len", None) if kv is not None else None
+        if kv_alloc_len is not None and int(kv_alloc_len) != num_tokens:
+            # Guard against retracted-and-resumed requests whose Mamba state has already
+            # advanced past `origin_input_ids[:num_tokens]` into generated `output_ids`.
+            return False
         row = getattr(kv, "req_pool_idx", getattr(req, "req_pool_idx", None))
         if row is None or int(row) <= 0:
             return False
@@ -2676,72 +3564,59 @@ class OasisQSAPrefixCoordinator:
         if full_ids is None or len(full_ids) < num_tokens:
             return False
         token_ids = [int(x) for x in full_ids[:num_tokens]]
+        key_ids = token_ids + [int(tail_token)] if mtp else token_ids
         extra_key = getattr(req, "extra_key", None)
 
         try:
-            # Wait for forward stream before reading host KV pages, GPU compressed K, and Mamba state
+            # Wait for forward stream (target forward AND the draft extend that follows it on
+            # the same stream) before reading host KV pages, GPU compressed K, and Mamba state.
             self._sync_forward()
 
             ps = self.full_pool.page_size
-            cr = self.full_pool.compress_ratio
             n_pages = (num_tokens + ps - 1) // ps
             row_locs = self.req_to_token[row, :num_tokens]
             page_locs = row_locs[0::ps].detach().cpu().tolist()
-            if len(page_locs) != n_pages or any(int(s) <= 0 for s in page_locs):
+            if len(page_locs) != n_pages or any(int(s) < ps for s in page_locs):
                 return False
             page_ids = [int(s) // ps for s in page_locs]
 
-            tensors: dict[str, torch.Tensor] = {}
-            tensors["host_pages"] = self.full_pool.snapshot_host_pages(page_ids)
-
-            # Snapshot GPU compressed QSA indexer K for all completed compress_ratio groups
-            n_comp = num_tokens // cr
-            if n_comp > 0:
-                comp_slots = (row_locs[0 : n_comp * cr : cr] // cr).to(torch.long)
-                comp_layers = [
-                    buf[comp_slots].detach().cpu().contiguous()
-                    for buf in self.qsa_kv_pool.qsa_compressed_k_buffer_pool
-                ]
-                if comp_layers:
-                    tensors["qsa_compressed_k"] = torch.stack(comp_layers, dim=0)
-
-            # Snapshot pending QSA ring if num_tokens is not a multiple of compress_ratio
-            rem = num_tokens % cr
-            if rem > 0:
-                ring_size = int(getattr(self.qsa_kv_pool, "qsa_ring_size", cr))
-                base_pos = n_comp * cr
-                ring_slots = torch.tensor(
-                    [row * ring_size + ((base_pos + j) % ring_size) for j in range(rem)],
-                    dtype=torch.long,
-                    device=self.device,
-                )
-                pend_layers = [
-                    buf[ring_slots].detach().cpu().contiguous()
-                    for buf in self.qsa_kv_pool.qsa_key_state_buffer_pool
-                ]
-                if pend_layers:
-                    tensors["qsa_pending_k"] = torch.stack(pend_layers, dim=0)
-                    tensors["qsa_pending_pos"] = (
-                        self.qsa_kv_pool.qsa_rope_position_buffer[ring_slots].detach().cpu().contiguous()
-                    )
-
-            # Snapshot full Mamba + PLE sibling state via SGLang's exact get_cpu_copy
             mamba_schema: Any = None
             mamba_pool = getattr(self.qsa_kv_pool, "mamba_pool", None)
             mamba_idx = getattr(kv, "mamba_pool_idx", None) if kv is not None else None
-            if mamba_pool is not None and mamba_idx is not None:
+            if mamba_pool is not None and mamba_idx is None:
+                logger.warning("QSA prefix save skipped: mamba_pool is active but mamba_pool_idx is None")
+                return False
+
+            tensors: dict[str, torch.Tensor] = {}
+            self._snapshot_qsa_pool(
+                self.qsa_kv_pool, self.full_pool, "",
+                row=row, row_locs=row_locs, page_ids=page_ids, num_tokens=num_tokens, tensors=tensors,
+            )
+            if mtp:
+                assert self.draft_full_pool is not None
+                self._snapshot_qsa_pool(
+                    self.draft_kv_pool, self.draft_full_pool, "draft_",
+                    row=row, row_locs=row_locs, page_ids=page_ids, num_tokens=num_tokens, tensors=tensors,
+                )
+
+            # Snapshot full Mamba + PLE sibling state via SGLang's exact get_cpu_copy
+            if mamba_pool is not None:
+                assert mamba_idx is not None
                 idx_1 = mamba_idx.unsqueeze(0) if mamba_idx.ndim == 0 else mamba_idx.reshape(1)
                 mamba_cpu = mamba_pool.get_cpu_copy(idx_1)
                 mamba_schema = _flatten_nested_tensors(mamba_cpu, "mamba", tensors)
 
+            cr = self.full_pool.compress_ratio
             meta = {
                 "n_pages": n_pages,
-                "n_comp": n_comp,
-                "rem": rem,
+                "n_comp": num_tokens // cr,
+                "rem": num_tokens % cr,
                 "mamba_schema": mamba_schema,
+                "prefix_len": num_tokens,
+                "draft": 1 if mtp else 0,
             }
             key = self.cache.put(
-                token_ids,
+                key_ids,
                 meta=meta,
                 tensors=tensors,
                 allow_nvme=allow_nvme,
@@ -2751,7 +3626,7 @@ class OasisQSAPrefixCoordinator:
                 self.stats["saves"] += 1
                 return True
             return False
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, IndexError) as exc:
             logger.warning("QSA prefix save failed (num_tokens=%d): %s", num_tokens, exc)
             return False
 
@@ -2760,8 +3635,14 @@ class OasisQSAPrefixCoordinator:
 
         Saves at the final middle chunk before prompt completion (RAM + async NVMe)
         and at periodic 32K milestones (RAM only) to avoid quadratic memcpy on 128K+ prompts.
+        Under MTP the draft extend of this chunk ran on the same forward stream before this
+        hook and used `origin_input_ids[extend_end]` as its last-position tail token
+        (`ScheduleBatch.chunked_req_next_prompt_token`), which becomes the bigram key token.
         """
         if self.cache_mode == "off":
+            return False
+        if len(getattr(req, "output_ids", None) or []) > 0:
+            # Retracted request re-prefilling with prior output_ids: skip chunk checkpoint
             return False
         end_pos = getattr(req, "extend_end", None)
         full_ids = getattr(req, "origin_input_ids", None)
@@ -2782,16 +3663,95 @@ class OasisQSAPrefixCoordinator:
             crossed_milestone = (end_pos // stride) > (prev_pos // stride)
             if not crossed_milestone:
                 return False
-        return self._save_req_prefix(req, num_tokens=end_pos, allow_nvme=is_final_middle)
+        return self._save_req_prefix(
+            req,
+            num_tokens=end_pos,
+            allow_nvme=is_final_middle,
+            tail_token=int(full_ids[end_pos]),
+        )
 
     def admit_request_into_staging(self, req: Any) -> bool:
-        """Called on prefill completion: save exact full-prompt checkpoint for multi-turn reuse."""
+        """Called on prefill completion: save exact full-prompt checkpoint for multi-turn reuse.
+
+        Under MTP the final-chunk draft extend consumed the first sampled token
+        (`req.output_ids[0]`, appended before this hook runs) at the last prompt position.
+        """
         if self.cache_mode == "off":
             return False
         full_ids = getattr(req, "origin_input_ids", None)
         if full_ids is None or len(full_ids) < self.min_tokens:
             return False
-        return self._save_req_prefix(req, num_tokens=len(full_ids), allow_nvme=True)
+        out_ids = getattr(req, "output_ids", None) or []
+        if len(out_ids) > 1:
+            # Retracted-and-resumed request whose fill_ids/Mamba state already includes prior
+            # generated tokens beyond `origin_input_ids`.
+            return False
+        full_fill = getattr(req, "full_untruncated_fill_ids", None)
+        if full_fill and len(full_fill) != len(full_ids):
+            return False
+        tail: int | None = None
+        if self.draft_kv_pool is not None:
+            if len(out_ids) < 1:
+                return False
+            tail = int(out_ids[0])
+        return self._save_req_prefix(req, num_tokens=len(full_ids), allow_nvme=True, tail_token=tail)
+
+    # ------------------------------------------------------------------ TP consensus
+
+    def _get_tp_group(self) -> Any:
+        if self._tp_group is None:
+            from sglang.srt.distributed.parallel_state import get_tp_group
+
+            self._tp_group = get_tp_group().cpu_group
+        return self._tp_group
+
+    def _all_reduce_min(self, value: int) -> int:
+        """1-int `all_reduce(MIN)` over the TP CPU (gloo) group; identity when tp_size == 1."""
+        if self.tp_size <= 1:
+            return int(value)
+        import torch.distributed as dist
+
+        t = torch.tensor([int(value)], dtype=torch.int64)
+        dist.all_reduce(t, op=dist.ReduceOp.MIN, group=self._get_tp_group())
+        return int(t.item())
+
+    def _local_match(
+        self,
+        token_ids: Sequence[int],
+        *,
+        leave_last_token: bool,
+        extra_key: str | None,
+        max_prefix_len: int | None,
+    ) -> tuple[int, str] | None:
+        """Longest local `(prefix_len, key)`; `prefix_len` excludes the MTP bigram tail token."""
+        if not self._draft_ready:
+            return None
+        cap = len(token_ids) - (1 if leave_last_token else 0)
+        if max_prefix_len is not None:
+            cap = min(cap, int(max_prefix_len))
+        if cap <= 0:
+            return None
+        if self.draft_kv_pool is not None:
+            # Entry for prefix L is keyed on token_ids[:L + 1]; token_ids[L] must exist.
+            hit = self.cache.match_prefix(
+                token_ids,
+                leave_last_token=False,
+                extra_key=extra_key,
+                max_prefix_len=min(cap + 1, len(token_ids)),
+            )
+            if hit is None:
+                return None
+            hit = (hit[0] - 1, hit[1])
+        else:
+            hit = self.cache.match_prefix(
+                token_ids,
+                leave_last_token=False,
+                extra_key=extra_key,
+                max_prefix_len=cap,
+            )
+        if hit is None or hit[0] <= 0 or hit[0] % self.full_pool.page_size != 0:
+            return None
+        return hit
 
     def match_prefix(
         self,
@@ -2801,15 +3761,31 @@ class OasisQSAPrefixCoordinator:
         extra_key: str | None = None,
         max_prefix_len: int | None = None,
     ) -> tuple[int, str] | None:
-        hit = self.cache.match_prefix(
-            token_ids,
-            leave_last_token=leave_last_token,
-            extra_key=extra_key,
-            max_prefix_len=max_prefix_len,
+        """Longest restorable prefix. With tp_size > 1 this is a COLLECTIVE call: every TP rank
+        must call it for the same request in the same order; all ranks return the same length."""
+        hit = self._local_match(
+            token_ids, leave_last_token=leave_last_token, extra_key=extra_key, max_prefix_len=max_prefix_len
         )
-        if hit is not None and hit[0] % self.full_pool.page_size != 0:
-            return None
-        return hit
+        if self.tp_size <= 1:
+            return hit
+        # Agree on the largest length that EVERY rank holds. Each round is one all_reduce on
+        # every rank and the loop condition only depends on reduced values, so ranks stay in
+        # lockstep; `agreed` strictly decreases until it stabilises or reaches 0.
+        agreed = self._all_reduce_min(hit[0] if hit is not None else 0)
+        self.stats["tp_consensus_rounds"] += 1
+        while agreed > 0:
+            if hit is None or hit[0] != agreed:
+                cap = agreed if max_prefix_len is None else min(int(max_prefix_len), agreed)
+                hit = self._local_match(
+                    token_ids, leave_last_token=leave_last_token, extra_key=extra_key, max_prefix_len=cap
+                )
+            new_agreed = self._all_reduce_min(hit[0] if hit is not None else 0)
+            self.stats["tp_consensus_rounds"] += 1
+            if new_agreed == agreed:
+                # Every local length is <= agreed and their min equals agreed -> all equal.
+                return hit
+            agreed = new_agreed
+        return None
 
     def try_restore_prefix(
         self,
@@ -2821,12 +3797,17 @@ class OasisQSAPrefixCoordinator:
         extra_key: str | None = None,
         max_prefix_len: int | None = None,
         prematched: tuple[int, str] | None = None,
+        min_free_after_restore: int = 0,
     ) -> tuple[int, torch.Tensor | None]:
-        """Restore longest cached QSA + Mamba/PLE prefix into `row` and `mamba_pool_idx`."""
+        """Restore longest cached QSA (+ MTP draft) + Mamba/PLE prefix into `row` and `mamba_pool_idx`.
+
+        With tp_size > 1 this is COLLECTIVE (pass `prematched` from the collective `match_prefix`,
+        or None to run it here); a rank whose restore succeeded rolls back if any rank failed.
+        """
         hit = (
             prematched
             if prematched is not None
-            else self.cache.match_prefix(
+            else self.match_prefix(
                 token_ids,
                 leave_last_token=leave_last_token,
                 extra_key=extra_key,
@@ -2834,91 +3815,214 @@ class OasisQSAPrefixCoordinator:
             )
         )
         if hit is None:
+            # Under TP the hit is globally agreed (all ranks None together): no barrier needed.
             self.stats["misses"] += 1
             return 0, None
-        matched_len, key = hit
-        if matched_len % self.full_pool.page_size != 0:
+
+        matched_len, locs, alloc_locs = self._restore_local(
+            hit, row, mamba_pool_idx, min_free_after_restore=min_free_after_restore
+        )
+
+        if self.tp_size > 1:
+            agreed = self._all_reduce_min(matched_len)
+            if agreed != matched_len or agreed <= 0:
+                if alloc_locs is not None:
+                    logger.warning(
+                        "QSA prefix restore rolled back on tp_rank=%d (local=%d, group min=%d)",
+                        self.tp_rank,
+                        matched_len,
+                        agreed,
+                    )
+                    self._rollback_restore(row, alloc_locs)
+                    self.stats["hits"] -= 1
+                    self.stats["tokens_restored"] -= matched_len
+                    self.stats["misses"] += 1
+                    self.stats["tp_rollbacks"] += 1
+                return 0, None
+        return matched_len, locs
+
+    def _rollback_restore(self, row: int, alloc_locs: torch.Tensor) -> None:
+        self.full_pool.reset_request_rows([row])
+        if self.draft_full_pool is not None:
+            self.draft_full_pool.reset_request_rows([row])
+        self.allocator.free(alloc_locs)
+
+    def _validate_pool_entry(
+        self,
+        kv_pool: Any,
+        full_pool: OasisQSAFullKVPool,
+        prefix: str,
+        *,
+        entry: _QSACacheEntry,
+        n_pages: int,
+        matched_len: int,
+    ) -> None:
+        host_key = f"{prefix}host_pages"
+        host_t = entry.tensors.get(host_key)
+        expected_host = (n_pages, full_pool.layer_num, full_pool.host_page_bytes)
+        if host_t is None or host_t.dtype != torch.uint8 or tuple(host_t.shape) != expected_host:
+            raise ValueError(
+                f"OKQ2 entry {host_key!r} shape/dtype {None if host_t is None else (tuple(host_t.shape), host_t.dtype)} "
+                f"!= expected {(expected_host, torch.uint8)}"
+            )
+        cr = full_pool.compress_ratio
+        n_comp = matched_len // cr
+        comp_bufs = getattr(kv_pool, "qsa_compressed_k_buffer_pool", None) or []
+        if n_comp > 0 and comp_bufs:
+            comp_key = f"{prefix}qsa_compressed_k"
+            comp_k = entry.tensors.get(comp_key)
+            expected_comp = (len(comp_bufs), n_comp, *comp_bufs[0].shape[1:])
+            if comp_k is None or tuple(comp_k.shape) != expected_comp:
+                raise ValueError(
+                    f"OKQ2 entry {comp_key!r} shape {None if comp_k is None else tuple(comp_k.shape)} "
+                    f"!= expected {expected_comp}"
+                )
+        rem = matched_len % cr
+        pend_bufs = getattr(kv_pool, "qsa_key_state_buffer_pool", None) or []
+        if rem > 0 and pend_bufs:
+            pend_k = entry.tensors.get(f"{prefix}qsa_pending_k")
+            pend_pos = entry.tensors.get(f"{prefix}qsa_pending_pos")
+            expected_pk = (len(pend_bufs), rem, *pend_bufs[0].shape[1:])
+            if pend_k is None or tuple(pend_k.shape) != expected_pk:
+                raise ValueError(
+                    f"OKQ2 entry {prefix}qsa_pending_k shape {None if pend_k is None else tuple(pend_k.shape)} "
+                    f"!= expected {expected_pk}"
+                )
+            if pend_pos is None or tuple(pend_pos.shape) != (rem,):
+                raise ValueError(
+                    f"OKQ2 entry {prefix}qsa_pending_pos shape {None if pend_pos is None else tuple(pend_pos.shape)} "
+                    f"!= expected {(rem,)}"
+                )
+
+    def _restore_local(
+        self,
+        hit: tuple[int, str],
+        row: int,
+        mamba_pool_idx: torch.Tensor | None,
+        *,
+        min_free_after_restore: int = 0,
+    ) -> tuple[int, torch.Tensor | None, torch.Tensor | None]:
+        """Rank-local restore. Never raises; returns `(0, None, None)` on any failure with
+        every allocated page returned to the allocator."""
+        matched_len, key = int(hit[0]), hit[1]
+        if matched_len <= 0 or matched_len % self.full_pool.page_size != 0:
             self.stats["misses"] += 1
-            return 0, None
-        entry = self.cache.get(key)
+            return 0, None, None
+        try:
+            entry = self.cache.get(key)
+        except Exception as exc:  # cache.get handles I/O/CRC itself; this guards the TP barrier
+            logger.warning("QSA prefix cache lookup failed for key=%s: %s", key, exc)
+            entry = None
         if entry is None:
             self.stats["misses"] += 1
-            return 0, None
-
-        # Order behind any in-flight forward/decode batch before reusing recycled pages/rows
-        self._sync_forward()
+            return 0, None, None
+        entry_prefix = int(entry.meta.get("prefix_len", entry.num_tokens))
+        entry_has_draft = bool(int(entry.meta.get("draft", 0) or 0))
+        if entry_prefix != matched_len or entry_has_draft != (self.draft_kv_pool is not None):
+            logger.warning(
+                "QSA prefix entry key=%s mismatch (prefix_len=%d vs %d, draft=%s); ignoring",
+                key, entry_prefix, matched_len, entry_has_draft,
+            )
+            self.stats["misses"] += 1
+            return 0, None, None
 
         ps = self.full_pool.page_size
-        cr = self.full_pool.compress_ratio
         n_pages = (matched_len + ps - 1) // ps
-        alloc_locs = self.allocator.alloc(n_pages * ps)
-        if alloc_locs is None:
-            self.stats["misses"] += 1
-            return 0, None
-
+        mamba_schema = entry.meta.get("mamba_schema")
+        mamba_pool = getattr(self.qsa_kv_pool, "mamba_pool", None)
+        # Validate entry shapes & Mamba metadata BEFORE allocating pages or mutating request state
         try:
+            self._validate_pool_entry(
+                self.qsa_kv_pool, self.full_pool, "", entry=entry, n_pages=n_pages, matched_len=matched_len
+            )
+            if self.draft_kv_pool is not None:
+                assert self.draft_full_pool is not None
+                self._validate_pool_entry(
+                    self.draft_kv_pool, self.draft_full_pool, "draft_", entry=entry, n_pages=n_pages, matched_len=matched_len
+                )
+            if mamba_pool is not None:
+                if mamba_schema is None:
+                    raise ValueError("OKQ2 entry missing mamba_schema on hybrid Mamba model")
+                if mamba_pool_idx is None:
+                    raise ValueError("QSA prefix restore requires mamba_pool_idx on hybrid Mamba model")
+                mamba_cpu = _unflatten_nested_tensors(mamba_schema, entry.tensors)
+            else:
+                mamba_cpu = None
+        except Exception as exc:
+            logger.warning("QSA prefix entry key=%s validation failed: %s; falling back to prefill", key, exc)
+            self.stats["misses"] += 1
+            return 0, None, None
+
+        # Ensure sufficient headroom remains for the follow-up extend chunk after restore
+        if min_free_after_restore > 0 and hasattr(self.allocator, "available_size"):
+            need_total = n_pages * ps + int(min_free_after_restore)
+            if int(self.allocator.available_size()) < need_total:
+                logger.warning(
+                    "QSA prefix restore skipped for key=%s: available_size=%d < restore(%d)+headroom(%d)",
+                    key,
+                    int(self.allocator.available_size()),
+                    n_pages * ps,
+                    int(min_free_after_restore),
+                )
+                self.stats["misses"] += 1
+                return 0, None, None
+
+        alloc_locs = None
+        try:
+            # Order behind any in-flight forward/decode batch before reusing recycled pages/rows
+            self._sync_forward()
+
+            alloc_locs = self.allocator.alloc(n_pages * ps)
+            if alloc_locs is None:
+                self.stats["misses"] += 1
+                return 0, None, None
+
             locs = alloc_locs[:matched_len]
             page_ids = [int(s) // ps for s in alloc_locs[0::ps].detach().cpu().tolist()]
             if len(page_ids) != n_pages:
                 raise RuntimeError("Allocated page count mismatch during QSA prefix restore")
 
-            # 1. Restore full KV directly into pinned host slabs (zero GPU H2D)
-            self.full_pool.restore_host_pages(page_ids, entry.tensors["host_pages"])
+            # 1-3. Target full KV host pages, compressed indexer K, pending ring
+            self._restore_qsa_pool(
+                self.qsa_kv_pool, self.full_pool, "",
+                entry=entry, row=row, locs=locs, page_ids=page_ids, matched_len=matched_len,
+            )
+            # 1-3 (MTP). Draft pages + compressed K in lockstep on the SAME page ids
+            if self.draft_kv_pool is not None:
+                assert self.draft_full_pool is not None
+                self._restore_qsa_pool(
+                    self.draft_kv_pool, self.draft_full_pool, "draft_",
+                    entry=entry, row=row, locs=locs, page_ids=page_ids, matched_len=matched_len,
+                )
 
-            # 2. Write req_to_token row
+            # 4. req_to_token row (shared by target and draft runners)
             self.req_to_token[row, :matched_len] = locs.to(self.req_to_token.dtype)
 
-            # 3. Restore GPU compressed QSA indexer K
-            n_comp = matched_len // cr
-            if n_comp > 0 and "qsa_compressed_k" in entry.tensors:
-                comp_k = entry.tensors["qsa_compressed_k"]
-                comp_slots = (locs[0 : n_comp * cr : cr] // cr).to(torch.long)
-                for l_idx, buf in enumerate(self.qsa_kv_pool.qsa_compressed_k_buffer_pool):
-                    buf[comp_slots] = comp_k[l_idx].to(buf.device, non_blocking=True)
-
-            # 4. Restore pending QSA ring if non-multiple of compress_ratio
-            rem = matched_len % cr
-            if rem > 0 and "qsa_pending_k" in entry.tensors:
-                ring_size = int(getattr(self.qsa_kv_pool, "qsa_ring_size", cr))
-                base_pos = n_comp * cr
-                ring_slots = torch.tensor(
-                    [row * ring_size + ((base_pos + j) % ring_size) for j in range(rem)],
-                    dtype=torch.long,
-                    device=self.device,
-                )
-                pend_k = entry.tensors["qsa_pending_k"]
-                pend_pos = entry.tensors["qsa_pending_pos"]
-                for l_idx, buf in enumerate(self.qsa_kv_pool.qsa_key_state_buffer_pool):
-                    buf[ring_slots] = pend_k[l_idx].to(buf.device, non_blocking=True)
-                self.qsa_kv_pool.qsa_rope_position_buffer[ring_slots] = pend_pos.to(
-                    self.qsa_kv_pool.qsa_rope_position_buffer.device, non_blocking=True
-                )
-
-            # 5. Restore full Mamba + PLE sibling state
-            mamba_schema = entry.meta.get("mamba_schema")
-            mamba_pool = getattr(self.qsa_kv_pool, "mamba_pool", None)
-            if mamba_pool is not None and mamba_schema is not None:
-                if mamba_pool_idx is None:
-                    raise RuntimeError("QSA prefix restore requires mamba_pool_idx on hybrid Mamba models")
+            # 5. Full Mamba + PLE sibling state
+            if mamba_pool is not None:
+                assert mamba_pool_idx is not None and mamba_cpu is not None
                 idx_1 = (
                     mamba_pool_idx.unsqueeze(0)
                     if mamba_pool_idx.ndim == 0
                     else mamba_pool_idx.reshape(1)
                 )
-                mamba_cpu = _unflatten_nested_tensors(mamba_schema, entry.tensors)
                 mamba_pool.load_cpu_copy(mamba_cpu, idx_1)
 
-            # 6. Clear CLOCK table for this row and sync H2D copies before forward runs
+            # 6. Clear CLOCK tables for this row (target + draft) and sync H2D copies
             self.full_pool.reset_request_rows([row])
+            if self.draft_full_pool is not None:
+                self.draft_full_pool.reset_request_rows([row])
             if self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
         except Exception as exc:
             logger.warning("QSA prefix restore failed for key=%s: %s; falling back to prefill", key, exc)
-            self.allocator.free(alloc_locs)
+            if alloc_locs is not None:
+                if self.device.type == "cuda":
+                    torch.cuda.current_stream(self.device).synchronize()
+                self.allocator.free(alloc_locs)
             self.stats["misses"] += 1
-            return 0, None
+            return 0, None, None
 
         self.stats["hits"] += 1
         self.stats["tokens_restored"] += matched_len
-        return matched_len, locs
-
+        return matched_len, locs, alloc_locs

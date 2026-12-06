@@ -1,0 +1,740 @@
+{
+  "suite": "sglang_v1_qwen4_qsa_vision_h100",
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "sglang_version": "0.5.24.dev1+gcd1dc28",
+  "gpu": {
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "mem_total_mib": 81559.0,
+    "mem_used_mib": 128.0,
+    "mem_free_mib": 80965.0
+  },
+  "api": "/v1/chat/completions (base64 PNG data URLs, temperature=0, enable_thinking=false)",
+  "wiring_output": "OasisKV SGLang sources: /workspace/src/oasiskv/integrations/sglang\nwiring applied",
+  "pytest_qsa": {
+    "returncode": 0,
+    "elapsed_s": 60.0,
+    "stdout_tail": [
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.",
+      "    from cutlass.base_dsl.arch import Arch",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute",
+      "",
+      "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "======================= 15 passed, 19 warnings in 54.56s ======================="
+    ]
+  },
+  "images": [
+    {
+      "name": "IMG1",
+      "expected": {
+        "color": "BLUE",
+        "shape": "CIRCLE",
+        "code": "VSN-4821"
+      },
+      "png_sha256": "e4b46cdf0dd7994970013bd985ee64189a98f4cde8bea10f84200fe44ed34a78",
+      "png_bytes": 12965,
+      "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    },
+    {
+      "name": "IMG2",
+      "expected": {
+        "color": "RED",
+        "shape": "TRIANGLE",
+        "code": "VSN-9037"
+      },
+      "png_sha256": "25e2ade05a2330f786f5847defeb257ce94a23a3af7f5a2f2dab331669920bc3",
+      "png_bytes": 13680,
+      "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    },
+    {
+      "name": "IMG3",
+      "expected": {
+        "color": "GREEN",
+        "shape": "SQUARE",
+        "code": "VSN-6154"
+      },
+      "png_sha256": "c6c6f947d77dd771953e59434c5d67744461f4f4883e7b60b94e58f04dde22c1",
+      "png_bytes": 11667,
+      "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    }
+  ],
+  "text_passkey": "TXT-KEY-58213",
+  "arm_basinkv": {
+    "arm": "basinkv_qsa_int8_vision",
+    "extra_args": [
+      "--enable-oasiskv",
+      "--oasiskv-config",
+      "{\"resident_tokens\":4096,\"pcie_quant\":\"int8\"}"
+    ],
+    "boot_s": 243.76,
+    "max_total_num_tokens": 2098176,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 65144.0,
+      "mem_free_mib": 15949.0
+    },
+    "a_single_image": [
+      {
+        "answer": "COLOR=blue; SHAPE=circle; CODE=VSN-4821",
+        "finish_reason": "stop",
+        "ttft_s": 0.189,
+        "e2e_s": 0.296,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG1"
+      },
+      {
+        "answer": "COLOR=red; SHAPE=triangle; CODE=VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 0.2,
+        "e2e_s": 0.307,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG2"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 0.166,
+        "e2e_s": 0.274,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG3"
+      }
+    ],
+    "a_single_image_correct": 3,
+    "b_multi_image_long": {
+      "answer": "PASSKEY=TXT-KEY-58213; IMAGE1=blue circle VSN-4821; IMAGE2=red triangle VSN-9037; IMAGE3=green square VSN-6154",
+      "finish_reason": "stop",
+      "ttft_s": 0.719,
+      "e2e_s": 1.062,
+      "prompt_tokens": 22850,
+      "completion_tokens": 52,
+      "cached_tokens": 0,
+      "score": {
+        "passkey": true,
+        "image1": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image2": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image3": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "all_correct": true
+      }
+    },
+    "m_mixed_concurrent": [
+      {
+        "answer": "COLOR=red; SHAPE=triangle; CODE=VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 0.791,
+        "e2e_s": 1.708,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "img2"
+      },
+      {
+        "answer": "MIX-TXT-3141",
+        "finish_reason": "stop",
+        "ttft_s": 1.313,
+        "e2e_s": 1.65,
+        "prompt_tokens": 11641,
+        "completion_tokens": 10,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "txt_a"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 1.072,
+        "e2e_s": 1.707,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "img3"
+      },
+      {
+        "answer": "MIX-TXT-2718",
+        "finish_reason": "stop",
+        "ttft_s": 1.573,
+        "e2e_s": 1.649,
+        "prompt_tokens": 11641,
+        "completion_tokens": 10,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "txt_b"
+      }
+    ],
+    "m_mixed_correct": 4,
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 67166.0,
+      "mem_free_mib": 13927.0
+    },
+    "log_health": {
+      "traceback_count": 0,
+      "error_lines": [],
+      "qsa_prefix_warnings": [],
+      "first_traceback": null
+    }
+  },
+  "arm_stock": {
+    "arm": "stock_qwen4_vision",
+    "extra_args": [],
+    "boot_s": 105.06,
+    "max_total_num_tokens": 329344,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 69520.0,
+      "mem_free_mib": 11573.0
+    },
+    "a_single_image": [
+      {
+        "answer": "COLOR=blue; SHAPE=circle; CODE=VSN-4821",
+        "finish_reason": "stop",
+        "ttft_s": 0.162,
+        "e2e_s": 0.265,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG1"
+      },
+      {
+        "answer": "COLOR=red; SHAPE=triangle; CODE=VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 0.16,
+        "e2e_s": 0.264,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG2"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 0.166,
+        "e2e_s": 0.269,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG3"
+      }
+    ],
+    "a_single_image_correct": 3,
+    "b_multi_image_long": {
+      "answer": "PASSKEY=TXT-KEY-58213; IMAGE1=blue circle VSN-4821; IMAGE2=red triangle VSN-9037; IMAGE3=green square VSN-6154",
+      "finish_reason": "stop",
+      "ttft_s": 0.616,
+      "e2e_s": 0.932,
+      "prompt_tokens": 22850,
+      "completion_tokens": 52,
+      "cached_tokens": 0,
+      "score": {
+        "passkey": true,
+        "image1": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image2": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image3": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "all_correct": true
+      }
+    },
+    "m_mixed_concurrent": [
+      {
+        "answer": "COLOR=red; SHAPE=triangle; CODE=VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 0.517,
+        "e2e_s": 0.81,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "img2"
+      },
+      {
+        "answer": "MIX-TXT-3141",
+        "finish_reason": "stop",
+        "ttft_s": 0.516,
+        "e2e_s": 0.754,
+        "prompt_tokens": 11641,
+        "completion_tokens": 10,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "txt_a"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 0.679,
+        "e2e_s": 0.809,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "img3"
+      },
+      {
+        "answer": "MIX-TXT-2718",
+        "finish_reason": "stop",
+        "ttft_s": 0.689,
+        "e2e_s": 0.753,
+        "prompt_tokens": 11641,
+        "completion_tokens": 10,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "txt_b"
+      }
+    ],
+    "m_mixed_correct": 4,
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 71514.0,
+      "mem_free_mib": 9579.0
+    },
+    "log_health": {
+      "traceback_count": 0,
+      "error_lines": [],
+      "qsa_prefix_warnings": [],
+      "first_traceback": null
+    }
+  },
+  "parity_stock_vs_basinkv": {
+    "available": true,
+    "a_single_image_text_identical": [
+      true,
+      true,
+      true
+    ],
+    "b_multi_image_text_identical": true
+  },
+  "arm_basinkv_mtp": {
+    "arm": "basinkv_qsa_int8_mtp_vision",
+    "extra_args": [
+      "--speculative-algorithm",
+      "NEXTN",
+      "--speculative-num-steps",
+      "3",
+      "--speculative-eagle-topk",
+      "1",
+      "--speculative-num-draft-tokens",
+      "4",
+      "--enable-oasiskv",
+      "--oasiskv-config",
+      "{\"resident_tokens\":4096,\"pcie_quant\":\"int8\"}"
+    ],
+    "boot_s": 133.43,
+    "max_total_num_tokens": 1823488,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 72254.0,
+      "mem_free_mib": 8839.0
+    },
+    "a_single_image": [
+      {
+        "answer": "COLOR=blue; SHAPE=circle; CODE=VSN-4821",
+        "finish_reason": "stop",
+        "ttft_s": 0.148,
+        "e2e_s": 0.204,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG1"
+      },
+      {
+        "answer": "COLOR=red; SHAPE=triangle; CODE=VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 0.151,
+        "e2e_s": 0.198,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG2"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 0.151,
+        "e2e_s": 0.197,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image": "IMG3"
+      }
+    ],
+    "a_single_image_correct": 3,
+    "b_multi_image_long": {
+      "answer": "PASSKEY=TXT-KEY-58213; IMAGE1=blue circle VSN-4821; IMAGE2=red triangle VSN-9037; IMAGE3=green square VSN-6154",
+      "finish_reason": "stop",
+      "ttft_s": 0.767,
+      "e2e_s": 0.937,
+      "prompt_tokens": 22850,
+      "completion_tokens": 52,
+      "cached_tokens": 0,
+      "score": {
+        "passkey": true,
+        "image1": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image2": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "image3": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "all_correct": true
+      }
+    },
+    "m_mixed_concurrent": [
+      {
+        "answer": "COLOR=red; SHAPE=triangle; CODE=VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 0.358,
+        "e2e_s": 2.013,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "img2"
+      },
+      {
+        "answer": "MIX-TXT-3141",
+        "finish_reason": "stop",
+        "ttft_s": 0.859,
+        "e2e_s": 1.748,
+        "prompt_tokens": 11641,
+        "completion_tokens": 10,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "txt_a"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 0.603,
+        "e2e_s": 2.022,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "img3"
+      },
+      {
+        "answer": "MIX-TXT-2718",
+        "finish_reason": "stop",
+        "ttft_s": 1.717,
+        "e2e_s": 2.0,
+        "prompt_tokens": 11641,
+        "completion_tokens": 10,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "txt_b"
+      }
+    ],
+    "m_mixed_correct": 4,
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74504.0,
+      "mem_free_mib": 6589.0
+    },
+    "log_health": {
+      "traceback_count": 0,
+      "error_lines": [],
+      "qsa_prefix_warnings": [],
+      "first_traceback": null
+    }
+  },
+  "arm_okq2_mixed": {
+    "arm": "basinkv_qsa_okq2_mixed_vision",
+    "cache_mode": "mixed",
+    "boot_s": 99.06,
+    "max_total_num_tokens": 2098176,
+    "files_after_warmup": [],
+    "1_text_cold_qA": {
+      "answer": "OKQ2-ALPHA-9184",
+      "finish_reason": "stop",
+      "ttft_s": 0.67,
+      "e2e_s": 0.752,
+      "prompt_tokens": 19017,
+      "completion_tokens": 12,
+      "cached_tokens": null,
+      "score": {
+        "code": true
+      }
+    },
+    "files_after_text_cold": [
+      "d7c302bb4badf7d0_f1f51148b1f92cb5b00737b413558e90e285a7ef0b79824c26c68b4a98b980d5.okq2"
+    ],
+    "2_mm_same_doc_bypass": {
+      "answer": "SUBSYSTEM=OKQ2-BETA-4729; IMAGE=BLUE CIRCLE VSN-4821",
+      "finish_reason": "stop",
+      "ttft_s": 0.652,
+      "e2e_s": 0.835,
+      "prompt_tokens": 19438,
+      "completion_tokens": 27,
+      "cached_tokens": 0,
+      "score": {
+        "subsystem_code": true,
+        "color": true,
+        "shape": true,
+        "code": true
+      }
+    },
+    "files_after_mm": [
+      "d7c302bb4badf7d0_f1f51148b1f92cb5b00737b413558e90e285a7ef0b79824c26c68b4a98b980d5.okq2"
+    ],
+    "mm_created_okq2_files": [],
+    "3_text_warm_qC": {
+      "answer": "OKQ2-GAMMA-6351",
+      "finish_reason": "stop",
+      "ttft_s": 0.16,
+      "e2e_s": 0.241,
+      "prompt_tokens": 19018,
+      "completion_tokens": 12,
+      "cached_tokens": null,
+      "score": {
+        "code": true
+      }
+    },
+    "4_mixed_concurrent": [
+      {
+        "answer": "SUBSYSTEM=OKQ2-DELTA-2847; IMAGE=RED TRIANGLE VSN-9037",
+        "finish_reason": "stop",
+        "ttft_s": 1.127,
+        "e2e_s": 1.414,
+        "prompt_tokens": 19438,
+        "completion_tokens": 28,
+        "cached_tokens": 0,
+        "score": {
+          "subsystem_code": true,
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "mm_doc_img2"
+      },
+      {
+        "answer": "OKQ2-BETA-4729",
+        "finish_reason": "stop",
+        "ttft_s": 0.243,
+        "e2e_s": 1.223,
+        "prompt_tokens": 19018,
+        "completion_tokens": 11,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "text_qB"
+      },
+      {
+        "answer": "COLOR=green; SHAPE=square; CODE=VSN-6154",
+        "finish_reason": "stop",
+        "ttft_s": 0.243,
+        "e2e_s": 1.353,
+        "prompt_tokens": 461,
+        "completion_tokens": 19,
+        "cached_tokens": 0,
+        "score": {
+          "color": true,
+          "shape": true,
+          "code": true
+        },
+        "label": "mm_single_img3"
+      },
+      {
+        "answer": "OKQ2-DELTA-2847",
+        "finish_reason": "stop",
+        "ttft_s": 0.439,
+        "e2e_s": 1.302,
+        "prompt_tokens": 19018,
+        "completion_tokens": 12,
+        "cached_tokens": null,
+        "score": {
+          "code": true
+        },
+        "label": "text_qD"
+      }
+    ],
+    "4_mixed_correct": 4,
+    "5_mm_repeat_bypass": {
+      "answer": "SUBSYSTEM=OKQ2-BETA-4729; IMAGE=blue circle VSN-4821",
+      "finish_reason": "stop",
+      "ttft_s": 0.659,
+      "e2e_s": 0.835,
+      "prompt_tokens": 19438,
+      "completion_tokens": 26,
+      "cached_tokens": 0,
+      "score": {
+        "subsystem_code": true,
+        "color": true,
+        "shape": true,
+        "code": true
+      }
+    },
+    "mm_repeat_created_okq2_files": [],
+    "files_final": [
+      "d7c302bb4badf7d0_f1f51148b1f92cb5b00737b413558e90e285a7ef0b79824c26c68b4a98b980d5.okq2"
+    ],
+    "summary": {
+      "text_cold_ttft_s": 0.67,
+      "text_warm_ttft_s": 0.16,
+      "text_warm_speedup": 4.19,
+      "mm_ttft_s": [
+        0.652,
+        0.659
+      ],
+      "mm_repeat_vs_first_ttft_ratio": 1.01,
+      "text_mixed_ttft_s": [
+        0.243,
+        0.439
+      ],
+      "mm_no_new_okq2_files": true,
+      "files_text_warm_step": 1
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 67240.0,
+      "mem_free_mib": 13853.0
+    },
+    "log_health": {
+      "traceback_count": 0,
+      "error_lines": [],
+      "qsa_prefix_warnings": [],
+      "first_traceback": null
+    }
+  },
+  "analysis_notes": {
+    "added_after_run": true,
+    "bugs_found": "None in oasiskv_qsa.py / apply_wiring.py. Run 1 MTP arm failed at boot because the script used --mem-fraction-static 0.80: vision tower + MTP draft weights left no KV budget (SGLang ValueError). Script fixed to 0.85 for MTP (Phase-2 value); run 1 also showed a cold-JIT 7.96s TTFT on BasinKV's first 22.8K multimodal prefill, fixed with an untimed long multimodal warmup. This JSON is run 2.",
+    "mrope": "BasinKV stores post-RoPE K/V, so 3D M-RoPE is baked in before store_tokens_uva. CLOCK hot-slot placement uses SGLang's decode_logical_positions (seq_len-1, physical sequence index), not M-RoPE coordinates, and the extend path is position-free. qsa_rope_position_buffer ([ring_slots,3] t/h/w) stays SGLang-owned; OKQ2 only snapshots it for non-compress-aligned saves, which the page-alignment guard makes unreachable.",
+    "okq2_multimodal": "Multimodal requests bypass OKQ2 on save (_req_is_cacheable: contains_mm_input() and SGLang's media-bound cache_salt 'sglang-mm-v1:<digest>') and on lookup (schedule_batch gate checks multimodal_inputs, input_embeds, cache_salt). Save hooks run inside process_batch_result_prefill before Scheduler._maybe_clear_mm_inputs releases mm inputs, so the bypass holds at save time; cache_salt is a second independent signal. Live: 0 OKQ2 files from three >=20K-token multimodal requests while text-only requests on the same doc hit (TTFT 0.67s -> 0.16s). Recommendation: keep bypassed. Saving vision prompts keyed on token ids + extra_key is unsafe because a media span's pad sentinels cannot carry the image's full digest (SGLang's own reasoning for cache_salt), so the key would need cache_salt folded in, and vision prompts are rarely reused verbatim. The one worthwhile variant is read-only: letting a vision request restore a text-only prefix that ends before its first media offset (causal KV, text M-RoPE == arange, identical Mamba/PLE state). Not implemented here.",
+    "mtp_accept_length": "Not captured: SGLang logs 'accept length' once per decode-log interval and these answers are < 64 tokens. MTP correctness verified (all answers exact, post_idle_alive=true); Phase-2 measured accept length on text."
+  }
+}

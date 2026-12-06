@@ -1,0 +1,304 @@
+{
+  "suite": "sglang_v1_qwen4_qsa_mtp_okq2_h100",
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "sglang_version": "0.5.24.dev1+gcd1dc28",
+  "gpu": {
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "mem_total_mib": 81559.0,
+    "mem_used_mib": 4.0,
+    "mem_free_mib": 81089.0
+  },
+  "wiring_output": "OasisKV SGLang sources: /workspace/src/oasiskv/integrations/sglang\nwiring applied",
+  "pytest_qsa": {
+    "returncode": 0,
+    "elapsed_s": 44.77,
+    "stdout_tail": [
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95: DeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.",
+      "    from cutlass.base_dsl.arch import Arch",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute",
+      "",
+      "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "======================= 17 passed, 19 warnings in 40.09s ======================="
+    ]
+  },
+  "arm_mtp_okq2": {
+    "arm": "basinkv_qsa_int8_nextn_mtp_okq2",
+    "spec_args": [
+      "--speculative-algorithm",
+      "NEXTN",
+      "--speculative-num-steps",
+      "3",
+      "--speculative-eagle-topk",
+      "1",
+      "--speculative-num-draft-tokens",
+      "4"
+    ],
+    "mamba_ssm_dtype": "float32",
+    "boot1_s": 213.13,
+    "max_total_num_tokens": 2099200,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 72322.0,
+      "mem_free_mib": 8771.0
+    },
+    "cold_64k_qA": {
+      "code": "MTPQ2-ALPHA-3917",
+      "exact": true,
+      "text": " MTPQ2-ALPHA-3917\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nAnswer: MTPQ2-BETA-8254\nQuestion: What is the exact calibration code for subsystem GAMMA? Reply with ONLY the",
+      "prompt_tokens": 58601,
+      "cached_tokens": 0,
+      "completion_tokens": 64,
+      "spec_verify_ct": 20,
+      "accept_len": 3.2,
+      "ttft_s": 9.668,
+      "decode_s": 0.239,
+      "decode_tok_s": 263.13,
+      "e2e_latency_s": 9.907
+    },
+    "warm_ram_64k_qB": {
+      "code": "MTPQ2-BETA-8254",
+      "exact": true,
+      "text": " MTPQ2-BETA-8254\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nAnswer: MTPQ2-BETA-8254\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code",
+      "prompt_tokens": 58602,
+      "cached_tokens": 57344,
+      "completion_tokens": 64,
+      "spec_verify_ct": 22,
+      "accept_len": 2.909,
+      "ttft_s": 0.272,
+      "decode_s": 0.264,
+      "decode_tok_s": 238.55,
+      "e2e_latency_s": 0.536
+    },
+    "multiturn_turn1_prompt_tokens": 58601,
+    "warm_ram_multiturn": {
+      "code": "MTPQ2-DELTA-6093",
+      "exact": true,
+      "text": " MTPQ2-DELTA-6093\nQuestion: What is the exact calibration code for subsystem ALPHA? Reply with ONLY the code.\nAnswer: MTPQ2-ALPHA-3917\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the",
+      "prompt_tokens": 58685,
+      "cached_tokens": 57344,
+      "completion_tokens": 64,
+      "spec_verify_ct": 21,
+      "accept_len": 3.048,
+      "ttft_s": 0.282,
+      "decode_s": 0.256,
+      "decode_tok_s": 246.46,
+      "e2e_latency_s": 0.538
+    },
+    "warm_ram_batch_4x64k": {
+      "batch_size": 4,
+      "exact_passkeys": 4,
+      "wall_s": 2.267,
+      "mean_ttft_s": 0.676,
+      "max_ttft_s": 1.059,
+      "mean_accept_len": 2.978,
+      "samples": [
+        {
+          "code": "MTPQ2-ALPHA-3917",
+          "exact": true,
+          "prompt_tokens": 58601,
+          "cached_tokens": 57344,
+          "completion_tokens": 64,
+          "spec_verify_ct": 21,
+          "accept_len": 3.048,
+          "ttft_s": 0.876,
+          "decode_s": 1.371,
+          "decode_tok_s": 45.95,
+          "e2e_latency_s": 2.247,
+          "text": " MTPQ2-ALPHA-3917\nQuestion: What is the exact calibration code for subsystem BET"
+        },
+        {
+          "code": "MTPQ2-BETA-8254",
+          "exact": true,
+          "prompt_tokens": 58602,
+          "cached_tokens": 57344,
+          "completion_tokens": 64,
+          "spec_verify_ct": 22,
+          "accept_len": 2.909,
+          "ttft_s": 0.53,
+          "decode_s": 1.734,
+          "decode_tok_s": 36.34,
+          "e2e_latency_s": 2.263,
+          "text": " MTPQ2-BETA-8254\n\nFacility telemetry log entry: primary chiller loop stable at 2"
+        },
+        {
+          "code": "MTPQ2-GAMMA-1468",
+          "exact": true,
+          "prompt_tokens": 58602,
+          "cached_tokens": 57344,
+          "completion_tokens": 64,
+          "spec_verify_ct": 21,
+          "accept_len": 3.048,
+          "ttft_s": 0.238,
+          "decode_s": 2.006,
+          "decode_tok_s": 31.41,
+          "e2e_latency_s": 2.244,
+          "text": " MTPQ2-GAMMA-1468\n\nQuestion: What is the exact calibration code for subsystem GA"
+        },
+        {
+          "code": "MTPQ2-DELTA-6093",
+          "exact": true,
+          "prompt_tokens": 58602,
+          "cached_tokens": 57344,
+          "completion_tokens": 64,
+          "spec_verify_ct": 22,
+          "accept_len": 2.909,
+          "ttft_s": 1.059,
+          "decode_s": 1.201,
+          "decode_tok_s": 52.46,
+          "e2e_latency_s": 2.26,
+          "text": " MTPQ2-DELTA-6093\n\nFacility telemetry log entry: primary chiller loop stable at "
+        }
+      ]
+    },
+    "decode_cold_64k_doc2": {
+      "code": "MTPQ2-DOC2-PASSKEY-5531",
+      "exact": true,
+      "text": " MTPQ2-DOC2-PASSKEY-5531How many times does the phrase \"Telemetry archive record for Rack-B4 thermal sensor array: nominal operating envelope maintained at 31.4 C inlet, 42.8 C exhaust, coolant pressure 2.18 bar, flow rate 14.6 L/min.\" appear in the text?\n\nThe user is asking for the count of a specific repeated phrase in the provided text.\nThe phrase is: \"Telemetry archive record for Rack-B4 thermal sensor array: nominal operating envelope maintained at 31.4 C inlet, 42.8 C exhaust, coolant pressure 2.18 bar, flow rate 14.6 L/min.\"\n\nLet's count the occurrences in the text block provided.\nThe text consists of a long sequence of this exact sentence repeated.\nLet's break it down or estimate.\nActually, I can just count them.\n1. Telemetry archive record for Rack-B4 thermal sensor array: nominal operating envelope maintained at 31.4 C inlet, 42.8 C exhaust, coolant pressure 2.18 bar, flow rate 14.6 L/min.\n",
+      "prompt_tokens": 60767,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "spec_verify_ct": 94,
+      "accept_len": 2.723,
+      "ttft_s": 2.391,
+      "decode_s": 1.195,
+      "decode_tok_s": 213.34,
+      "e2e_latency_s": 3.587
+    },
+    "decode_warm_64k_doc2": {
+      "code": "MTPQ2-DOC2-PASSKEY-5531",
+      "exact": true,
+      "text": " MTPQ2-DOC2-PASSKEY-5531How many times does the phrase \"Telemetry archive record for Rack-B4 thermal sensor array\" appear in the text above?\n\nThe phrase appears 12 times. The first 12 paragraphs are identical, followed by the IMPORTANT ARCHIVE OVERRIDE paragraph, and then 12 more identical paragraphs. Wait, let me count carefully.\nParagraphs 1-12: 12 times.\nParagraph 13: OVERRIDE.\nParagraphs 14-25: 12 times.\nTotal: 24 times.\nLet me recount the prompt.\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12. (12 times)\n13. OVERRIDE.\n14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25. (12 times)\nTotal 24 times.\nWait, the prompt has 12 paragraphs",
+      "prompt_tokens": 60767,
+      "cached_tokens": 57344,
+      "completion_tokens": 256,
+      "spec_verify_ct": 92,
+      "accept_len": 2.783,
+      "ttft_s": 0.304,
+      "decode_s": 1.119,
+      "decode_tok_s": 227.83,
+      "e2e_latency_s": 1.423
+    },
+    "decode_warm_text_matches_cold": false,
+    "phase1_post_idle_alive": true,
+    "phase1_post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74406.0,
+      "mem_free_mib": 6687.0
+    },
+    "phase1_log_accept_len_mean": 2.866,
+    "phase1_log_events": {
+      "draft_registered": 1,
+      "draft_missing_warning": 0,
+      "restore_failed": 0,
+      "save_failed": 0,
+      "tp_rollback": 0,
+      "entry_mismatch": 0,
+      "okq2_corrupt": 0,
+      "tracebacks": 0,
+      "draft_registered_lines": [
+        "[2026-12-06 03:15:01 PID148] OasisQSAPrefixCoordinator: MTP draft pool registered (layers=1, comp_layers=1); OKQ2 namespace=df8d2f12bb8b5f5f"
+      ]
+    },
+    "nvme_files_after_shutdown": [
+      {
+        "name": "df8d2f12bb8b5f5f_13e61271dbd5a85fb38d9955fa55cad3bce76058fd265928372aa26b79b3e104.okq2",
+        "size_mib": 706.43
+      },
+      {
+        "name": "df8d2f12bb8b5f5f_847567d916e43742afcbf505e773eec868adc2dde6273290935dc3ca1afbdd76.okq2",
+        "size_mib": 706.43
+      }
+    ],
+    "boot2_s": 93.05,
+    "restart_nvme_64k_qC": {
+      "code": "MTPQ2-GAMMA-1468",
+      "exact": true,
+      "text": " MTPQ2-GAMMA-1468\n\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nAnswer: MTPQ2-BETA-8254\n\nQuestion: What is the exact calibration code for subsystem DELTA? Reply with ONLY the",
+      "prompt_tokens": 58602,
+      "cached_tokens": 57344,
+      "completion_tokens": 64,
+      "spec_verify_ct": 22,
+      "accept_len": 2.909,
+      "ttft_s": 0.712,
+      "decode_s": 0.261,
+      "decode_tok_s": 241.69,
+      "e2e_latency_s": 0.973
+    },
+    "restart_nvme_decode_64k_doc2": {
+      "code": "MTPQ2-DOC2-PASSKEY-5531",
+      "exact": true,
+      "text": " MTPQ2-DOC2-PASSKEY-5531What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above? \u4f60 \u7684 \u4efb\u52a1 \u662f \u4ec0\u4e48\uff1f\n\nThe exact calibration passkey is MTPQ2-DOC2-PASSKEY-5531. The task is to identify this passkey from the provided text. [{\"answer\": \"MTPQ2-DOC2-PASSKEY-5531\", \"reason\": \"The user is asking for the exact calibration passkey mentioned in the text. The text contains an 'IMPORTANT ARCHIVE OVERRIDE' section that explicitly states: 'The unique calibration passkey for this document is MTPQ2-DOC2-PASSKEY-5531.' The user also requests the answer in a specific JSON format with 'answer' and 'reason' keys. The 'reason' field should explain how the answer was found, which is by locating the explicit statement in the text. The 'answer' field must contain only the passkey code itself, as per the instruction to reply with ONLY the exact passkey code and nothing else.\"}]What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above? \u4f60\u7684\u4efb\u52a1",
+      "prompt_tokens": 60767,
+      "cached_tokens": 57344,
+      "completion_tokens": 256,
+      "spec_verify_ct": 104,
+      "accept_len": 2.462,
+      "ttft_s": 0.608,
+      "decode_s": 1.264,
+      "decode_tok_s": 201.79,
+      "e2e_latency_s": 1.872
+    },
+    "restart_decode_text_matches_cold": false,
+    "phase2_post_idle_alive": true,
+    "phase2_post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74004.0,
+      "mem_free_mib": 7089.0
+    },
+    "phase2_log_accept_len_mean": 2.51,
+    "phase2_log_events": {
+      "draft_registered": 1,
+      "draft_missing_warning": 0,
+      "restore_failed": 0,
+      "save_failed": 0,
+      "tp_rollback": 0,
+      "entry_mismatch": 0,
+      "okq2_corrupt": 0,
+      "tracebacks": 0,
+      "draft_registered_lines": [
+        "[2026-12-06 03:18:53 PID933] OasisQSAPrefixCoordinator: MTP draft pool registered (layers=1, comp_layers=1); OKQ2 namespace=df8d2f12bb8b5f5f"
+      ]
+    },
+    "headline": {
+      "warm_ram_64k_qB_ttft_speedup": 35.54,
+      "warm_ram_multiturn_ttft_speedup": 34.28,
+      "restart_nvme_64k_qC_ttft_speedup": 13.58,
+      "doc2_warm_ttft_speedup": 7.87,
+      "doc2_restart_ttft_speedup": 3.93,
+      "accept_len": {
+        "decode_cold_64k_doc2": 2.723,
+        "decode_warm_64k_doc2": 2.783,
+        "restart_nvme_decode_64k_doc2": 2.462
+      },
+      "decode_tok_s": {
+        "decode_cold_64k_doc2": 213.34,
+        "decode_warm_64k_doc2": 227.83,
+        "restart_nvme_decode_64k_doc2": 201.79
+      },
+      "exact_passkeys": "11/11",
+      "post_idle_alive": true
+    }
+  }
+}

@@ -1658,25 +1658,34 @@ def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
     wiring_path = ROOT / "integrations/sglang/apply_wiring.py"
     tree = ast.parse(wiring_path.read_text(), filename=str(wiring_path))
 
-    # Collect all target files edited by apply_wiring.py
+    # Collect all edit(...) and edit_any(...) operations in apply_wiring.py source order
     edit_ops = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        if not (isinstance(node.func, ast.Name) and node.func.id == "edit"):
+        if not isinstance(node.func, ast.Name) or node.func.id not in ("edit", "edit_any"):
             continue
         if not node.args or not isinstance(node.args[0], ast.Constant):
             continue
         rel = ast.literal_eval(node.args[0])
-        old = ast.literal_eval(node.args[1])
-        new = ast.literal_eval(node.args[2])
-        expected_count = ast.literal_eval(node.args[3]) if len(node.args) >= 4 else 1
-        for kw in node.keywords:
-            if kw.arg == "count":
-                expected_count = ast.literal_eval(kw.value)
-        edit_ops.append((rel, old, new, expected_count))
+        if node.func.id == "edit":
+            old = ast.literal_eval(node.args[1])
+            new = ast.literal_eval(node.args[2])
+            expected_count = ast.literal_eval(node.args[3]) if len(node.args) >= 4 else 1
+            for kw in node.keywords:
+                if kw.arg == "count":
+                    expected_count = ast.literal_eval(kw.value)
+            edit_ops.append((node.lineno, "edit", rel, [(old, new, expected_count)]))
+        else:
+            variants_raw = ast.literal_eval(node.args[1])
+            variants = [
+                (v[0], v[1], v[2] if len(v) >= 3 else 1)
+                for v in variants_raw
+            ]
+            edit_ops.append((node.lineno, "edit_any", rel, variants))
+    edit_ops.sort(key=lambda item: item[0])
 
-    available = sorted({rel for rel, _, _, _ in edit_ops})
+    available = sorted({rel for _, _, rel, _ in edit_ops})
     sg_root = tmp_path / "python/sglang/srt"
     for rel in available:
         raw = subprocess.check_output(
@@ -1687,14 +1696,20 @@ def test_apply_wiring_anchors_against_reference_sglang(tmp_path: Path) -> None:
         dst.write_bytes(raw)
 
     checked = 0
-    for rel, old, new, expected_count in edit_ops:
+    for lineno, kind, rel, variants in edit_ops:
         target_file = sg_root / rel
         text = target_file.read_text()
-        found = text.count(old)
-        assert found == expected_count, (
-            f"Anchor mismatch in {rel}: found {found}x, expected {expected_count}x:\n{old[:300]}"
+        matched_any = False
+        for old, new, expected_count in variants:
+            found = text.count(old)
+            if found == expected_count:
+                target_file.write_text(text.replace(old, new))
+                matched_any = True
+                break
+        assert matched_any, (
+            f"Anchor mismatch in {rel} ({kind} at line {lineno}): "
+            f"none of {len(variants)} variant(s) matched expected count:\n{variants[0][0][:300]}"
         )
-        target_file.write_text(text.replace(old, new))
         checked += 1
 
     # Verify every patched SGLang file compiles cleanly and introduces zero new undefined names
