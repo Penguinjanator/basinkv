@@ -51,14 +51,28 @@ def test_parse_qsa_config_defaults_and_validation() -> None:
 
     with pytest.raises(ValueError, match="wht_int4"):
         parse_qsa_oasiskv_config('{"pcie_quant": "wht_int4"}')
-    with pytest.raises(ValueError, match="cache_mode"):
+    with pytest.raises(ValueError, match="prefix_cache_dir"):
         parse_qsa_oasiskv_config('{"cache_mode": "nvme"}')
+    with pytest.raises(ValueError, match="cache_mode"):
+        parse_qsa_oasiskv_config('{"cache_mode": "invalid_tier"}')
     with pytest.raises(ValueError, match="indexer_budget"):
         parse_qsa_oasiskv_config('{"resident_tokens": 1024}', compress_ratio=4, indexer_budget=2048)
     with pytest.raises(ValueError, match="divisible"):
         parse_qsa_oasiskv_config('{"resident_tokens": 4098}', compress_ratio=4, indexer_budget=2048)
     with pytest.raises(ValueError, match="Unknown"):
         parse_qsa_oasiskv_config('{"not_a_real_key": 123}')
+
+    # Prefix cache tier validation & auto-inference
+    cfg_ram = parse_qsa_oasiskv_config('{"cache_mode": "ram", "prefix_cache_ram_gb": 2.0}')
+    assert cfg_ram.cache_mode == "ram" and cfg_ram.prefix_cache_ram_gb == 2.0
+    cfg_mixed = parse_qsa_oasiskv_config('{"prefix_cache_dir": "/tmp/qsa_pc", "prefix_cache_min_tokens": 1024}')
+    assert cfg_mixed.cache_mode == "mixed" and cfg_mixed.prefix_cache_min_tokens == 1024
+    cfg_nvme = parse_qsa_oasiskv_config('{"cache_mode": "nvme", "prefix_cache_dir": "/tmp/qsa_pc"}')
+    assert cfg_nvme.cache_mode == "nvme"
+    cfg_flags = parse_qsa_oasiskv_config('{"prefix_cache_verify_crc": "false", "prefix_cache_fsync": "0"}')
+    assert cfg_flags.prefix_cache_verify_crc is False and cfg_flags.prefix_cache_fsync is False
+    with pytest.raises(ValueError, match="boolean"):
+        parse_qsa_oasiskv_config('{"prefix_cache_verify_crc": "maybe"}')
 
 
 def test_host_page_layout_and_gpu_budget() -> None:
@@ -583,3 +597,322 @@ def test_qsa_cuda_parity_and_cudagraph(pcie_quant: str, dtype: torch.dtype) -> N
         torch.testing.assert_close(dup_ok[j], _expected(k_all[t]), atol=tol, rtol=tol)
     for j, t in enumerate(row1_toks):
         torch.testing.assert_close(dup_ok[16 + j], _expected(k_all[t]), atol=tol, rtol=tol)
+
+
+def test_qsa_allocator_mtp_draft_pool_lockstep() -> None:
+    """Verify target + 1-layer MTP draft OasisQSAFullKVPool stay in exact page-backing lockstep,
+    and `_detect_uniform_rows_per_req` returns K only for TARGET_VERIFY (1 for ragged DRAFT_EXTEND_V2)."""
+    from types import SimpleNamespace
+    from oasiskv.integrations.sglang import oasiskv_qsa as qsa_mod
+
+    # 1. Verify _detect_uniform_rows_per_req safety across decode / TARGET_VERIFY / ragged DRAFT_EXTEND_V2
+    fm_verify = SimpleNamespace(is_target_verify=lambda: True)
+    fm_draft_ext = SimpleNamespace(is_target_verify=lambda: False)
+    fb_verify = SimpleNamespace(forward_mode=fm_verify, spec_info=SimpleNamespace(draft_token_num=4), batch_size=2)
+    fb_ragged = SimpleNamespace(forward_mode=fm_draft_ext, spec_info=SimpleNamespace(draft_token_num=4), batch_size=2)
+    assert qsa_mod._detect_uniform_rows_per_req(torch.tensor([1, 1, 1, 1, 2, 2, 2, 2]), fb_verify) == 4
+    # Even if row count happens to be divisible by 4, DRAFT_EXTEND_V2 can be ragged -> must return 1!
+    assert qsa_mod._detect_uniform_rows_per_req(torch.tensor([1, 1, 1, 2, 2, 2, 2, 2]), fb_ragged) == 1
+    assert qsa_mod._detect_uniform_rows_per_req(torch.tensor([1, 1, 2, 2, 2]), fb_ragged) == 1
+
+    # 2. Verify target + 1-layer draft pool lockstep page backing
+    cfg = OasisQSAConfig(
+        resident_tokens=24,
+        pcie_quant="int8",
+        compress_ratio=4,
+        indexer_budget=16,
+        initial_host_pages=4,
+        grow_chunk_pages=4,
+    )
+    if qsa_mod._SglangPagedAllocatorBase is object:
+        class _StubBase:
+            def __init__(self, size, page_size, dtype, device, kvcache, need_sort=False):
+                self.size = size
+                self.page_size = page_size
+                self.dtype = dtype
+                self.device = device
+                self.kvcache = kvcache
+                self.need_sort = need_sort
+                self.num_staged_pages = 0
+                self.free_pages = torch.empty(0, dtype=torch.int64)
+                self.clear()
+
+            def merge_and_sort_free(self):
+                pass
+
+            def clear(self):
+                self.free_pages = torch.arange(1, self.size // self.page_size + 1, dtype=torch.int64)
+
+            def alloc(self, need_size: int):
+                n = need_size // self.page_size
+                if n > len(self.free_pages):
+                    return None
+                pages = self.free_pages[:n]
+                self.free_pages = self.free_pages[n:]
+                return (pages[:, None] * self.page_size + torch.arange(self.page_size)).reshape(-1)
+
+        TestAlloc = type("TestMtpAlloc", (qsa_mod.OasisQSAPagedAllocator, _StubBase), {})
+        target_pool = OasisQSAFullKVPool(
+            size=1024, page_size=64, dtype=torch.bfloat16, head_num=2, head_dim=64,
+            layer_num=4, device="cpu", num_rows=4, max_context_len=256, qsa_cfg=cfg,
+        )
+        draft_pool = OasisQSAFullKVPool(
+            size=1024, page_size=64, dtype=torch.bfloat16, head_num=2, head_dim=64,
+            layer_num=1, device="cpu", num_rows=4, max_context_len=256, qsa_cfg=cfg,
+        )
+        alloc = TestAlloc(1024, page_size=64, dtype=torch.bfloat16, device="cpu", kvcache=SimpleNamespace(full_kv_pool=target_pool))
+        alloc.register_draft_pool(draft_pool)
+        assert alloc.size_full == 1024
+        assert draft_pool.backed_pages >= alloc._unbacked_next
+
+        # Allocate 12 pages (> initial_host_pages=4): triggers lazy growth on BOTH target and draft!
+        locs = alloc.alloc(12 * 64)
+        assert locs is not None and locs.numel() == 12 * 64
+        max_pid = int(locs.max().item()) // 64
+        assert target_pool.backed_pages > max_pid
+        assert draft_pool.backed_pages > max_pid
+
+        # Write to page max_pid on draft pool -> must succeed cleanly
+        k1 = torch.randn(64, 2, 64, dtype=torch.bfloat16)
+        v1 = torch.randn(64, 2, 64, dtype=torch.bfloat16)
+        draft_pool.store_tokens_uva(0, locs[-64:], k1, v1)
+        alloc.clear()
+        assert int(draft_pool.pool_to_slot.max().item()) == -1
+
+
+def test_qsa_prefix_cache_okq2_ram_nvme_reload_and_corruption(tmp_path) -> None:
+    """End-to-end test of OasisQSAPrefixCoordinator + OKQ2 (RAM, mixed, NVMe, cross-restart
+    reload, non-aligned pending QSA ring, Mamba + PLE siblings, CRC32 corruption rejection)."""
+    from types import SimpleNamespace
+    from oasiskv.integrations.sglang.oasiskv_qsa import (
+        OasisQSAPrefixCoordinator,
+        parse_qsa_oasiskv_config,
+    )
+
+    torch.manual_seed(123)
+    page_size = 64
+    cr = 4
+    L_qsa = 2
+    H_kv, D = 2, 64
+    H_idx, D_idx = 1, 32
+    num_rows = 6
+    max_ctx = 512
+    total_tokens = 2048
+
+    class _MockMambaPool:
+        def __init__(self):
+            self.mamba_cache = SimpleNamespace(
+                conv=[torch.zeros(3, num_rows, 16, 3, dtype=torch.bfloat16)],
+                temporal=torch.zeros(3, num_rows, 4, 8, 8, dtype=torch.bfloat16),
+            )
+            self.short_conv = torch.zeros(2, num_rows, 8, 3, dtype=torch.bfloat16)
+            self.ngram_ctx = torch.zeros(num_rows, 2, dtype=torch.int64)
+            self._slot_siblings = [
+                SimpleNamespace(name="ShortConvPool"),
+                SimpleNamespace(name="NGramPool"),
+            ]
+
+        def get_cpu_copy(self, indices: torch.Tensor):
+            idx = indices.long()
+            conv_cpu = [c[:, idx].clone() for c in self.mamba_cache.conv]
+            temp_cpu = self.mamba_cache.temporal[:, idx].clone()
+            sibs = [self.short_conv[:, idx].clone(), self.ngram_ctx[idx].clone()]
+            return (conv_cpu, temp_cpu, sibs)
+
+        def load_cpu_copy(self, mamba_cpu, indices: torch.Tensor):
+            idx = indices.long()
+            conv_cpu, temp_cpu, sibs = mamba_cpu
+            for i, c in enumerate(self.mamba_cache.conv):
+                c[:, idx] = conv_cpu[i]
+            self.mamba_cache.temporal[:, idx] = temp_cpu
+            self.short_conv[:, idx] = sibs[0]
+            self.ngram_ctx[idx] = sibs[1]
+
+    class _MockAllocator:
+        def __init__(self, full_pool: OasisQSAFullKVPool):
+            self.page_size = page_size
+            self.full_pool = full_pool
+            self.free_pages = list(range(1, total_tokens // page_size + 1))
+
+        def alloc(self, need_size: int):
+            n = need_size // self.page_size
+            if n > len(self.free_pages):
+                return None
+            pages = self.free_pages[:n]
+            self.free_pages = self.free_pages[n:]
+            self.full_pool.ensure_backed_pages(max(pages) + 1)
+            return torch.cat([
+                torch.arange(p * self.page_size, (p + 1) * self.page_size, dtype=torch.int64)
+                for p in pages
+            ])
+
+        def free(self, locs: torch.Tensor):
+            pids = sorted({int(s) // self.page_size for s in locs.tolist() if int(s) > 0})
+            self.free_pages.extend(pids)
+
+    def _make_stack(cache_mode: str, cache_dir: str | None, *, pcie_quant: str = "int8", model_id: str = "Qwen/Qwen4-35B-A3B-FP8"):
+        cfg_dict = {
+            "resident_tokens": 24,
+            "pcie_quant": pcie_quant,
+            "initial_host_pages": 16,
+            "grow_chunk_pages": 16,
+            "cache_mode": cache_mode,
+            "prefix_cache_ram_gb": 0.5,
+            "prefix_cache_nvme_gb": 1.0,
+            "prefix_cache_min_tokens": 64,
+        }
+        if cache_dir is not None:
+            cfg_dict["prefix_cache_dir"] = cache_dir
+        import json as _json
+        qcfg = parse_qsa_oasiskv_config(_json.dumps(cfg_dict), compress_ratio=cr, indexer_budget=16)
+        full_pool = OasisQSAFullKVPool(
+            size=total_tokens, page_size=page_size, dtype=torch.bfloat16, head_num=H_kv, head_dim=D,
+            layer_num=L_qsa, device="cpu", num_rows=num_rows, max_context_len=max_ctx, qsa_cfg=qcfg,
+        )
+        mamba_pool = _MockMambaPool()
+        ring_size = 8
+        qsa_kv_pool = SimpleNamespace(
+            full_kv_pool=full_pool,
+            mamba_pool=mamba_pool,
+            qsa_compress_ratio=cr,
+            qsa_ring_size=ring_size,
+            qsa_compressed_dtype=torch.bfloat16,
+            qsa_index_kv_heads=H_idx,
+            qsa_index_head_dim=D_idx,
+            qsa_compressed_k_buffer_pool=[
+                torch.zeros(total_tokens // cr + 64, H_idx, D_idx, dtype=torch.bfloat16)
+                for _ in range(L_qsa)
+            ],
+            qsa_key_state_buffer_pool=[
+                torch.zeros(num_rows * ring_size, H_idx, D_idx, dtype=torch.bfloat16)
+                for _ in range(L_qsa)
+            ],
+            qsa_rope_position_buffer=torch.zeros(num_rows * ring_size, 3, dtype=torch.int64),
+        )
+        alloc = _MockAllocator(full_pool)
+        req_to_token = torch.zeros(num_rows, max_ctx, dtype=torch.int32)
+        coord = OasisQSAPrefixCoordinator(
+            qsa_kv_pool=qsa_kv_pool,
+            allocator=alloc,
+            req_to_token=req_to_token,
+            qsa_cfg=qcfg,
+            model_id=model_id,
+        )
+        return qsa_kv_pool, full_pool, mamba_pool, alloc, req_to_token, coord
+
+    cache_dir = str(tmp_path / "okq2_cache")
+    qsa_pool, full_pool, mamba, alloc, r2t, coord = _make_stack("mixed", cache_dir)
+
+    # Simulate a 192-token prompt chunked at 128 -> 192 (page_size=64 aligned) plus verify
+    # that unaligned completion lengths (e.g. 171) are safely skipped so SGLang's QSA extend
+    # indexer never receives a non-group-aligned prefix_len.
+    prompt = list(range(1000, 1192))
+    locs = alloc.alloc(3 * page_size)  # 3 pages = 192 slots
+    r2t[1, :192] = locs.to(torch.int32)
+
+    # Populate full KV, compressed QSA K, and Mamba/PLE state
+    ks = [torch.randn(192, H_kv, D, dtype=torch.bfloat16) for _ in range(L_qsa)]
+    vs = [torch.randn(192, H_kv, D, dtype=torch.bfloat16) for _ in range(L_qsa)]
+    for l in range(L_qsa):
+        full_pool.store_tokens_uva(l, locs, ks[l], vs[l])
+    comp_slots_128 = (locs[0:128:cr] // cr).long()
+    comp_slots_192 = (locs[0:192:cr] // cr).long()
+    for l in range(L_qsa):
+        qsa_pool.qsa_compressed_k_buffer_pool[l][comp_slots_192] = torch.randn(48, H_idx, D_idx, dtype=torch.bfloat16)
+
+    # Chunk-1 Mamba state at pos=128
+    mamba.mamba_cache.conv[0][:, 1] = torch.randn(3, 16, 3, dtype=torch.bfloat16)
+    mamba.mamba_cache.temporal[:, 1] = torch.randn(3, 4, 8, 8, dtype=torch.bfloat16)
+    mamba.short_conv[:, 1] = torch.randn(2, 8, 3, dtype=torch.bfloat16)
+    mamba.ngram_ctx[1] = torch.tensor([1126, 1127], dtype=torch.int64)
+    snap_128_conv = mamba.mamba_cache.conv[0][:, 1].clone()
+    snap_128_temp = mamba.mamba_cache.temporal[:, 1].clone()
+    snap_128_sc = mamba.short_conv[:, 1].clone()
+    snap_128_ng = mamba.ngram_ctx[1].clone()
+    snap_128_comp = [qsa_pool.qsa_compressed_k_buffer_pool[l][comp_slots_128].clone() for l in range(L_qsa)]
+    snap_128_pages = full_pool.snapshot_host_pages([int(locs[0]) // page_size, int(locs[64]) // page_size])
+
+    req_mid = SimpleNamespace(
+        origin_input_ids=prompt,
+        extend_end=128,
+        kv=SimpleNamespace(req_pool_idx=1, mamba_pool_idx=torch.tensor(1)),
+    )
+    assert coord.on_prefill_chunk_done(req_mid, chunk_size=64) is True
+
+    # Unaligned prompt completion (171 % 64 != 0) must be skipped cleanly
+    req_unaligned = SimpleNamespace(
+        origin_input_ids=prompt[:171],
+        extend_end=171,
+        kv=SimpleNamespace(req_pool_idx=1, mamba_pool_idx=torch.tensor(1)),
+    )
+    assert coord.admit_request_into_staging(req_unaligned) is False
+
+    # Aligned completion Mamba state at pos=192
+    mamba.mamba_cache.conv[0][:, 1] = torch.randn(3, 16, 3, dtype=torch.bfloat16)
+    mamba.mamba_cache.temporal[:, 1] = torch.randn(3, 4, 8, 8, dtype=torch.bfloat16)
+    mamba.short_conv[:, 1] = torch.randn(2, 8, 3, dtype=torch.bfloat16)
+    mamba.ngram_ctx[1] = torch.tensor([1190, 1191], dtype=torch.int64)
+    snap_192_conv = mamba.mamba_cache.conv[0][:, 1].clone()
+    snap_192_comp = [qsa_pool.qsa_compressed_k_buffer_pool[l][comp_slots_192].clone() for l in range(L_qsa)]
+    assert coord.admit_request_into_staging(req_mid) is True
+    assert coord.stats["saves"] == 2
+    coord.flush()  # Drain background async NVMe writer deterministically
+
+    # extra_key isolation & input-logprob max_prefix_len cap
+    assert coord.match_prefix(prompt + [5001], leave_last_token=True, extra_key="tenant-B") is None
+    assert coord.match_prefix(prompt + [5001], leave_last_token=True, max_prefix_len=100) is None
+    hit_capped = coord.match_prefix(prompt + [5001], leave_last_token=True, max_prefix_len=140)
+    assert hit_capped is not None and hit_capped[0] == 128
+    # Verify quant_method accessor contract exists for SGLang FlashInfer draft backend init
+    assert hasattr(full_pool, "get_kv_cache_quant_method") and full_pool.get_kv_cache_quant_method() is full_pool.quant_method
+
+    # Shared-document query (same first 128 tokens, different suffix) -> hits 128!
+    q_shared = prompt[:128] + [9999, 9998, 9997, 9996]
+    matched, r_locs = coord.try_restore_prefix(q_shared, row=2, mamba_pool_idx=torch.tensor(2), leave_last_token=True)
+    assert matched == 128 and r_locs is not None and r_locs.numel() == 128
+    assert torch.equal(mamba.mamba_cache.conv[0][:, 2], snap_128_conv)
+    assert torch.equal(mamba.mamba_cache.temporal[:, 2], snap_128_temp)
+    assert torch.equal(mamba.short_conv[:, 2], snap_128_sc)
+    assert torch.equal(mamba.ngram_ctx[2], snap_128_ng)
+    restored_pids = [int(r_locs[0]) // page_size, int(r_locs[64]) // page_size]
+    assert torch.equal(full_pool.snapshot_host_pages(restored_pids), snap_128_pages)
+    r_comp_slots = (r_locs[0:128:cr] // cr).long()
+    for l in range(L_qsa):
+        assert torch.equal(qsa_pool.qsa_compressed_k_buffer_pool[l][r_comp_slots], snap_128_comp[l])
+
+    # Cross-restart fresh server reload from NVMe (multi-turn follow-up > 192 hits exact 192!)
+    # Also drop a stale .tmp file to verify startup hygiene removes it
+    stale_tmp = tmp_path / "okq2_cache" / ".okq2_stale_crash.tmp"
+    stale_tmp.write_bytes(b"partial")
+    qsa2, full2, mamba2, alloc2, r2t2, coord2 = _make_stack("nvme", cache_dir)
+    assert not stale_tmp.exists()
+    q_turn2 = prompt + [5001, 5002, 5003]
+    matched2, r_locs2 = coord2.try_restore_prefix(q_turn2, row=3, mamba_pool_idx=torch.tensor(3), leave_last_token=True)
+    assert matched2 == 192 and r_locs2 is not None and r_locs2.numel() == 192
+    assert torch.equal(mamba2.mamba_cache.conv[0][:, 3], snap_192_conv)
+    r_comp_slots2 = (r_locs2[0:192:cr] // cr).long()
+    for l in range(L_qsa):
+        assert torch.equal(qsa2.qsa_compressed_k_buffer_pool[l][r_comp_slots2], snap_192_comp[l])
+
+    # Namespace isolation: different pcie_quant or model_id must miss cleanly
+    _, _, _, _, _, coord_other = _make_stack("nvme", cache_dir, pcie_quant="none")
+    assert coord_other.match_prefix(q_turn2, leave_last_token=True) is None
+    assert len(coord_other.cache._foreign_nvme) >= 2  # tracked for bounded directory eviction
+
+    # Corruption resilience: flip a JSON header byte on file 0 (header CRC32) and payload byte on file 1
+    okq2_files = sorted((tmp_path / "okq2_cache").glob("*.okq2"))
+    assert len(okq2_files) >= 2
+    hdr_raw = bytearray(okq2_files[0].read_bytes())
+    hdr_raw[24] ^= 0x01  # inside JSON header -> rejected at scan by header CRC32!
+    okq2_files[0].write_bytes(bytes(hdr_raw))
+    pay_raw = bytearray(okq2_files[1].read_bytes())
+    pay_raw[-1] ^= 0xFF  # inside payload -> rejected at read by payload CRC32!
+    okq2_files[1].write_bytes(bytes(pay_raw))
+    _, _, _, alloc3, _, coord3 = _make_stack("nvme", cache_dir)
+    assert not okq2_files[0].exists()  # corrupt header file unlinked on startup scan
+    free_before = len(alloc3.free_pages)
+    m_bad, l_bad = coord3.try_restore_prefix(q_turn2, row=4, mamba_pool_idx=torch.tensor(4), leave_last_token=True)
+    assert m_bad == 0 and l_bad is None
+    assert len(alloc3.free_pages) == free_before  # zero page leak on corruption!
+    for c in (coord, coord2, coord_other, coord3):
+        c.close()

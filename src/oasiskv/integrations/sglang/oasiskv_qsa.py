@@ -22,11 +22,23 @@ buffer inside `QSATokenToKVPool` with:
 
 from __future__ import annotations
 
+import atexit
+from bisect import bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
-import math
+import os
+from pathlib import Path
+import queue
+import struct
+import sys
+import tempfile
+import threading
 from typing import Any, Sequence
+import weakref
+import zlib
 
 import torch
 import torch.nn.functional as F
@@ -62,6 +74,9 @@ try:  # pragma: no cover - inherit real SGLang bases when installed
         _resolve_trtllm_sparse_decode,
     )
     from sglang.srt.layers.cp.utils import is_cp_active as _is_cp_active
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        UnquantizedKVCacheMethod as _UnquantizedKVCacheMethod,
+    )
     from sglang.srt.mem_cache.allocator.paged import (
         PagedTokenToKVPoolAllocator as _SglangPagedAllocatorBase,
     )
@@ -73,6 +88,7 @@ except ImportError:
     _QwenSparseAttnBackendBase = object  # type: ignore[misc,assignment]
     _SglangPagedAllocatorBase = object  # type: ignore[misc,assignment]
     _KVCacheBase = object  # type: ignore[misc,assignment]
+    _UnquantizedKVCacheMethod = None  # type: ignore[assignment]
     _TRTLLM_SPARSE_PAGE_SIZE = 64
     _resolve_flash_attn_varlen_func = None  # type: ignore[assignment]
     _resolve_trtllm_sparse_decode = None  # type: ignore[assignment]
@@ -95,6 +111,14 @@ class OasisQSAConfig:
     indexer_budget: int = 2048
     initial_host_pages: int = 256
     grow_chunk_pages: int = 512
+    cache_mode: str = "off"
+    prefix_cache_dir: str | None = None
+    prefix_cache_ram_gb: float = 4.0
+    prefix_cache_nvme_gb: float = 64.0
+    prefix_cache_min_tokens: int = 4096
+    prefix_cache_verify_crc: bool = True
+    prefix_cache_fsync: bool = True
+    prefix_cache_model_id: str = ""
 
     @property
     def resident_pools(self) -> int:
@@ -108,6 +132,14 @@ _QSA_KNOWN_KEYS = frozenset({
     "initial_host_pages",
     "grow_chunk_pages",
     "cache_mode",
+    "prefix_cache_dir",
+    "prefix_cache_ram_gb",
+    "prefix_cache_nvme_gb",
+    "prefix_cache_min_tokens",
+    "prefix_cache_min_blocks",
+    "prefix_cache_verify_crc",
+    "prefix_cache_fsync",
+    "prefix_cache_model_id",
     # Non-QSA OasisKV keys accepted harmlessly if a user shares one config blob
     "lazy_host_slabs",
     "streaming_prefill",
@@ -124,6 +156,20 @@ _QSA_KNOWN_KEYS = frozenset({
 })
 
 
+def _parse_bool_flag(val: Any, name: str) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off", ""):
+            return False
+    raise ValueError(f"{name} must be a boolean, got {val!r}")
+
+
 def parse_qsa_oasiskv_config(
     config_json: str | None,
     *,
@@ -138,11 +184,43 @@ def parse_qsa_oasiskv_config(
     if unknown:
         raise ValueError(f"Unknown --oasiskv-config keys for QSA: {unknown}")
 
-    cache_mode = str(extra.get("cache_mode", "off") or "off").strip().lower()
-    if cache_mode != "off":
+    raw_mode = extra.get("cache_mode")
+    pc_dir_raw = extra.get("prefix_cache_dir")
+    prefix_cache_dir = str(pc_dir_raw) if pc_dir_raw is not None and str(pc_dir_raw).strip() else None
+    prefix_cache_ram_gb = float(extra.get("prefix_cache_ram_gb", 4.0))
+    prefix_cache_nvme_gb = float(extra.get("prefix_cache_nvme_gb", 64.0))
+    if raw_mode is None:
+        if prefix_cache_dir is not None:
+            cache_mode = "mixed" if prefix_cache_ram_gb > 0 else "nvme"
+        elif "prefix_cache_ram_gb" in extra and prefix_cache_ram_gb > 0:
+            cache_mode = "ram"
+        else:
+            cache_mode = "off"
+    else:
+        cache_mode = str(raw_mode or "off").strip().lower()
+    if cache_mode not in ("off", "ram", "nvme", "mixed"):
         raise ValueError(
-            f"OasisKV QSA in SGLang currently requires cache_mode='off', got {cache_mode!r}."
+            f"OasisKV QSA cache_mode must be one of off|ram|nvme|mixed, got {cache_mode!r}."
         )
+    if cache_mode in ("ram", "mixed") and prefix_cache_ram_gb <= 0:
+        raise ValueError(f"cache_mode={cache_mode!r} requires prefix_cache_ram_gb > 0, got {prefix_cache_ram_gb}")
+    if cache_mode in ("nvme", "mixed"):
+        if prefix_cache_dir is None:
+            raise ValueError(f"cache_mode={cache_mode!r} requires prefix_cache_dir to be set.")
+        if prefix_cache_nvme_gb <= 0:
+            raise ValueError(f"cache_mode={cache_mode!r} requires prefix_cache_nvme_gb > 0, got {prefix_cache_nvme_gb}")
+    prefix_cache_min_tokens = int(
+        extra.get("prefix_cache_min_tokens", int(extra.get("prefix_cache_min_blocks", 64)) * 64)
+    )
+    if prefix_cache_min_tokens < 64:
+        raise ValueError(f"prefix_cache_min_tokens must be >= 64, got {prefix_cache_min_tokens}")
+    prefix_cache_verify_crc = _parse_bool_flag(
+        extra.get("prefix_cache_verify_crc", True), "prefix_cache_verify_crc"
+    )
+    prefix_cache_fsync = _parse_bool_flag(
+        extra.get("prefix_cache_fsync", True), "prefix_cache_fsync"
+    )
+    prefix_cache_model_id = str(extra.get("prefix_cache_model_id", "") or "")
 
     pcie_quant = str(extra.get("pcie_quant", "int8") or "int8").strip().lower()
     if pcie_quant not in ("int8", "none"):
@@ -184,6 +262,14 @@ def parse_qsa_oasiskv_config(
         indexer_budget=int(indexer_budget),
         initial_host_pages=initial_host_pages,
         grow_chunk_pages=grow_chunk_pages,
+        cache_mode=cache_mode,
+        prefix_cache_dir=prefix_cache_dir,
+        prefix_cache_ram_gb=prefix_cache_ram_gb,
+        prefix_cache_nvme_gb=prefix_cache_nvme_gb,
+        prefix_cache_min_tokens=prefix_cache_min_tokens,
+        prefix_cache_verify_crc=prefix_cache_verify_crc,
+        prefix_cache_fsync=prefix_cache_fsync,
+        prefix_cache_model_id=prefix_cache_model_id,
     )
 
 
@@ -290,6 +376,9 @@ class OasisQSAFullKVPool(_KVCacheBase):
             self.mem_usage = 0.0
 
         self.dev = dev
+        self.quant_method = (
+            _UnquantizedKVCacheMethod() if _UnquantizedKVCacheMethod is not None else None
+        )
         self.head_num = int(head_num)
         self.head_dim = int(head_dim)
         self.num_rows = int(num_rows)
@@ -332,6 +421,7 @@ class OasisQSAFullKVPool(_KVCacheBase):
 
         # Host pinned page backing (page 0 is zeroed dummy guard page)
         self._host_superblocks: list[torch.Tensor] = []
+        self._sb_page_starts: list[int] = []
         self._cpu_host_pages: list[dict[int, torch.Tensor]] = [
             {} for _ in range(self.layer_num)
         ]
@@ -345,6 +435,8 @@ class OasisQSAFullKVPool(_KVCacheBase):
             if qsa_cfg.host_ram_gb is not None
             else None
         )
+        # Coordinated host-RAM peer list (populated when MTP draft pool attaches to target allocator)
+        self._host_ram_group: list[OasisQSAFullKVPool] = [self]
         # Allocate dummy page 0 first
         self._alloc_dummy_page0()
 
@@ -458,11 +550,12 @@ class OasisQSAFullKVPool(_KVCacheBase):
 
     def _alloc_dummy_page0(self) -> None:
         raw = torch.zeros(
-            (self.layer_num, self.host_page_bytes),
+            (1, self.layer_num, self.host_page_bytes),
             dtype=torch.uint8,
             pin_memory=self._pin_memory,
         )
         self._host_superblocks.append(raw)
+        self._sb_page_starts.append(0)
         if self._cuda_lib is not None:
             base_ptr = self._cuda_lib.get_host_device_pointer(raw)
             ptrs = torch.tensor(
@@ -472,18 +565,23 @@ class OasisQSAFullKVPool(_KVCacheBase):
             self.host_page_ptrs[:, 0].copy_(ptrs.to(self.dev))
         else:
             for l in range(self.layer_num):
-                self._cpu_host_pages[l][0] = raw[l]
+                self._cpu_host_pages[l][0] = raw[0, l]
         self.backed_pages = 1
+
+    def get_kv_cache_quant_method(self) -> Any:
+        return self.quant_method
 
     def max_growable_host_pages(self) -> int:
         """Upper bound on additional host pages permitted under host_ram_gb and MemAvailable."""
         rem_slots = max(0, self.max_pages - self.backed_pages)
         if rem_slots == 0:
             return 0
-        bytes_per_logical_page = self.layer_num * self.host_page_bytes
+        group = self._host_ram_group if self._host_ram_group else [self]
+        bytes_per_logical_page = sum(p.layer_num * p.host_page_bytes for p in group)
+        total_allocated = sum(p.host_bytes_allocated for p in group)
         cap = rem_slots
         if self._host_ram_cap_bytes is not None:
-            rem_cap = max(0, self._host_ram_cap_bytes - self.host_bytes_allocated)
+            rem_cap = max(0, self._host_ram_cap_bytes - total_allocated)
             cap = min(cap, rem_cap // bytes_per_logical_page)
         avail = _read_host_mem_available_bytes()
         if avail is not None:
@@ -534,6 +632,7 @@ class OasisQSAFullKVPool(_KVCacheBase):
         start_page = self.backed_pages
         end_page = start_page + n_pages
         self._host_superblocks.append(sb)
+        self._sb_page_starts.append(start_page)
         self.host_bytes_allocated += n_pages * bytes_per_logical_page
 
         if self._cuda_lib is not None:
@@ -563,6 +662,36 @@ class OasisQSAFullKVPool(_KVCacheBase):
                     f"OasisQSAFullKVPool could not back {min_pages} pages "
                     f"(backed={self.backed_pages}, added={added}, max_pages={self.max_pages})."
                 )
+
+    def _locate_host_page(self, pid: int) -> tuple[torch.Tensor, int]:
+        if pid < 0 or pid >= self.backed_pages:
+            raise IndexError(f"Host page id {pid} out of backed range [0, {self.backed_pages})")
+        if len(self._sb_page_starts) != len(self._host_superblocks):
+            raise RuntimeError(
+                f"Host superblock index mismatch: {len(self._sb_page_starts)} vs {len(self._host_superblocks)}"
+            )
+        sb_idx = bisect_right(self._sb_page_starts, pid) - 1
+        return self._host_superblocks[sb_idx], pid - self._sb_page_starts[sb_idx]
+
+    def snapshot_host_pages(self, page_ids: Sequence[int]) -> torch.Tensor:
+        """Copy host pages `[n_pages, layer_num, host_page_bytes]` uint8 on CPU (zero GPU sync)."""
+        n = len(page_ids)
+        out = torch.empty((n, self.layer_num, self.host_page_bytes), dtype=torch.uint8)
+        for i, raw_pid in enumerate(page_ids):
+            sb, off = self._locate_host_page(int(raw_pid))
+            out[i].copy_(sb[off])
+        return out
+
+    def restore_host_pages(self, page_ids: Sequence[int], data: torch.Tensor) -> None:
+        """Restore `[n_pages, layer_num, host_page_bytes]` uint8 directly into pinned host slabs."""
+        if data.dtype != torch.uint8 or data.shape != (len(page_ids), self.layer_num, self.host_page_bytes):
+            raise ValueError(
+                f"Invalid host page snapshot shape/dtype: got {tuple(data.shape)} {data.dtype}, "
+                f"expected {(len(page_ids), self.layer_num, self.host_page_bytes)} uint8"
+            )
+        for i, raw_pid in enumerate(page_ids):
+            sb, off = self._locate_host_page(int(raw_pid))
+            sb[off].copy_(data[i])
 
     def get_kv_size_bytes(self) -> tuple[int, int]:
         k_bytes = self.hot_k.numel() * self.hot_k.element_size()
@@ -1078,6 +1207,7 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
             "OasisQSAPagedAllocator requires OasisQSAFullKVPool"
         )
         self._total_pages = int(size) // int(page_size)
+        self._draft_qsa_pools: list[OasisQSAFullKVPool] = []
         # Initialize before super().__init__ because upstream PagedTokenToKVPoolAllocator.__init__
         # invokes self.clear().
         self._unbacked_next = 1
@@ -1099,6 +1229,31 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
             1, self._unbacked_next, dtype=torch.int64, device=self.device
         )
 
+    def register_draft_pool(self, draft_pool: OasisQSAFullKVPool) -> None:
+        """Attach a 1-layer MTP draft `OasisQSAFullKVPool` so it shares page backing with target."""
+        if not getattr(draft_pool, "is_oasiskv_qsa", False):
+            raise TypeError(f"Expected OasisQSAFullKVPool, got {type(draft_pool).__name__}")
+        if draft_pool in self._draft_qsa_pools:
+            return
+        if draft_pool.max_pages < 1 + self._total_pages:
+            raise ValueError(
+                f"Draft OasisQSAFullKVPool max_pages ({draft_pool.max_pages}) < "
+                f"target allocator pages ({1 + self._total_pages})."
+            )
+        # Share one aggregate host RAM budget across target + draft pools so both stay in lockstep
+        group = [self._qsa_full_pool, *self._draft_qsa_pools, draft_pool]
+        for p in group:
+            p._host_ram_group = group
+        draft_pool.ensure_backed_pages(self._unbacked_next)
+        self._draft_qsa_pools.append(draft_pool)
+
+    def _min_backed_pages(self) -> int:
+        backed = self._qsa_full_pool.backed_pages
+        for dp in self._draft_qsa_pools:
+            if dp.backed_pages < backed:
+                backed = dp.backed_pages
+        return backed
+
     def _maybe_grow_for(self, need_pages: int) -> None:
         if need_pages <= len(self.free_pages):
             return
@@ -1110,8 +1265,8 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
         rem_total = max(0, (1 + self._total_pages) - self._unbacked_next)
         if rem_total < deficit:
             return
-        # If host pages beyond _unbacked_next were already backed earlier, expose them first
-        already_backed = min(1 + self._total_pages, self._qsa_full_pool.backed_pages)
+        # If host pages beyond _unbacked_next were already backed on all pools, expose them first
+        already_backed = min(1 + self._total_pages, self._min_backed_pages())
         if already_backed > self._unbacked_next:
             new_ids = torch.arange(self._unbacked_next, already_backed, dtype=torch.int64, device=self.device)
             self.free_pages = torch.cat((self.free_pages, new_ids), dim=0)
@@ -1119,14 +1274,23 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
             if need_pages <= len(self.free_pages):
                 return
             deficit = need_pages - len(self.free_pages)
-        added = self._qsa_full_pool.grow_host_pages(deficit)
-        if added > 0:
-            start = self._unbacked_next
-            end = min(1 + self._total_pages, self._qsa_full_pool.backed_pages)
-            if end > start:
-                new_ids = torch.arange(start, end, dtype=torch.int64, device=self.device)
-                self.free_pages = torch.cat((self.free_pages, new_ids), dim=0)
-                self._unbacked_next = end
+        target_backed = min(1 + self._total_pages, self._unbacked_next + deficit)
+        if self._qsa_full_pool.backed_pages < target_backed:
+            self._qsa_full_pool.grow_host_pages(target_backed - self._qsa_full_pool.backed_pages)
+        # Grow every attached draft pool to match target's backed horizon so page IDs stay in lockstep.
+        desired = min(1 + self._total_pages, self._qsa_full_pool.backed_pages)
+        for dp in self._draft_qsa_pools:
+            if dp.backed_pages < desired:
+                dp.grow_host_pages(desired - dp.backed_pages)
+        end = min(1 + self._total_pages, self._min_backed_pages())
+        if end > self._unbacked_next:
+            new_ids = torch.arange(self._unbacked_next, end, dtype=torch.int64, device=self.device)
+            self.free_pages = torch.cat((self.free_pages, new_ids), dim=0)
+            self._unbacked_next = end
+
+    @property
+    def size_full(self) -> int:
+        return int(self.size)
 
     def available_size(self) -> int:
         # Report stable logical capacity (zero /proc/meminfo polling; satisfies SGLang's
@@ -1178,19 +1342,26 @@ class OasisQSAPagedAllocator(_SglangPagedAllocatorBase):
             1, self._unbacked_next, dtype=torch.int64, device=self.device
         )
         self._qsa_full_pool.clear()
+        for dp in getattr(self, "_draft_qsa_pools", ()):
+            dp.clear()
 
 
 def _detect_uniform_rows_per_req(row_req_pool_indices: torch.Tensor, forward_batch: Any) -> int:
-    """Return uniform consecutive rows per request (`1` for decode, `K` for verify)."""
+    """Return uniform consecutive rows per request (`K` for TARGET_VERIFY, `1` otherwise).
+
+    DRAFT_EXTEND_V2 can carry ragged per-request row counts across a batch; returning 1
+    lets `qsa_clock_admit_kernel`'s `req_owner` CAS safely serialize duplicate rows per request
+    without assuming uniform grouping.
+    """
     batch = int(row_req_pool_indices.shape[0])
     if batch <= 1:
         return 1
     fm = getattr(forward_batch, "forward_mode", None)
-    if fm is not None and fm.is_decode():
+    if fm is None or not fm.is_target_verify():
         return 1
     spec_info = getattr(forward_batch, "spec_info", None)
     draft_num = getattr(spec_info, "draft_token_num", None) if spec_info is not None else None
-    if draft_num is not None and int(draft_num) > 0:
+    if draft_num is not None and int(draft_num) > 0 and batch % int(draft_num) == 0:
         return int(draft_num)
     bs = int(getattr(forward_batch, "batch_size", 0) or 0)
     if bs > 0 and batch % bs == 0:
@@ -1291,7 +1462,11 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
 
         is_spec_paged = self._is_speculative_paged_mode(forward_batch.forward_mode)
         if is_spec_paged:
+            if num_valid_rows == 0:
+                return q.new_zeros((num_output_rows, layer.tp_q_head_num * layer.head_dim))
             metadata = self._resolve_metadata(forward_batch)
+            if not metadata.is_cuda_graph and q_pool._prefill_k is not None:
+                q_pool.release_prefill_scratch()
             if save_kv_cache:
                 pos = metadata.indexer_metadata.decode_logical_positions
                 row_reqs = (
@@ -1301,11 +1476,11 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
                 )
                 q_pool.store_tokens_uva(
                     layer.layer_id,
-                    forward_batch.out_cache_loc,
-                    k,
-                    v,
-                    req_pool_indices=row_reqs,
-                    positions=pos,
+                    forward_batch.out_cache_loc[:num_valid_rows],
+                    k[:num_valid_rows],
+                    v[:num_valid_rows],
+                    req_pool_indices=row_reqs[:num_valid_rows] if row_reqs is not None else None,
+                    positions=pos[:num_valid_rows] if pos is not None else None,
                 )
             q_valid = q[:num_valid_rows]
             output = self._forward_paged_attention(q_valid, layer, forward_batch, topk_indices)
@@ -1347,33 +1522,94 @@ class OasisQSAAttnBackend(_QwenSparseAttnBackendBase):
             )
             return self._pad_extend_output(output, num_output_rows)
 
-        # Chunked prefill (prefix_len > 0): reconstruct ONLY referenced prefix pools via UVA
-        sequence_lens_tensor = torch.tensor(sequence_lens, dtype=torch.int32, device=q.device)
-        cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+        # Chunked prefill (prefix_len > 0): reconstruct ONLY referenced prefix pools via UVA.
+        # When batched prefix hits exceed the reserved 2 * max_context_len GPU scratch cap,
+        # sub-batch contiguous request groups so peak scratch never exceeds the GPU budget.
         metadata = self._resolve_metadata(forward_batch)
-        packed_k, packed_v = q_pool.reconstruct_prefill_layer(
-            layer_id=layer.layer_id,
-            k_chunk=k[:num_valid_rows],
-            v_chunk=v[:num_valid_rows],
-            topk_indices=topk_indices,
-            token_to_batch_idx=metadata.indexer_metadata.token_to_batch_idx,
-            req_to_token=self.req_to_token_pool.req_to_token,
-            req_indices=forward_batch.req_pool_indices[: len(sequence_lens)],
-            extend_lens=extend_lens,
-            sequence_lens=sequence_lens,
-            cu_seqlens_k=cu_seqlens_k,
-            output_dtype=q.dtype,
+        scratch_cap = max(2 * q_pool.max_context_len, max(sequence_lens, default=1))
+        total_k_all = sum(sequence_lens)
+        if total_k_all <= scratch_cap or len(sequence_lens) <= 1:
+            sequence_lens_tensor = torch.tensor(sequence_lens, dtype=torch.int32, device=q.device)
+            cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+            packed_k, packed_v = q_pool.reconstruct_prefill_layer(
+                layer_id=layer.layer_id,
+                k_chunk=k[:num_valid_rows],
+                v_chunk=v[:num_valid_rows],
+                topk_indices=topk_indices,
+                token_to_batch_idx=metadata.indexer_metadata.token_to_batch_idx,
+                req_to_token=self.req_to_token_pool.req_to_token,
+                req_indices=forward_batch.req_pool_indices[: len(sequence_lens)],
+                extend_lens=extend_lens,
+                sequence_lens=sequence_lens,
+                cu_seqlens_k=cu_seqlens_k,
+                output_dtype=q.dtype,
+            )
+            output = sparse_gqa_fwd_interface_triton_ck(
+                q.contiguous(),
+                packed_k,
+                packed_v,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+                layer.scaling,
+            )
+            return self._pad_extend_output(output, num_output_rows)
+
+        output = torch.empty(
+            (num_valid_rows, layer.tp_q_head_num, layer.head_dim),
+            dtype=q.dtype,
+            device=q.device,
         )
-        output = sparse_gqa_fwd_interface_triton_ck(
-            q.contiguous(),
-            packed_k,
-            packed_v,
-            topk_indices,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            sequence_lens_tensor,
-            layer.scaling,
-        )
+        t2b_all = metadata.indexer_metadata.token_to_batch_idx
+        req_all = forward_batch.req_pool_indices[: len(sequence_lens)]
+        k_valid = k[:num_valid_rows]
+        v_valid = v[:num_valid_rows]
+        b_start = 0
+        q_start = 0
+        n_reqs = len(sequence_lens)
+        while b_start < n_reqs:
+            b_end = b_start + 1
+            grp_k = sequence_lens[b_start]
+            grp_q = extend_lens[b_start]
+            while b_end < n_reqs and grp_k + sequence_lens[b_end] <= scratch_cap:
+                grp_k += sequence_lens[b_end]
+                grp_q += extend_lens[b_end]
+                b_end += 1
+            q_end = q_start + grp_q
+            sub_seq = sequence_lens[b_start:b_end]
+            sub_ext = extend_lens[b_start:b_end]
+            sub_seq_t = torch.tensor(sub_seq, dtype=torch.int32, device=q.device)
+            sub_cuk = F.pad(sub_seq_t.cumsum(0), (1, 0)).contiguous()
+            sub_cuq = (cu_seqlens_q[b_start : b_end + 1] - cu_seqlens_q[b_start]).contiguous()
+            sub_topk = topk_indices[q_start:q_end].contiguous()
+            sub_t2b = (t2b_all[q_start:q_end] - b_start).to(torch.int32).contiguous()
+            packed_k, packed_v = q_pool.reconstruct_prefill_layer(
+                layer_id=layer.layer_id,
+                k_chunk=k_valid[q_start:q_end],
+                v_chunk=v_valid[q_start:q_end],
+                topk_indices=sub_topk,
+                token_to_batch_idx=sub_t2b,
+                req_to_token=self.req_to_token_pool.req_to_token,
+                req_indices=req_all[b_start:b_end],
+                extend_lens=sub_ext,
+                sequence_lens=sub_seq,
+                cu_seqlens_k=sub_cuk,
+                output_dtype=q.dtype,
+            )
+            sub_out = sparse_gqa_fwd_interface_triton_ck(
+                q[q_start:q_end].contiguous(),
+                packed_k,
+                packed_v,
+                sub_topk,
+                sub_cuq,
+                sub_cuk,
+                sub_seq_t,
+                layer.scaling,
+            )
+            output[q_start:q_end].copy_(sub_out.reshape(grp_q, layer.tp_q_head_num, layer.head_dim))
+            b_start = b_end
+            q_start = q_end
         return self._pad_extend_output(output, num_output_rows)
 
     def forward_decode(
@@ -1597,3 +1833,1092 @@ def build_oasiskv_qsa_full_pool(
     )
     pool.set_model_layer_ids(full_attention_layer_ids)
     return pool
+
+
+# =============================================================================
+# Tiered RAM / NVMe QSA Prefix Cache (OKQ2 format) & Coordinator
+# =============================================================================
+
+_OKQ2_MAGIC = b"OKQ2\x00\x00\x00\x01"  # 8 bytes
+_OKQ2_VERSION = 2
+_OKQ2_PREAMBLE_LEN = 20  # 8B magic + 4B version + 4B json_len + 4B header_crc32
+_OKQ2_ALIGN = 4096
+
+_STR_TO_DTYPE: dict[str, torch.dtype] = {
+    "uint8": torch.uint8,
+    "int8": torch.int8,
+    "int16": torch.int16,
+    "int32": torch.int32,
+    "int64": torch.int64,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+    "bool": torch.bool,
+}
+for _fp8_name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz"):
+    if hasattr(torch, _fp8_name):
+        _STR_TO_DTYPE[_fp8_name] = getattr(torch, _fp8_name)
+_DTYPE_TO_STR: dict[torch.dtype, str] = {v: k for k, v in _STR_TO_DTYPE.items()}
+
+
+def _flatten_nested_tensors(
+    obj: Any, prefix: str, out_tensors: dict[str, torch.Tensor]
+) -> Any:
+    """Convert nested Tensor/None/list/tuple structures into a JSON schema + flat tensor dict."""
+    if obj is None:
+        return {"t": "none"}
+    if isinstance(obj, torch.Tensor):
+        name = prefix
+        out_tensors[name] = obj.detach().cpu().contiguous()
+        return {"t": "tensor", "k": name}
+    if isinstance(obj, list):
+        return {
+            "t": "list",
+            "v": [_flatten_nested_tensors(x, f"{prefix}_{i}", out_tensors) for i, x in enumerate(obj)],
+        }
+    if isinstance(obj, tuple):
+        return {
+            "t": "tuple",
+            "v": [_flatten_nested_tensors(x, f"{prefix}_{i}", out_tensors) for i, x in enumerate(obj)],
+        }
+    raise TypeError(f"Unsupported Mamba state entry type for OKQ2 serialization: {type(obj).__name__}")
+
+
+def _unflatten_nested_tensors(schema: Any, tensors: dict[str, torch.Tensor]) -> Any:
+    kind = schema["t"]
+    if kind == "none":
+        return None
+    if kind == "tensor":
+        return tensors[schema["k"]]
+    if kind == "list":
+        return [_unflatten_nested_tensors(x, tensors) for x in schema["v"]]
+    if kind == "tuple":
+        return tuple(_unflatten_nested_tensors(x, tensors) for x in schema["v"])
+    raise ValueError(f"Unknown OKQ2 schema kind: {kind!r}")
+
+
+def _tensor_raw_bytes(t: torch.Tensor) -> memoryview:
+    c = t.detach().cpu().contiguous()
+    if c.numel() == 0:
+        return memoryview(b"")
+    # View as uint8 so BF16/FP8 dtypes serialize cleanly without numpy dtype gaps
+    return memoryview(c.view(torch.uint8).reshape(-1).numpy())
+
+
+def _okq2_write_file(
+    path: Path,
+    *,
+    meta: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+    fsync: bool = True,
+) -> int:
+    """Atomically write a 4 KB-aligned CRC32-protected `OKQ2` checkpoint file."""
+    tensor_entries: list[dict[str, Any]] = []
+    ordered_views: list[memoryview] = []
+    crc = 0
+    offset = 0
+    for name in sorted(tensors.keys()):
+        t = tensors[name].detach().cpu().contiguous()
+        dname = _DTYPE_TO_STR.get(t.dtype)
+        if dname is None:
+            raise ValueError(f"Unsupported OKQ2 tensor dtype {t.dtype} for {name!r}")
+        mv = _tensor_raw_bytes(t)
+        nbytes = len(mv)
+        crc = zlib.crc32(mv, crc)
+        tensor_entries.append({
+            "name": name,
+            "dtype": dname,
+            "shape": list(t.shape),
+            "offset": offset,
+            "nbytes": nbytes,
+        })
+        ordered_views.append(mv)
+        offset += nbytes
+
+    header_obj = {
+        **meta,
+        "byteorder": sys.byteorder,
+        "payload_bytes": offset,
+        "crc32": crc & 0xFFFFFFFF,
+        "tensors": tensor_entries,
+    }
+    header_json = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hdr_crc = zlib.crc32(header_json) & 0xFFFFFFFF
+    raw_prefix_len = _OKQ2_PREAMBLE_LEN + len(header_json)
+    header_total = ((raw_prefix_len + _OKQ2_ALIGN - 1) // _OKQ2_ALIGN) * _OKQ2_ALIGN
+    pad_len = header_total - raw_prefix_len
+    prefix = _OKQ2_MAGIC + struct.pack("<III", _OKQ2_VERSION, len(header_json), hdr_crc)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".okq2_", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(prefix)
+            f.write(header_json)
+            if pad_len:
+                f.write(b"\x00" * pad_len)
+            for mv in ordered_views:
+                if len(mv):
+                    f.write(mv)
+            f.flush()
+            if fsync:
+                os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        if fsync:
+            try:
+                dir_fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        return header_total + offset
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _okq2_read_header(path: Path) -> tuple[dict[str, Any], int, int]:
+    """Read and validate an `OKQ2` file header (including header CRC32). Returns `(header, header_total, file_size)`."""
+    file_size = path.stat().st_size
+    if file_size < _OKQ2_PREAMBLE_LEN:
+        raise ValueError(f"OKQ2 file too small ({file_size} B): {path}")
+    with path.open("rb") as f:
+        prefix = f.read(_OKQ2_PREAMBLE_LEN)
+        if len(prefix) != _OKQ2_PREAMBLE_LEN:
+            raise ValueError(f"Truncated OKQ2 prefix: {path}")
+        if prefix[:8] != _OKQ2_MAGIC:
+            raise ValueError(f"Invalid OKQ2 magic {prefix[:8]!r}: {path}")
+        ver, json_len, expected_hdr_crc = struct.unpack("<III", prefix[8:20])
+        if ver != _OKQ2_VERSION:
+            raise ValueError(f"Unsupported OKQ2 version {ver}: {path}")
+        raw_prefix_len = _OKQ2_PREAMBLE_LEN + json_len
+        header_total = ((raw_prefix_len + _OKQ2_ALIGN - 1) // _OKQ2_ALIGN) * _OKQ2_ALIGN
+        if header_total > file_size:
+            raise ValueError(f"Truncated OKQ2 header in {path}")
+        json_bytes = f.read(json_len)
+        if len(json_bytes) != json_len:
+            raise ValueError(f"Truncated OKQ2 header JSON in {path}")
+        got_hdr_crc = zlib.crc32(json_bytes) & 0xFFFFFFFF
+        if got_hdr_crc != expected_hdr_crc:
+            raise ValueError(
+                f"Corrupted OKQ2 header in {path}: crc32=0x{got_hdr_crc:08x} != expected 0x{expected_hdr_crc:08x}"
+            )
+        header = json.loads(json_bytes.decode("utf-8"))
+    if header.get("byteorder") != sys.byteorder:
+        raise ValueError(f"OKQ2 byteorder mismatch in {path}")
+    payload_bytes = int(header.get("payload_bytes", -1))
+    if payload_bytes < 0 or header_total + payload_bytes != file_size:
+        raise ValueError(
+            f"OKQ2 file size mismatch in {path}: size={file_size}, expected={header_total + payload_bytes}"
+        )
+    return header, header_total, file_size
+
+
+def _okq2_read_file(path: Path, *, verify_crc: bool = True) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Stream-load an `OKQ2` checkpoint file with optional CRC32 verification."""
+    header, header_total, _ = _okq2_read_header(path)
+    tensors: dict[str, torch.Tensor] = {}
+    crc = 0
+    expected_off = 0
+    with path.open("rb") as f:
+        f.seek(header_total)
+        for entry in header["tensors"]:
+            name = str(entry["name"])
+            dtype = _STR_TO_DTYPE.get(str(entry["dtype"]))
+            if dtype is None:
+                raise ValueError(f"Unsupported OKQ2 dtype {entry['dtype']!r} in {path}")
+            shape = tuple(int(d) for d in entry["shape"])
+            off = int(entry["offset"])
+            nbytes = int(entry["nbytes"])
+            if off != expected_off or any(d < 0 for d in shape):
+                raise ValueError(f"Non-contiguous OKQ2 entry {name!r} in {path}")
+            elem_size = torch.empty((), dtype=dtype).element_size()
+            numel = 1
+            for d in shape:
+                numel *= d
+            if numel * elem_size != nbytes:
+                raise ValueError(f"OKQ2 byte length mismatch for {name!r} in {path}")
+            raw = torch.empty((nbytes,), dtype=torch.uint8)
+            if nbytes > 0:
+                mv = memoryview(raw.numpy())
+                got = f.readinto(mv)
+                if got != nbytes:
+                    raise ValueError(f"Truncated OKQ2 tensor {name!r} in {path}: {got} != {nbytes}")
+                if verify_crc:
+                    crc = zlib.crc32(mv, crc)
+            tensors[name] = raw.view(dtype).reshape(shape)
+            expected_off += nbytes
+    if expected_off != int(header["payload_bytes"]):
+        raise ValueError(f"OKQ2 payload coverage mismatch in {path}")
+    if verify_crc and (crc & 0xFFFFFFFF) != (int(header["crc32"]) & 0xFFFFFFFF):
+        raise ValueError(
+            f"Corrupted OKQ2 payload in {path}: crc32=0x{crc & 0xFFFFFFFF:08x} != "
+            f"expected 0x{int(header['crc32']) & 0xFFFFFFFF:08x}"
+        )
+    return header, tensors
+
+
+@dataclass
+class _QSACacheEntry:
+    key: str
+    num_tokens: int
+    nbytes: int
+    meta: dict[str, Any]
+    tensors: dict[str, torch.Tensor]
+
+
+class OasisQSAPrefixCache:
+    """Tiered RAM + async NVMe (`OKQ2`) prefix cache for QSA + Mamba/PLE state."""
+
+    def __init__(
+        self,
+        *,
+        cache_mode: str,
+        namespace: str,
+        page_size: int,
+        ram_budget_bytes: int = 0,
+        nvme_budget_bytes: int = 0,
+        cache_dir: str | Path | None = None,
+        verify_crc: bool = True,
+        fsync: bool = True,
+        async_nvme: bool = True,
+    ) -> None:
+        self.cache_mode = str(cache_mode).strip().lower()
+        if self.cache_mode not in ("off", "ram", "nvme", "mixed"):
+            raise ValueError(f"Invalid QSA cache_mode: {cache_mode!r}")
+        self.namespace = str(namespace)
+        self.ns_hash = hashlib.sha256(f"OKQ2-NS:{self.namespace}".encode("utf-8")).hexdigest()
+        self._ns_seed = hashlib.sha256(f"OKQ2-NS:{self.namespace}".encode("utf-8")).digest()
+        self.page_size = int(page_size)
+        self.ram_budget_bytes = max(0, int(ram_budget_bytes))
+        self.nvme_budget_bytes = max(0, int(nvme_budget_bytes))
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.verify_crc = bool(verify_crc)
+        self.fsync = bool(fsync)
+        self._async_nvme = bool(async_nvme)
+
+        self._lock = threading.RLock()
+        self._ram: OrderedDict[str, _QSACacheEntry] = OrderedDict()
+        self._ram_bytes: int = 0
+        # key -> (path, num_tokens, file_size)
+        self._nvme: OrderedDict[str, tuple[Path, int, int]] = OrderedDict()
+        # Stale foreign-namespace .okq2 files tracked so the cache dir stays bounded
+        self._foreign_nvme: OrderedDict[Path, int] = OrderedDict()
+        self._nvme_bytes: int = 0
+        # Entries currently queued/writing on the background NVMe thread (immediately readable!)
+        self._pending_nvme: dict[str, _QSACacheEntry] = {}
+        # num_tokens -> active distinct-key count across RAM + NVMe + pending
+        self._known_lengths: dict[int, int] = {}
+
+        self._write_queue: queue.Queue[_QSACacheEntry | None] | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._closed: bool = False
+
+        if self.cache_mode in ("nvme", "mixed") and self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self._scan_nvme_dir()
+            if self._async_nvme:
+                self._write_queue = queue.Queue(maxsize=16)
+                self._writer_thread = threading.Thread(
+                    target=self._nvme_writer_loop,
+                    name="oasiskv-qsa-okq2-writer",
+                    daemon=True,
+                )
+                self._writer_thread.start()
+                ref = weakref.ref(self)
+
+                def _atexit_close() -> None:
+                    inst = ref()
+                    if inst is not None:
+                        inst.close()
+
+                atexit.register(_atexit_close)
+
+    def _is_present_locked(self, key: str) -> bool:
+        return key in self._ram or key in self._nvme or key in self._pending_nvme
+
+    def _inc_length(self, num_tokens: int) -> None:
+        self._known_lengths[num_tokens] = self._known_lengths.get(num_tokens, 0) + 1
+
+    def _dec_length(self, num_tokens: int) -> None:
+        cur = self._known_lengths.get(num_tokens, 0)
+        if cur <= 1:
+            self._known_lengths.pop(num_tokens, None)
+        else:
+            self._known_lengths[num_tokens] = cur - 1
+
+    def _entry_path(self, key: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / f"{self.ns_hash[:16]}_{key}.okq2"
+
+    def _seed_for_extra_key(self, extra_key: str | None) -> bytes:
+        if not extra_key:
+            return self._ns_seed
+        return hashlib.sha256(self._ns_seed + b"EK:" + str(extra_key).encode("utf-8")).digest()
+
+    def _scan_nvme_dir(self) -> None:
+        assert self.cache_dir is not None
+        # Clean up any crash-left temporary files first
+        for tmp in self.cache_dir.glob(".okq2_*.tmp"):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        entries: list[tuple[float, Path]] = []
+        for p in self.cache_dir.glob("*.okq2"):
+            try:
+                entries.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        entries.sort(key=lambda x: x[0])  # oldest first so LRU order matches mtime
+        for _, p in entries:
+            try:
+                hdr, _, fsize = _okq2_read_header(p)
+                hdr_ns = str(hdr.get("ns_hash", ""))
+                key = str(hdr["key"])
+                num_tokens = int(hdr["num_tokens"])
+                expected_stem = f"{hdr_ns[:16]}_{key}"
+                if p.stem != expected_stem:
+                    raise ValueError(f"filename stem {p.stem!r} != header {expected_stem!r}")
+            except Exception as exc:
+                logger.warning("Removing invalid/corrupted OKQ2 file %s: %s", p, exc)
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if hdr_ns == self.ns_hash:
+                if key in self._nvme:
+                    continue
+                was_present = self._is_present_locked(key)
+                self._nvme[key] = (p, num_tokens, fsize)
+                self._nvme_bytes += fsize
+                if not was_present:
+                    self._inc_length(num_tokens)
+            else:
+                self._foreign_nvme[p] = fsize
+                self._nvme_bytes += fsize
+        self._evict_nvme_to_budget()
+
+    def flush(self) -> None:
+        """Wait for all queued background NVMe writes to complete."""
+        q = self._write_queue
+        if q is not None:
+            q.join()
+
+    def close(self) -> None:
+        """Flush pending NVMe writes and stop the background writer thread."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            q = self._write_queue
+            t = self._writer_thread
+            self._write_queue = None
+            self._writer_thread = None
+        if q is not None:
+            q.join()
+            q.put(None)
+        if t is not None and t.is_alive():
+            t.join(timeout=10.0)
+
+    def _nvme_writer_loop(self) -> None:
+        q = self._write_queue
+        if q is None:
+            return
+        while True:
+            entry = q.get()
+            try:
+                if entry is None:
+                    return
+                self._write_nvme_sync(entry, from_pending=True)
+            except Exception as exc:
+                logger.warning("Background OKQ2 write failed: %s", exc)
+            finally:
+                q.task_done()
+
+    def compute_key(self, token_ids: Sequence[int], *, extra_key: str | None = None) -> str:
+        """Compute block-chained SHA-256 prefix key for `token_ids` (isolated by `extra_key`)."""
+        n = len(token_ids)
+        ps = self.page_size
+        n_full = n // ps
+        h_bytes = self._seed_for_extra_key(extra_key)
+        for b in range(n_full):
+            blk = struct.pack(f"<{ps}q", *token_ids[b * ps : (b + 1) * ps])
+            h_bytes = hashlib.sha256(h_bytes + blk).digest()
+        rem = n - n_full * ps
+        if rem > 0:
+            tail = struct.pack(f"<{rem}q", *token_ids[n_full * ps : n])
+            h_bytes = hashlib.sha256(h_bytes + b"T" + tail).digest()
+        return h_bytes.hex()
+
+    def match_prefix(
+        self,
+        token_ids: Sequence[int],
+        *,
+        leave_last_token: bool = True,
+        extra_key: str | None = None,
+        max_prefix_len: int | None = None,
+    ) -> tuple[int, str] | None:
+        """Return longest cached `(num_tokens, key)` matching `token_ids` in a single hash pass."""
+        if self.cache_mode == "off":
+            return None
+        max_len = len(token_ids) - (1 if leave_last_token else 0)
+        if max_prefix_len is not None:
+            max_len = min(max_len, int(max_prefix_len))
+        if max_len <= 0:
+            return None
+        with self._lock:
+            if not self._known_lengths:
+                return None
+            cands = sorted(L for L in self._known_lengths.keys() if 0 < L <= max_len)
+        if not cands:
+            return None
+
+        ps = self.page_size
+        max_cand = cands[-1]
+        n_full_max = max_cand // ps
+        aligned_cands = {L for L in cands if L % ps == 0}
+        tail_by_block: dict[int, list[int]] = {}
+        for L in cands:
+            if L % ps != 0:
+                tail_by_block.setdefault(L // ps, []).append(L)
+
+        best: tuple[int, str] | None = None
+        h_bytes = self._seed_for_extra_key(extra_key)
+
+        with self._lock:
+            if 0 in tail_by_block:
+                for L in tail_by_block[0]:
+                    tail = struct.pack(f"<{L}q", *token_ids[:L])
+                    k = hashlib.sha256(h_bytes + b"T" + tail).hexdigest()
+                    if self._is_present_locked(k):
+                        best = (L, k)
+
+            for b in range(n_full_max):
+                blk = struct.pack(f"<{ps}q", *token_ids[b * ps : (b + 1) * ps])
+                h_bytes = hashlib.sha256(h_bytes + blk).digest()
+                pos = (b + 1) * ps
+                if pos in aligned_cands:
+                    k = h_bytes.hex()
+                    if self._is_present_locked(k):
+                        best = (pos, k)
+                if (b + 1) in tail_by_block:
+                    for L in tail_by_block[b + 1]:
+                        rem = L - pos
+                        tail = struct.pack(f"<{rem}q", *token_ids[pos:L])
+                        k = hashlib.sha256(h_bytes + b"T" + tail).hexdigest()
+                        if self._is_present_locked(k):
+                            best = (L, k)
+        return best
+
+    def _evict_nvme_to_budget(self) -> None:
+        # Evict foreign-namespace files first, then active LRU entries.
+        # Only decrement _nvme_bytes when unlink actually succeeds (or file is gone).
+        while self._foreign_nvme and self._nvme_bytes > self.nvme_budget_bytes:
+            old_p, old_sz = self._foreign_nvme.popitem(last=False)
+            try:
+                old_p.unlink(missing_ok=True)
+                self._nvme_bytes = max(0, self._nvme_bytes - old_sz)
+            except OSError as exc:
+                logger.warning("Failed to unlink foreign OKQ2 file %s: %s", old_p, exc)
+                self._foreign_nvme[old_p] = old_sz
+                break
+
+        while self._nvme and self._nvme_bytes > self.nvme_budget_bytes:
+            old_k, (old_p, old_len, old_sz) = self._nvme.popitem(last=False)
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to unlink OKQ2 file %s: %s", old_p, exc)
+                self._nvme[old_k] = (old_p, old_len, old_sz)
+                break
+            self._nvme_bytes = max(0, self._nvme_bytes - old_sz)
+            if not self._is_present_locked(old_k):
+                self._dec_length(old_len)
+
+    def _write_nvme_sync(self, entry: _QSACacheEntry, *, from_pending: bool = False) -> bool:
+        if self.cache_dir is None or self.nvme_budget_bytes <= 0:
+            if from_pending:
+                with self._lock:
+                    if self._pending_nvme.pop(entry.key, None) is not None and not self._is_present_locked(entry.key):
+                        self._dec_length(entry.num_tokens)
+            return False
+        with self._lock:
+            if entry.key in self._nvme:
+                self._nvme.move_to_end(entry.key)
+                if from_pending:
+                    self._pending_nvme.pop(entry.key, None)
+                return True
+        path = self._entry_path(entry.key)
+        meta = {
+            **entry.meta,
+            "ns_hash": self.ns_hash,
+            "key": entry.key,
+            "num_tokens": entry.num_tokens,
+        }
+        try:
+            fsize = _okq2_write_file(path, meta=meta, tensors=entry.tensors, fsync=self.fsync)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Failed to write OKQ2 file %s: %s", path, exc)
+            if from_pending:
+                with self._lock:
+                    if self._pending_nvme.pop(entry.key, None) is not None and not self._is_present_locked(entry.key):
+                        self._dec_length(entry.num_tokens)
+            return False
+        if fsize > self.nvme_budget_bytes:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if from_pending:
+                with self._lock:
+                    if self._pending_nvme.pop(entry.key, None) is not None and not self._is_present_locked(entry.key):
+                        self._dec_length(entry.num_tokens)
+            return False
+        with self._lock:
+            was_present = self._is_present_locked(entry.key)
+            self._nvme[entry.key] = (path, entry.num_tokens, fsize)
+            self._nvme_bytes += fsize
+            if from_pending:
+                self._pending_nvme.pop(entry.key, None)
+            if not was_present:
+                self._inc_length(entry.num_tokens)
+            self._evict_nvme_to_budget()
+        return True
+
+    def _enqueue_nvme_write_locked(self, entry: _QSACacheEntry) -> bool:
+        if self.cache_dir is None or self.nvme_budget_bytes <= 0:
+            return False
+        if entry.key in self._nvme:
+            self._nvme.move_to_end(entry.key)
+            return True
+        if entry.key in self._pending_nvme:
+            return True
+        q = self._write_queue
+        if q is None or self._closed:
+            return self._write_nvme_sync(entry, from_pending=False)
+        was_present = self._is_present_locked(entry.key)
+        self._pending_nvme[entry.key] = entry
+        if not was_present:
+            self._inc_length(entry.num_tokens)
+        try:
+            q.put_nowait(entry)
+            return True
+        except queue.Full:
+            self._pending_nvme.pop(entry.key, None)
+            if not self._is_present_locked(entry.key):
+                self._dec_length(entry.num_tokens)
+            logger.warning("OKQ2 background NVMe write queue full; skipping NVMe persist for key=%s", entry.key)
+            return False
+
+    def put(
+        self,
+        token_ids: Sequence[int],
+        *,
+        meta: dict[str, Any],
+        tensors: dict[str, torch.Tensor],
+        allow_nvme: bool = True,
+        extra_key: str | None = None,
+    ) -> str | None:
+        """Insert a checkpoint into RAM and/or NVMe tiers according to `cache_mode`."""
+        if self.cache_mode == "off":
+            return None
+        key = self.compute_key(token_ids, extra_key=extra_key)
+        num_tokens = len(token_ids)
+        nbytes = sum(t.numel() * t.element_size() for t in tensors.values())
+        entry = _QSACacheEntry(
+            key=key,
+            num_tokens=num_tokens,
+            nbytes=nbytes,
+            meta=meta,
+            tensors=tensors,
+        )
+
+        with self._lock:
+            if self.cache_mode == "nvme":
+                if allow_nvme and self._enqueue_nvme_write_locked(entry):
+                    return key
+                return None
+
+            # "ram" or "mixed"
+            if key in self._ram:
+                self._ram.move_to_end(key)
+                if self.cache_mode == "mixed" and allow_nvme:
+                    self._enqueue_nvme_write_locked(entry)
+                return key
+
+            if nbytes <= self.ram_budget_bytes:
+                while self._ram and (self._ram_bytes + nbytes > self.ram_budget_bytes):
+                    ev_k, ev_e = self._ram.popitem(last=False)
+                    self._ram_bytes -= ev_e.nbytes
+                    if self.cache_mode == "mixed" and allow_nvme and ev_k not in self._nvme and ev_k not in self._pending_nvme:
+                        # Spill evicted RAM entry to NVMe asynchronously (only when allow_nvme=True)
+                        if self._enqueue_nvme_write_locked(ev_e):
+                            continue
+                    if not self._is_present_locked(ev_k):
+                        self._dec_length(ev_e.num_tokens)
+                was_present = self._is_present_locked(key)
+                self._ram[key] = entry
+                self._ram_bytes += nbytes
+                if not was_present:
+                    self._inc_length(num_tokens)
+                if self.cache_mode == "mixed" and allow_nvme:
+                    # Async write-through to NVMe so cross-restart reload works without stalling decode
+                    self._enqueue_nvme_write_locked(entry)
+                return key
+
+            # Entry exceeds RAM budget alone: spill directly to NVMe if mixed
+            if self.cache_mode == "mixed" and allow_nvme and self._enqueue_nvme_write_locked(entry):
+                return key
+            return None
+
+    def get(self, key: str) -> _QSACacheEntry | None:
+        with self._lock:
+            if key in self._ram:
+                entry = self._ram[key]
+                self._ram.move_to_end(key)
+                return entry
+            if key in self._pending_nvme:
+                return self._pending_nvme[key]
+            nvme_info = self._nvme.get(key)
+        if nvme_info is None:
+            return None
+        path, num_tokens, fsize = nvme_info
+        try:
+            hdr, tensors = _okq2_read_file(path, verify_crc=self.verify_crc)
+            if hdr.get("ns_hash") != self.ns_hash or hdr.get("key") != key:
+                raise ValueError("OKQ2 header namespace/key mismatch")
+        except Exception as exc:
+            logger.warning("Dropping corrupted/invalid OKQ2 entry %s (%s): %s", key, path, exc)
+            with self._lock:
+                self._nvme.pop(key, None)
+                try:
+                    path.unlink(missing_ok=True)
+                    self._nvme_bytes = max(0, self._nvme_bytes - fsize)
+                except OSError:
+                    pass
+                if not self._is_present_locked(key):
+                    self._dec_length(num_tokens)
+            return None
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+        nbytes = sum(t.numel() * t.element_size() for t in tensors.values())
+        entry = _QSACacheEntry(
+            key=key,
+            num_tokens=int(hdr["num_tokens"]),
+            nbytes=nbytes,
+            meta=hdr,
+            tensors=tensors,
+        )
+        with self._lock:
+            if key in self._nvme:
+                self._nvme.move_to_end(key)
+            # Promote into RAM LRU in mixed mode if it fits
+            if self.cache_mode == "mixed" and nbytes <= self.ram_budget_bytes and key not in self._ram:
+                while self._ram and (self._ram_bytes + nbytes > self.ram_budget_bytes):
+                    ev_k, ev_e = self._ram.popitem(last=False)
+                    self._ram_bytes -= ev_e.nbytes
+                    if not self._is_present_locked(ev_k):
+                        self._dec_length(ev_e.num_tokens)
+                self._ram[key] = entry
+                self._ram_bytes += nbytes
+        return entry
+
+
+class OasisQSAPrefixCoordinator:
+    """Lightweight QSA-native prefix cache coordinator (compatible with SGLang scheduler hooks)."""
+
+    is_oasiskv_qsa: bool = True
+
+    def __init__(
+        self,
+        *,
+        qsa_kv_pool: Any,
+        allocator: OasisQSAPagedAllocator,
+        req_to_token: torch.Tensor,
+        qsa_cfg: OasisQSAConfig,
+        model_id: str = "",
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        pp_rank: int = 0,
+        pp_size: int = 1,
+    ) -> None:
+        self.qsa_kv_pool = qsa_kv_pool
+        self.full_pool: OasisQSAFullKVPool = qsa_kv_pool.full_kv_pool
+        self.allocator = allocator
+        self.req_to_token = req_to_token
+        self.qsa_cfg = qsa_cfg
+        self.cache_mode = qsa_cfg.cache_mode
+        self.device = self.full_pool.dev
+        self.forward_stream: Any = None
+        self.min_tokens = int(qsa_cfg.prefix_cache_min_tokens)
+        self.stats = {"saves": 0, "hits": 0, "misses": 0, "tokens_restored": 0}
+
+        mamba_pool = getattr(qsa_kv_pool, "mamba_pool", None)
+        mamba_sig = "none"
+        if mamba_pool is not None:
+            mc = getattr(mamba_pool, "mamba_cache", None)
+            conv_sig = [
+                (list(c.shape[0:1]) + list(c.shape[2:]), str(c.dtype))
+                for c in (getattr(mc, "conv", None) or [])
+            ]
+            temp = getattr(mc, "temporal", None)
+            temp_sig = (list(temp.shape[0:1]) + list(temp.shape[2:]), str(temp.dtype)) if temp is not None else None
+            sib_sig = [type(s).__name__ for s in (getattr(mamba_pool, "_slot_siblings", None) or [])]
+            mamba_sig = json.dumps({"conv": conv_sig, "temp": temp_sig, "sib": sib_sig}, sort_keys=True)
+
+        eff_model_id = qsa_cfg.prefix_cache_model_id or str(model_id or "")
+        namespace = json.dumps(
+            {
+                "v": 2,
+                "model": eff_model_id,
+                "tp": [int(tp_rank), int(tp_size)],
+                "pp": [int(pp_rank), int(pp_size)],
+                "page_size": self.full_pool.page_size,
+                "compress_ratio": self.full_pool.compress_ratio,
+                "layers": self.full_pool.layer_num,
+                "head_num": self.full_pool.head_num,
+                "head_dim": self.full_pool.head_dim,
+                "dtype": str(self.full_pool.dtype),
+                "pcie_quant": self.full_pool.qsa_cfg.pcie_quant,
+                "qsa_comp_dtype": str(getattr(qsa_kv_pool, "qsa_compressed_dtype", "")),
+                "qsa_idx_heads": int(getattr(qsa_kv_pool, "qsa_index_kv_heads", 0)),
+                "qsa_idx_dim": int(getattr(qsa_kv_pool, "qsa_index_head_dim", 0)),
+                "mamba": mamba_sig,
+            },
+            sort_keys=True,
+        )
+        rank_dir: Path | None = None
+        if qsa_cfg.prefix_cache_dir is not None:
+            rank_dir = Path(qsa_cfg.prefix_cache_dir)
+            if int(tp_size) > 1 or int(pp_size) > 1:
+                rank_dir = rank_dir / f"tp{tp_rank}_pp{pp_rank}"
+
+        self.cache = OasisQSAPrefixCache(
+            cache_mode=qsa_cfg.cache_mode,
+            namespace=namespace,
+            page_size=self.full_pool.page_size,
+            ram_budget_bytes=int(qsa_cfg.prefix_cache_ram_gb * (1 << 30)),
+            nvme_budget_bytes=int(qsa_cfg.prefix_cache_nvme_gb * (1 << 30)),
+            cache_dir=rank_dir,
+            verify_crc=qsa_cfg.prefix_cache_verify_crc,
+            fsync=qsa_cfg.prefix_cache_fsync,
+        )
+
+    def set_forward_stream(self, stream: Any) -> None:
+        self.forward_stream = stream
+
+    set_decode_producer_stream = set_forward_stream
+
+    def move_ready_reqs(self) -> None:
+        return
+
+    def release_request(self, req: Any) -> None:
+        return
+
+    def flush(self) -> None:
+        self.cache.flush()
+
+    def close(self) -> None:
+        self.cache.close()
+
+    def _sync_forward(self) -> None:
+        if self.device.type == "cuda":
+            if self.forward_stream is not None:
+                self.forward_stream.synchronize()
+            else:
+                torch.cuda.current_stream(self.device).synchronize()
+
+    @staticmethod
+    def _req_is_cacheable(req: Any) -> bool:
+        mm = getattr(req, "multimodal_inputs", None)
+        if mm is not None:
+            fn = getattr(mm, "contains_mm_input", None)
+            if not (callable(fn) and not fn()):
+                return False
+        if getattr(req, "input_embeds", None) is not None:
+            return False
+        if getattr(req, "positional_embed_overrides", None) is not None:
+            return False
+        if getattr(req, "lora_path", None) or getattr(req, "lora_id", None):
+            return False
+        if getattr(req, "cache_salt", None):
+            return False
+        return True
+
+    def _save_req_prefix(self, req: Any, *, num_tokens: int, allow_nvme: bool) -> bool:
+        if self.cache_mode == "off" or num_tokens < self.min_tokens:
+            return False
+        # Upstream SGLang QSA extend assumes group- and page-aligned prefixes
+        # (`prefix_len % page_size == 0`, implying `prefix_len % compress_ratio == 0`);
+        # unaligned prefix_len produces negative `compress_member_rows` in qsa_indexer.py.
+        if num_tokens % self.full_pool.page_size != 0:
+            return False
+        if not self._req_is_cacheable(req):
+            return False
+        kv = getattr(req, "kv", None)
+        row = getattr(kv, "req_pool_idx", getattr(req, "req_pool_idx", None))
+        if row is None or int(row) <= 0:
+            return False
+        row = int(row)
+        full_ids = getattr(req, "origin_input_ids", None)
+        if full_ids is None or len(full_ids) < num_tokens:
+            return False
+        token_ids = [int(x) for x in full_ids[:num_tokens]]
+        extra_key = getattr(req, "extra_key", None)
+
+        try:
+            # Wait for forward stream before reading host KV pages, GPU compressed K, and Mamba state
+            self._sync_forward()
+
+            ps = self.full_pool.page_size
+            cr = self.full_pool.compress_ratio
+            n_pages = (num_tokens + ps - 1) // ps
+            row_locs = self.req_to_token[row, :num_tokens]
+            page_locs = row_locs[0::ps].detach().cpu().tolist()
+            if len(page_locs) != n_pages or any(int(s) <= 0 for s in page_locs):
+                return False
+            page_ids = [int(s) // ps for s in page_locs]
+
+            tensors: dict[str, torch.Tensor] = {}
+            tensors["host_pages"] = self.full_pool.snapshot_host_pages(page_ids)
+
+            # Snapshot GPU compressed QSA indexer K for all completed compress_ratio groups
+            n_comp = num_tokens // cr
+            if n_comp > 0:
+                comp_slots = (row_locs[0 : n_comp * cr : cr] // cr).to(torch.long)
+                comp_layers = [
+                    buf[comp_slots].detach().cpu().contiguous()
+                    for buf in self.qsa_kv_pool.qsa_compressed_k_buffer_pool
+                ]
+                if comp_layers:
+                    tensors["qsa_compressed_k"] = torch.stack(comp_layers, dim=0)
+
+            # Snapshot pending QSA ring if num_tokens is not a multiple of compress_ratio
+            rem = num_tokens % cr
+            if rem > 0:
+                ring_size = int(getattr(self.qsa_kv_pool, "qsa_ring_size", cr))
+                base_pos = n_comp * cr
+                ring_slots = torch.tensor(
+                    [row * ring_size + ((base_pos + j) % ring_size) for j in range(rem)],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                pend_layers = [
+                    buf[ring_slots].detach().cpu().contiguous()
+                    for buf in self.qsa_kv_pool.qsa_key_state_buffer_pool
+                ]
+                if pend_layers:
+                    tensors["qsa_pending_k"] = torch.stack(pend_layers, dim=0)
+                    tensors["qsa_pending_pos"] = (
+                        self.qsa_kv_pool.qsa_rope_position_buffer[ring_slots].detach().cpu().contiguous()
+                    )
+
+            # Snapshot full Mamba + PLE sibling state via SGLang's exact get_cpu_copy
+            mamba_schema: Any = None
+            mamba_pool = getattr(self.qsa_kv_pool, "mamba_pool", None)
+            mamba_idx = getattr(kv, "mamba_pool_idx", None) if kv is not None else None
+            if mamba_pool is not None and mamba_idx is not None:
+                idx_1 = mamba_idx.unsqueeze(0) if mamba_idx.ndim == 0 else mamba_idx.reshape(1)
+                mamba_cpu = mamba_pool.get_cpu_copy(idx_1)
+                mamba_schema = _flatten_nested_tensors(mamba_cpu, "mamba", tensors)
+
+            meta = {
+                "n_pages": n_pages,
+                "n_comp": n_comp,
+                "rem": rem,
+                "mamba_schema": mamba_schema,
+            }
+            key = self.cache.put(
+                token_ids,
+                meta=meta,
+                tensors=tensors,
+                allow_nvme=allow_nvme,
+                extra_key=extra_key,
+            )
+            if key is not None:
+                self.stats["saves"] += 1
+                return True
+            return False
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("QSA prefix save failed (num_tokens=%d): %s", num_tokens, exc)
+            return False
+
+    def on_prefill_chunk_done(self, req: Any, *, chunk_size: int = 8192) -> bool:
+        """Checkpoint intermediate chunked-prefill boundaries (`is_middle_chunk`).
+
+        Saves at the final middle chunk before prompt completion (RAM + async NVMe)
+        and at periodic 32K milestones (RAM only) to avoid quadratic memcpy on 128K+ prompts.
+        """
+        if self.cache_mode == "off":
+            return False
+        end_pos = getattr(req, "extend_end", None)
+        full_ids = getattr(req, "origin_input_ids", None)
+        if end_pos is None or full_ids is None:
+            return False
+        end_pos = int(end_pos)
+        if end_pos <= 0 or end_pos >= len(full_ids):
+            return False
+        eff_chunk = max(int(chunk_size), self.full_pool.page_size)
+        remaining = len(full_ids) - end_pos
+        is_final_middle = remaining <= eff_chunk
+        if self.cache_mode == "nvme" and not is_final_middle:
+            return False
+        if not is_final_middle:
+            # Periodic RAM checkpoint every 32K tokens (or at the first chunk >= min_tokens)
+            stride = max(32768, eff_chunk)
+            prev_pos = max(0, end_pos - eff_chunk)
+            crossed_milestone = (end_pos // stride) > (prev_pos // stride)
+            if not crossed_milestone:
+                return False
+        return self._save_req_prefix(req, num_tokens=end_pos, allow_nvme=is_final_middle)
+
+    def admit_request_into_staging(self, req: Any) -> bool:
+        """Called on prefill completion: save exact full-prompt checkpoint for multi-turn reuse."""
+        if self.cache_mode == "off":
+            return False
+        full_ids = getattr(req, "origin_input_ids", None)
+        if full_ids is None or len(full_ids) < self.min_tokens:
+            return False
+        return self._save_req_prefix(req, num_tokens=len(full_ids), allow_nvme=True)
+
+    def match_prefix(
+        self,
+        token_ids: Sequence[int],
+        *,
+        leave_last_token: bool = True,
+        extra_key: str | None = None,
+        max_prefix_len: int | None = None,
+    ) -> tuple[int, str] | None:
+        hit = self.cache.match_prefix(
+            token_ids,
+            leave_last_token=leave_last_token,
+            extra_key=extra_key,
+            max_prefix_len=max_prefix_len,
+        )
+        if hit is not None and hit[0] % self.full_pool.page_size != 0:
+            return None
+        return hit
+
+    def try_restore_prefix(
+        self,
+        token_ids: Sequence[int],
+        row: int,
+        *,
+        mamba_pool_idx: torch.Tensor | None = None,
+        leave_last_token: bool = True,
+        extra_key: str | None = None,
+        max_prefix_len: int | None = None,
+        prematched: tuple[int, str] | None = None,
+    ) -> tuple[int, torch.Tensor | None]:
+        """Restore longest cached QSA + Mamba/PLE prefix into `row` and `mamba_pool_idx`."""
+        hit = (
+            prematched
+            if prematched is not None
+            else self.cache.match_prefix(
+                token_ids,
+                leave_last_token=leave_last_token,
+                extra_key=extra_key,
+                max_prefix_len=max_prefix_len,
+            )
+        )
+        if hit is None:
+            self.stats["misses"] += 1
+            return 0, None
+        matched_len, key = hit
+        if matched_len % self.full_pool.page_size != 0:
+            self.stats["misses"] += 1
+            return 0, None
+        entry = self.cache.get(key)
+        if entry is None:
+            self.stats["misses"] += 1
+            return 0, None
+
+        # Order behind any in-flight forward/decode batch before reusing recycled pages/rows
+        self._sync_forward()
+
+        ps = self.full_pool.page_size
+        cr = self.full_pool.compress_ratio
+        n_pages = (matched_len + ps - 1) // ps
+        alloc_locs = self.allocator.alloc(n_pages * ps)
+        if alloc_locs is None:
+            self.stats["misses"] += 1
+            return 0, None
+
+        try:
+            locs = alloc_locs[:matched_len]
+            page_ids = [int(s) // ps for s in alloc_locs[0::ps].detach().cpu().tolist()]
+            if len(page_ids) != n_pages:
+                raise RuntimeError("Allocated page count mismatch during QSA prefix restore")
+
+            # 1. Restore full KV directly into pinned host slabs (zero GPU H2D)
+            self.full_pool.restore_host_pages(page_ids, entry.tensors["host_pages"])
+
+            # 2. Write req_to_token row
+            self.req_to_token[row, :matched_len] = locs.to(self.req_to_token.dtype)
+
+            # 3. Restore GPU compressed QSA indexer K
+            n_comp = matched_len // cr
+            if n_comp > 0 and "qsa_compressed_k" in entry.tensors:
+                comp_k = entry.tensors["qsa_compressed_k"]
+                comp_slots = (locs[0 : n_comp * cr : cr] // cr).to(torch.long)
+                for l_idx, buf in enumerate(self.qsa_kv_pool.qsa_compressed_k_buffer_pool):
+                    buf[comp_slots] = comp_k[l_idx].to(buf.device, non_blocking=True)
+
+            # 4. Restore pending QSA ring if non-multiple of compress_ratio
+            rem = matched_len % cr
+            if rem > 0 and "qsa_pending_k" in entry.tensors:
+                ring_size = int(getattr(self.qsa_kv_pool, "qsa_ring_size", cr))
+                base_pos = n_comp * cr
+                ring_slots = torch.tensor(
+                    [row * ring_size + ((base_pos + j) % ring_size) for j in range(rem)],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                pend_k = entry.tensors["qsa_pending_k"]
+                pend_pos = entry.tensors["qsa_pending_pos"]
+                for l_idx, buf in enumerate(self.qsa_kv_pool.qsa_key_state_buffer_pool):
+                    buf[ring_slots] = pend_k[l_idx].to(buf.device, non_blocking=True)
+                self.qsa_kv_pool.qsa_rope_position_buffer[ring_slots] = pend_pos.to(
+                    self.qsa_kv_pool.qsa_rope_position_buffer.device, non_blocking=True
+                )
+
+            # 5. Restore full Mamba + PLE sibling state
+            mamba_schema = entry.meta.get("mamba_schema")
+            mamba_pool = getattr(self.qsa_kv_pool, "mamba_pool", None)
+            if mamba_pool is not None and mamba_schema is not None:
+                if mamba_pool_idx is None:
+                    raise RuntimeError("QSA prefix restore requires mamba_pool_idx on hybrid Mamba models")
+                idx_1 = (
+                    mamba_pool_idx.unsqueeze(0)
+                    if mamba_pool_idx.ndim == 0
+                    else mamba_pool_idx.reshape(1)
+                )
+                mamba_cpu = _unflatten_nested_tensors(mamba_schema, entry.tensors)
+                mamba_pool.load_cpu_copy(mamba_cpu, idx_1)
+
+            # 6. Clear CLOCK table for this row and sync H2D copies before forward runs
+            self.full_pool.reset_request_rows([row])
+            if self.device.type == "cuda":
+                torch.cuda.current_stream(self.device).synchronize()
+        except Exception as exc:
+            logger.warning("QSA prefix restore failed for key=%s: %s; falling back to prefill", key, exc)
+            self.allocator.free(alloc_locs)
+            self.stats["misses"] += 1
+            return 0, None
+
+        self.stats["hits"] += 1
+        self.stats["tokens_restored"] += matched_len
+        return matched_len, locs
+

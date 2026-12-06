@@ -144,19 +144,34 @@ def validate_oasiskv(server_args: ServerArgs) -> None:
             raise ValueError(
                 "--enable-oasiskv with QSA does not support context parallelism (DCP/CP)."
             )
-        _spec_alg = cfg.speculative_algorithm
-        if _spec_alg is not None and str(_spec_alg).upper() != "NONE":
-            raise ValueError(
-                "--enable-oasiskv with QSA does not support speculative/MTP decoding yet; "
-                "omit --speculative-algorithm."
-            )
         from sglang.srt.mem_cache.oasiskv_qsa import parse_qsa_oasiskv_config
 
-        parse_qsa_oasiskv_config(
+        _qsa_cfg = parse_qsa_oasiskv_config(
             cfg.oasiskv_config,
             compress_ratio=_qsa_prof.compress_ratio,
             indexer_budget=_qsa_prof.budget,
         )
+        if _qsa_cfg.cache_mode != "off" and (
+            int(getattr(cfg, "tp_size", 1) or 1) > 1
+            or int(getattr(cfg, "pp_size", 1) or 1) > 1
+        ):
+            raise ValueError(
+                "--enable-oasiskv with QSA prefix caching (cache_mode="
+                f"{_qsa_cfg.cache_mode!r}) currently requires tp_size=1 and pp_size=1 "
+                "(multi-rank hit-length consensus is not yet implemented)."
+            )
+        _spec_alg = cfg.speculative_algorithm
+        if _spec_alg is not None and str(_spec_alg).upper() != "NONE":
+            _alg_up = str(_spec_alg).upper()
+            if _alg_up not in ("NEXTN", "EAGLE"):
+                raise ValueError(
+                    f"--enable-oasiskv with QSA supports NEXTN/EAGLE MTP speculative decoding only, got {_spec_alg!r}."
+                )
+            if _qsa_cfg.cache_mode != "off":
+                raise ValueError(
+                    "--enable-oasiskv with QSA does not yet combine speculative/MTP decoding with "
+                    f"cache_mode={_qsa_cfg.cache_mode!r}; disable one of them."
+                )
     elif backends != {"oasiskv"}:
         raise ValueError(
             f"--enable-oasiskv requires --attention-backend oasiskv, got {sorted(backends)}."
@@ -259,9 +274,7 @@ edit("layers/attention/attention_registry.py",
 '''            if is_qwen_qsa(runner.model_config.hf_config):
                 from sglang.srt.runtime_context import get_memory
 
-                if get_memory().enable_oasiskv and not getattr(
-                    runner, "is_draft_worker", False
-                ):
+                if get_memory().enable_oasiskv:
                     from sglang.srt.mem_cache.oasiskv_qsa import (
                         OasisQSAAttnBackend,
                     )
@@ -292,10 +305,10 @@ edit("model_executor/pool_configurator.py",
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
-        if _qsa_cell > 0 and get_memory().enable_oasiskv and not kvc.is_draft_worker:
-            # OasisKV QSA offloads full K/V to pinned host pages; only the compressed
-            # QSA indexer keys scale per token in GPU HBM (fixed CLOCK slabs are charged
-            # separately in KVCacheConfigurator._oasiskv_qsa_gpu_fixed_bytes).
+        if _qsa_cell > 0 and get_memory().enable_oasiskv:
+            # OasisKV QSA offloads full K/V to pinned host pages (both target & MTP draft);
+            # only the compressed QSA indexer keys scale per token in GPU HBM (fixed CLOCK slabs
+            # are charged separately in KVCacheConfigurator._oasiskv_qsa_gpu_fixed_bytes).
             return _qsa_cell
         cell_size += _qsa_cell
         return cell_size
@@ -430,7 +443,7 @@ edit("mem_cache/kv_cache_configurator.py",
             **extra_args,
         )
 ''',
-'''        if get_memory().enable_oasiskv and not self.is_draft_worker:
+'''        if get_memory().enable_oasiskv and (not self.is_draft_worker or qsa_profile is not None):
             if self.use_mla_backend or self.kv_shard_rank is not None:
                 raise ValueError(
                     "--enable-oasiskv hybrid linear support does not support MLA or KV-sharding."
@@ -458,7 +471,7 @@ edit("mem_cache/kv_cache_configurator.py",
                     enable_memory_saver=get_exec().features.enable_memory_saver,
                 )
                 full_pool_class = lambda **_kw: _qsa_full_pool
-            else:
+            elif not self.is_draft_worker:
                 from sglang.srt.mem_cache.oasiskv_draft_ring import (
                     strip_draft_ring_config,
                 )
@@ -504,7 +517,6 @@ edit("mem_cache/kv_cache_configurator.py",
                 and quant_method is None
                 and not (
                     get_memory().enable_oasiskv
-                    and not self.is_draft_worker
                     and qsa_profile is not None
                 )
             ),
@@ -577,6 +589,23 @@ edit("mem_cache/kv_cache_configurator.py",
             kv_dtype=self.kv_cache_dtype,
             qsa_cfg=qsa_cfg,
         )
+        if not self.spec_algorithm.is_none():
+            _draft_qsa_layers = int(
+                getattr(self.spec_aux_config, "eagle_draft_num_layers", None)
+                or getattr(self.spec_aux_config, "draft_kv_num_layers", None)
+                or 1
+            )
+            fixed_bytes += estimate_qsa_gpu_fixed_bytes(
+                num_rows=num_rows,
+                max_context_len=max_ctx,
+                num_qsa_layers=_draft_qsa_layers,
+                num_kv_heads=self.model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                ),
+                head_dim=self.model_config.head_dim,
+                kv_dtype=self.kv_cache_dtype,
+                qsa_cfg=qsa_cfg,
+            )
         logger.info(
             "OasisKV QSA fixed GPU reservation: rows=%d W=%d tok layers=%d -> %.2f GiB",
             num_rows,
@@ -804,6 +833,12 @@ edit("mem_cache/kv_cache_configurator.py",
                     if self.mambaish_config is not None
                     else self.layer_info.num_effective_layers
                 )
+                if not self.spec_algorithm.is_none():
+                    _n_layers += int(
+                        getattr(self.spec_aux_config, "eagle_draft_num_layers", None)
+                        or getattr(self.spec_aux_config, "draft_kv_num_layers", None)
+                        or 1
+                    )
                 _, _, _, _, _pbytes = compute_qsa_host_page_layout(
                     page_size=_page,
                     num_kv_heads=self.model_config.get_num_kv_heads(
@@ -1192,8 +1227,8 @@ edit("model_executor/model_runner.py",
 '''    if not is_draft_worker:
         return None
     resolved = draft_attention_backend or get_spec().speculative_draft_attention_backend
-    if resolved is None and get_memory().enable_oasiskv:
-        # Draft workers use a standard dense MHA KV pool, never the OasisKV target backend.
+    if resolved is None and get_memory().enable_oasiskv and get_exec().kernel.attention_backend == "oasiskv":
+        # Non-QSA OasisKV draft workers use a standard dense MHA KV pool, never the OasisKV target backend.
         return "flashinfer"
     return resolved
 ''')
@@ -1237,8 +1272,31 @@ edit("model_executor/model_runner.py",
             "is_oasiskv_qsa",
             False,
         ):
-            # Native QSA offload is self-contained inside OasisQSAAttnBackend +
-            # OasisQSAPagedAllocator; no staging coordinator needed.
+            from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+            from sglang.srt.mem_cache.oasiskv_qsa import (
+                OasisQSAPrefixCoordinator,
+                parse_qsa_oasiskv_config,
+            )
+
+            _qsa_prof = parse_qsa_profile(self.model_config.hf_config)
+            _qsa_cfg = parse_qsa_oasiskv_config(
+                get_memory().oasiskv_config,
+                compress_ratio=_qsa_prof.compress_ratio if _qsa_prof is not None else 4,
+                indexer_budget=_qsa_prof.budget if _qsa_prof is not None else 2048,
+            )
+            if _qsa_cfg.cache_mode != "off":
+                _par = get_parallel()
+                self.oasiskv_coordinator = OasisQSAPrefixCoordinator(
+                    qsa_kv_pool=self.token_to_kv_pool,
+                    allocator=self.token_to_kv_pool_allocator,
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    qsa_cfg=_qsa_cfg,
+                    model_id=str(getattr(self.model_config, "model_path", "") or ""),
+                    tp_rank=int(getattr(_par, "tp_rank", 0) or 0),
+                    tp_size=int(getattr(_par, "tp_size", 1) or 1),
+                    pp_rank=int(getattr(_par, "pp_rank", 0) or 0),
+                    pp_size=int(getattr(_par, "pp_size", 1) or 1),
+                )
             return
         oasis_pool = (
             self.token_to_kv_pool.full_kv_pool
@@ -1288,7 +1346,11 @@ edit("model_executor/model_runner.py",
     def logical_max_total_num_tokens(self):
         """Request-token capacity in logical tokens, not per-rank DCP rows."""
         if getattr(self, "oasiskv_coordinator", None) is not None:
-            return self.token_to_kv_pool_allocator.size_full
+            return getattr(
+                self.token_to_kv_pool_allocator,
+                "size_full",
+                self.token_to_kv_pool_allocator.size,
+            )
 ''')
 edit("model_executor/model_runner.py",
 '''        if self.enable_hisparse:
@@ -2084,10 +2146,11 @@ edit("managers/schedule_batch.py",
 ''',
 '''        # Init tensors
         reqs = self.reqs
+        _oasis_is_qsa = bool(getattr(self.oasiskv_coordinator, "is_oasiskv_qsa", False))
         if (
             self.oasiskv_coordinator is not None
             and getattr(self.oasiskv_coordinator, "cache_mode", "off") != "off"
-            and getattr(self.token_to_kv_pool_allocator, "state", None) is None
+            and (_oasis_is_qsa or getattr(self.token_to_kv_pool_allocator, "state", None) is None)
             and not getattr(self.token_to_kv_pool_allocator, "swa_req_ring", False)
         ):
             from sglang.srt.mem_cache.allocation import alloc_req_slots, kv_storage_of
@@ -2118,10 +2181,33 @@ edit("managers/schedule_batch.py",
                         if len(_r.full_untruncated_fill_ids) > 0
                         else _r.get_fill_ids()
                     )
-                    _hit = self.oasiskv_coordinator.match_prefix(
-                        _full_fill, leave_last_token=True
-                    )
-                    if _hit is not None and 0 < _hit[0] < len(_full_fill):
+                    _extra_key = getattr(_r, "extra_key", None)
+                    _max_pref = len(_full_fill) - 1
+                    if getattr(_r, "return_logprob", False):
+                        _lp_start = getattr(_r, "logprob_start_len", None)
+                        if _lp_start is not None:
+                            _max_pref = min(_max_pref, int(_lp_start))
+                        else:
+                            _max_pref = 0
+                    if _max_pref <= 0:
+                        _hit = None
+                    elif _oasis_is_qsa:
+                        _hit = self.oasiskv_coordinator.match_prefix(
+                            _full_fill,
+                            leave_last_token=True,
+                            extra_key=_extra_key,
+                            max_prefix_len=_max_pref,
+                        )
+                    else:
+                        if _extra_key:
+                            _hit = None
+                        else:
+                            _hit = self.oasiskv_coordinator.match_prefix(
+                                _full_fill, leave_last_token=True
+                            )
+                            if _hit is not None and _hit[0] > _max_pref:
+                                _hit = None
+                    if _hit is not None and 0 < _hit[0] <= _max_pref:
                         _row = alloc_req_slots(
                             _oasis_storage,
                             getattr(self.token_to_kv_pool_allocator, "state", None),
@@ -2130,15 +2216,30 @@ edit("managers/schedule_batch.py",
                         )[0]
                         _matched = 0
                         try:
-                            _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
-                                _full_fill, _row, leave_last_token=True
-                            )
+                            if _oasis_is_qsa:
+                                _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
+                                    _full_fill,
+                                    _row,
+                                    mamba_pool_idx=_r.kv.mamba_pool_idx,
+                                    leave_last_token=True,
+                                    extra_key=_extra_key,
+                                    max_prefix_len=_max_pref,
+                                    prematched=_hit,
+                                )
+                            else:
+                                _matched, _ = self.oasiskv_coordinator.try_restore_prefix(
+                                    _full_fill, _row, leave_last_token=True
+                                )
                         finally:
                             if _matched <= 0 and _r.kv.holds_kv:
                                 _oasis_storage.release_row(_r)
                         if _matched > 0:
                             _r.prefix_len = _matched
                             _r.kv.kv_allocated_len = _matched
+                            if _oasis_is_qsa:
+                                # Prevent SGLang's deferred Mamba clear from wiping restored state
+                                _r.kv.mamba_needs_clear = False
+                                _r.kv.mamba_cow_src_index = None
                             if _r.extend_end is not None and _r.extend_end <= _matched:
                                 _chunk_cap = max(1, _r.extend_end)
                                 _r.extend_end = min(len(_full_fill), _matched + _chunk_cap)
@@ -2287,6 +2388,107 @@ if _model_hook_path.exists():
 ''',
 '''            accepted_backends = ["fa3", "triton", "trtllm_mha", "oasiskv"]
             attention_backend = resolved_view(server_args).attention_backend
+''')
+
+# ---- 17. Native QSA Phase-2: MTP NEXTN draft pool/backend wiring + QSA prefix cache hooks
+edit("mem_cache/kv_cache_configurator.py",
+'''        # Initialize token_to_kv_pool_allocator
+        need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
+        if token_to_kv_pool_allocator is None:
+''',
+'''        # Initialize token_to_kv_pool_allocator
+        need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
+        if (
+            token_to_kv_pool_allocator is not None
+            and getattr(token_to_kv_pool_allocator, "is_oasiskv_qsa", False)
+            and getattr(
+                getattr(token_to_kv_pool, "full_kv_pool", None),
+                "is_oasiskv_qsa",
+                False,
+            )
+        ):
+            token_to_kv_pool_allocator.register_draft_pool(
+                token_to_kv_pool.full_kv_pool
+            )
+        if token_to_kv_pool_allocator is None:
+''')
+
+edit("speculative/draft_utils.py",
+'''        # The draft is full-attention only: give it a QSA backend of its own
+        # instead of the hybrid wrapper whose linear side has no draft layers.
+        backend = QwenSparseAttnBackend(self.draft_model_runner)
+''',
+'''        # The draft is full-attention only: give it a QSA backend of its own
+        # instead of the hybrid wrapper whose linear side has no draft layers.
+        if getattr(
+            getattr(self.draft_model_runner.token_to_kv_pool, "full_kv_pool", None),
+            "is_oasiskv_qsa",
+            False,
+        ):
+            from sglang.srt.mem_cache.oasiskv_qsa import OasisQSAAttnBackend
+
+            backend = OasisQSAAttnBackend(self.draft_model_runner)
+        else:
+            backend = QwenSparseAttnBackend(self.draft_model_runner)
+''')
+
+edit("layers/attention/qwen_sparse_attn_backend.py",
+'''        self.attn_backends = [
+            QwenSparseAttnBackend(model_runner)
+            for _ in range(speculative_num_steps - 1)
+        ]
+''',
+'''        _qsa_backend_cls = QwenSparseAttnBackend
+        if getattr(
+            getattr(model_runner.token_to_kv_pool, "full_kv_pool", None),
+            "is_oasiskv_qsa",
+            False,
+        ):
+            from sglang.srt.mem_cache.oasiskv_qsa import OasisQSAAttnBackend
+
+            _qsa_backend_cls = OasisQSAAttnBackend
+        self.attn_backends = [
+            _qsa_backend_cls(model_runner)
+            for _ in range(speculative_num_steps - 1)
+        ]
+''')
+
+edit("managers/scheduler.py",
+'''        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get():
+            if self.require_mlp_sync:
+''',
+'''        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get() or (
+            self.oasiskv_coordinator is not None
+            and getattr(self.oasiskv_coordinator, "is_oasiskv_qsa", False)
+            and getattr(self.oasiskv_coordinator, "cache_mode", "off") != "off"
+        ):
+            if self.require_mlp_sync:
+''')
+
+edit("managers/scheduler_components/batch_result_processor.py",
+'''                    skip_stream_req = req
+
+                    # Incrementally update input logprobs.
+''',
+'''                    skip_stream_req = req
+                    if (
+                        self.oasiskv_coordinator is not None
+                        and getattr(self.oasiskv_coordinator, "is_oasiskv_qsa", False)
+                        and getattr(self.oasiskv_coordinator, "cache_mode", "off") != "off"
+                    ):
+                        from sglang.srt.runtime_context import (
+                            get_schedule as _get_sched,
+                        )
+
+                        kv_ops.append(
+                            partial(
+                                self.oasiskv_coordinator.on_prefill_chunk_done,
+                                req,
+                                chunk_size=int(_get_sched().chunked_prefill_size or 8192),
+                            )
+                        )
+
+                    # Incrementally update input logprobs.
 ''')
 
 print("wiring applied")

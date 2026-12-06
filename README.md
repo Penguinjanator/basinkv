@@ -182,7 +182,7 @@ Full matrix with per-checkpoint evidence: [`docs/SUPPORTED_MODELS.md`](docs/SUPP
 | **SWA + full-attention hybrids** (`D <= 512`) | Gemma 4 31B / 26B-A4B (`D = 512`), Gemma 2/3 (`logit_cap`), gpt-oss 20B/120B (`sinks`) | Live-verified | Live-verified (incl. `OKVP1` `ram`/`nvme`/`mixed` on paged `SWAKVPool`) | Live-verified (`SupportsHMA`, `v0.34.0`) |
 | **Shared-KV tail layers** (`num_kv_shared_layers > 0`) | Gemma 4 E4B / E2B, Gemma 3n | Live-verified on E4B | Live-verified on E4B | Architecturally supported (`SupportsHMA`) |
 | **Looped ShortConv + SWA + relative bias** | Inkling 2 Mini (`D = 128`, `rel_extent = 1024`) | Live-verified | Wired and kernel-tested (`cache_mode = "off"`) | Planned |
-| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp` / `qwen4_moe`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Live-verified (H100 `lmsysorg/sglang:qwen4`; wired for `v1.0.0` + `qwen4` PR `#55182`) | Planned |
+| **Indexed sparse-attention hybrids (QSA)** | **`Qwen4-35B-A3B`** (`qwen4exp` / `qwen4_moe`, 30 GDN + 10 QSA) | Live-verified (CUDA + AMD MI300X ROCm; Metal QSA emulator-verified; `OKQ1` RAM/NVMe cache + `mtmd`) | Live-verified (H100 `lmsysorg/sglang:qwen4`; wired for `v1.0.0` + `qwen4` PR `#55182`; `NEXTN` MTP + `OKQ2` RAM/NVMe cache) | Planned |
 | **Multi-head latent attention (MLA)** | DeepSeek-V3/R1, GLM-5, Kimi K2 | Rejected at init | Rejected at init | Rejected at init |
 
 ---
@@ -211,7 +211,8 @@ Every number below comes from [`docs/summaries/benchmark-track-a-oasiskv.md`](do
 
 | Workload | Hardware | Stock baseline | **BasinKV** | Quality check |
 |---|---|---|---|---|
-| `Qwen4-35B-A3B-FP8` (Native QSA), `B = 12 x 128K` (1.46M tok) / `B = 16 x 64K` (972K tok) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | 537K KV cap (3 waves @ 12x128K: 515.1 tok/s pure decode; 2 waves @ 16x64K: 842.5 tok/s), 73.24 GiB VRAM | **2.10M KV cap (3.91x)**, **759.9 tok/s (1.48x)** pure decode @ 12x128K & **908.3 tok/s (1.08x)** @ 16x64K (1 wave), **65.19 GiB (-8.05 GiB)** | **30/30** exact passkeys; 11/11 CUDA/CUDAGraph tests |
+| `Qwen4-35B-A3B-FP8` (Native QSA), `B = 12 x 128K` / `B = 16 x 64K` / `B = 32 x 64K` (1.94M tok) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | 537K KV cap (3 waves @ 12x128K: 515.1 tok/s pure decode; 2 waves @ 16x64K: 842.5 tok/s), 73.24 GiB VRAM | **2.10M-4.20M KV cap (3.91x-7.81x)**, **759.9 tok/s (1.48x)** @ 12x128K, **908.3 tok/s (1.08x)** @ 16x64K, **982.6 tok/s** post-prefill @ `B = 32 x 64K` (1 wave, 67.75 GiB; 65.19 GiB @ B=16) | **62/62** exact passkeys; 13/13 CUDA/CUDAGraph/MTP/OKQ2 tests |
+| `Qwen4-35B-A3B-FP8` (Native QSA + `NEXTN` MTP `3/1/4` & `OKQ2` Prefix Cache) | 1x H100-80GB (`lmsysorg/sglang:qwen4`) | MTP: 149.5K KV cap (8 waves of 2 @ 16x64K), 72.91 GiB; Prefix: 3.352 s cold 58.6K TTFT | MTP: **2.10M KV cap (14.04x)**, 198.3 tok/s 64K (2.844 acc), 1-wave `B = 16 x 64K` (750.7 tok/s, 72.56 GiB); `OKQ2`: **0.181 s RAM (18.5x)**, **0.192 s multi-turn (17.5x)**, **0.611 s NVMe restart (5.49x)** | **25/25** exact passkeys (18/18 MTP + 7/7 `OKQ2` incl. 4x64K batch) |
 | `Qwen3.8-27B` BF16, `B = 16 x 64K` (1.02M tok) | 1x A100-80GB | OOM w/ MTP (~97 no-MTP cap) | **581.4 tok/s** w/ native MTP, `18.13 GB` free | **16/16** unique passkeys |
 | `Qwen3.8-27B-FP8`, `B = 16 x 64K` (1.02M tok) | 1x H100-80GB | 358.0 tok/s FP8 KV (`264.8 s`) / 33.9 BF16 KV | **470.4 tok/s (1.31x)**, `130.3 s` wall (**2.03x** vs FP8 KV) | **16/16** passkeys; 5/5 64K RULER |
 | Cold block-sparse prefill @ 240K | 1x H100-80GB | 43.88 s dense streaming TTFT | **33.38 s (-10.50 s)** via fused Triton + UVA gather (`D = 64..512`) | **40/40** RULER fields (64K to 240K) |

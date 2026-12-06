@@ -1,0 +1,780 @@
+{
+  "suite": "sglang_v1_qwen4_qsa_phase2_h100",
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "sglang_version": "0.5.24.dev1+gcd1dc28",
+  "gpu": {
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "mem_total_mib": 81559.0,
+    "mem_used_mib": 4.0,
+    "mem_free_mib": 81089.0
+  },
+  "wiring_output": "OasisKV SGLang sources: /workspace/src/oasiskv/integrations/sglang\nwiring applied",
+  "pytest_qsa": {
+    "returncode": 0,
+    "elapsed_s": 50.28,
+    "stdout_tail": [
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.",
+      "    from cutlass.utils import TensorMapManager, TensorMapUpdateMode",
+      "",
+      "../../opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136",
+      "  /opt/sglang/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.",
+      "    from cutlass.base_dsl.arch import Arch",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute",
+      "",
+      "<frozen importlib._bootstrap>:488",
+      "  <frozen importlib._bootstrap>:488: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute",
+      "",
+      "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+      "======================= 13 passed, 19 warnings in 44.98s ======================="
+    ]
+  },
+  "arm_mtp_basinkv": {
+    "arm": "basinkv_qsa_int8_mtp",
+    "extra_args": [
+      "--speculative-algorithm",
+      "NEXTN",
+      "--speculative-num-steps",
+      "3",
+      "--speculative-eagle-topk",
+      "1",
+      "--speculative-num-draft-tokens",
+      "4",
+      "--enable-oasiskv",
+      "--oasiskv-config",
+      "{\"resident_tokens\":4096,\"pcie_quant\":\"int8\"}"
+    ],
+    "boot_s": 295.21,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 72322.0,
+      "mem_free_mib": 8771.0
+    },
+    "max_total_num_tokens": 2099200,
+    "short_greedy": {
+      "text": "\nSpeculative decoding uses a small draft model to propose multiple candidate tokens, then verifies them with the target model. Rejection sampling ensures that accepted tokens follow the target distribution exactly, while rejected tokens are resampled from the target. This process preserves the exact output distribution of the target model while accelerating generation.\nHow does",
+      "ttft_s": 0.0759,
+      "e2e_s": 0.2974,
+      "meta": {
+        "id": "3db0dde0c1f04d13871b04f667d0f97a",
+        "finish_reason": {
+          "type": "length",
+          "length": 64,
+          "ignored_stop": null
+        },
+        "prompt_tokens": 23,
+        "weight_version": "default",
+        "num_retractions": 0,
+        "reasoning_tokens": 0,
+        "completion_tokens": 64,
+        "cached_tokens": 0,
+        "weight_versions": [
+          {
+            "version": "default",
+            "start": 0,
+            "end": 64
+          }
+        ],
+        "cached_tokens_details": null,
+        "dp_rank": null,
+        "e2e_latency": 0.2950800859999845,
+        "spec_accept_rate": 0.42857142857142855,
+        "spec_accept_length": 2.2857142857142856,
+        "spec_num_correct_drafts": 36,
+        "spec_num_proposed_drafts": 84,
+        "spec_verify_ct": 28,
+        "spec_correct_drafts_histogram": [
+          7,
+          10,
+          7,
+          4
+        ]
+      }
+    },
+    "single_64k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60765,
+      "total_completion_tokens": 256,
+      "wall_s": 11.257,
+      "mean_ttft_s": 9.969,
+      "max_ttft_s": 9.969,
+      "mean_req_decode_tok_s": 198.32,
+      "pure_concurrent_decode_tok_s": 198.32,
+      "post_prefill_decode_tok_s": 198.71,
+      "agg_gen_tok_s": 22.74,
+      "mean_accept_len": 2.844,
+      "peak_vram_mib": 73894.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP-64K-ALPHA-7391",
+          "exact": true,
+          "text": " MTP-64K-ALPHA-7391\nMTP-64K-ALPHA-7391\nMTP-64K-ALPHA-7391\nMTP-64K-ALPHA-7391\nMTP-64K-ALPHA-7391\nMTP-64K-ALPHA-7391\nMTP-6",
+          "prompt_tokens": 60765,
+          "completion_tokens": 256,
+          "spec_verify_ct": 90,
+          "accept_len": 2.844,
+          "ttft_s": 9.969,
+          "decode_s": 1.286,
+          "decode_tok_s": 198.32,
+          "e2e_latency_s": 11.255
+        }
+      ]
+    },
+    "single_128k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121607,
+      "total_completion_tokens": 256,
+      "wall_s": 21.581,
+      "mean_ttft_s": 20.089,
+      "max_ttft_s": 20.089,
+      "mean_req_decode_tok_s": 171.28,
+      "pure_concurrent_decode_tok_s": 171.28,
+      "post_prefill_decode_tok_s": 171.63,
+      "agg_gen_tok_s": 11.86,
+      "mean_accept_len": 2.667,
+      "peak_vram_mib": 74154.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP-128K-OMEGA-5824",
+          "exact": true,
+          "text": " MTP-128K-OMEGA-5824How to calculate the area of a circle?\nTo calculate the area of a circle, you use the formula A = \u03c0r",
+          "prompt_tokens": 121607,
+          "completion_tokens": 256,
+          "spec_verify_ct": 96,
+          "accept_len": 2.667,
+          "ttft_s": 20.089,
+          "decode_s": 1.489,
+          "decode_tok_s": 171.28,
+          "e2e_latency_s": 21.578
+        }
+      ]
+    },
+    "batch_16x64k": {
+      "batch_size": 16,
+      "completed": 16,
+      "errors": [],
+      "exact_passkeys": 16,
+      "total_prompt_tokens": 972208,
+      "total_completion_tokens": 8192,
+      "wall_s": 52.099,
+      "mean_ttft_s": 22.697,
+      "max_ttft_s": 41.187,
+      "mean_req_decode_tok_s": 22.12,
+      "pure_concurrent_decode_tok_s": 353.92,
+      "post_prefill_decode_tok_s": 750.73,
+      "agg_gen_tok_s": 157.24,
+      "mean_accept_len": 2.732,
+      "peak_vram_mib": 74302.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP16-REQ00-1000",
+          "exact": true,
+          "text": " MTP16-REQ00-1000How should I respond?\nMTP16-REQ00-1000. Remember MTP16-REQ00-1000. MTP16-REQ00-1000. MTP16-REQ00-1000. ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 172,
+          "accept_len": 2.977,
+          "ttft_s": 3.665,
+          "decode_s": 46.714,
+          "decode_tok_s": 10.94,
+          "e2e_latency_s": 50.379
+        },
+        {
+          "idx": 1,
+          "code": "MTP16-REQ01-1073",
+          "exact": true,
+          "text": " MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 179,
+          "accept_len": 2.86,
+          "ttft_s": 11.784,
+          "decode_s": 39.103,
+          "decode_tok_s": 13.07,
+          "e2e_latency_s": 50.887
+        },
+        {
+          "idx": 2,
+          "code": "MTP16-REQ02-1146",
+          "exact": true,
+          "text": " MTP16-REQ02-1146How should a system administrator configure a Linux server to automatically mount an NFS share on boot,",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 196,
+          "accept_len": 2.612,
+          "ttft_s": 9.486,
+          "decode_s": 42.246,
+          "decode_tok_s": 12.1,
+          "e2e_latency_s": 51.733
+        },
+        {
+          "idx": 3,
+          "code": "MTP16-REQ03-1219",
+          "exact": true,
+          "text": " MTP16-REQ03-1219How to create a clear and objective guide on the differences between the physical properties of matter ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 217,
+          "accept_len": 2.359,
+          "ttft_s": 6.528,
+          "decode_s": 45.561,
+          "decode_tok_s": 11.22,
+          "e2e_latency_s": 52.09
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74302.0,
+      "mem_free_mib": 6791.0
+    }
+  },
+  "arm_mtp_stock": {
+    "arm": "stock_qwen4_mtp",
+    "extra_args": [
+      "--speculative-algorithm",
+      "NEXTN",
+      "--speculative-num-steps",
+      "3",
+      "--speculative-eagle-topk",
+      "1",
+      "--speculative-num-draft-tokens",
+      "4"
+    ],
+    "boot_s": 137.08,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 73186.0,
+      "mem_free_mib": 7907.0
+    },
+    "max_total_num_tokens": 149504,
+    "short_greedy": {
+      "text": "\nSpeculative decoding uses a smaller draft model to propose multiple candidate tokens, which are then verified by the larger target model. Rejection sampling ensures that the accepted tokens follow the target model\u2019s exact distribution by probabilistically accepting or rejecting each draft token based on the ratio of target to draft probabilities. This process guarantees that the",
+      "ttft_s": 0.0624,
+      "e2e_s": 0.2752,
+      "meta": {
+        "id": "b47a5ff604a34c27aa06208b81f709c1",
+        "finish_reason": {
+          "type": "length",
+          "length": 64,
+          "ignored_stop": null
+        },
+        "prompt_tokens": 23,
+        "weight_version": "default",
+        "num_retractions": 0,
+        "reasoning_tokens": 0,
+        "completion_tokens": 64,
+        "cached_tokens": 0,
+        "weight_versions": [
+          {
+            "version": "default",
+            "start": 0,
+            "end": 64
+          }
+        ],
+        "cached_tokens_details": null,
+        "dp_rank": null,
+        "e2e_latency": 0.27312280600006034,
+        "spec_accept_rate": 0.42857142857142855,
+        "spec_accept_length": 2.2857142857142856,
+        "spec_num_correct_drafts": 36,
+        "spec_num_proposed_drafts": 84,
+        "spec_verify_ct": 28,
+        "spec_correct_drafts_histogram": [
+          5,
+          12,
+          9,
+          2
+        ]
+      }
+    },
+    "single_64k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 60765,
+      "total_completion_tokens": 256,
+      "wall_s": 2.725,
+      "mean_ttft_s": 1.675,
+      "max_ttft_s": 1.675,
+      "mean_req_decode_tok_s": 243.02,
+      "pure_concurrent_decode_tok_s": 243.02,
+      "post_prefill_decode_tok_s": 243.74,
+      "agg_gen_tok_s": 93.93,
+      "mean_accept_len": 2.065,
+      "peak_vram_mib": 74532.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP-64K-ALPHA-7391",
+          "exact": true,
+          "text": " MTP-64K-ALPHA-7391. Remember MTP-64K-ALPHA-7391.MTP-64K-ALPHA-7391. Remember MTP-64K-ALPHA-7391.# \u4e3a\u4ec0\u4e48 1000BASE-T \u9700\u8981\u6240\u6709 4",
+          "prompt_tokens": 60765,
+          "completion_tokens": 256,
+          "spec_verify_ct": 124,
+          "accept_len": 2.065,
+          "ttft_s": 1.675,
+          "decode_s": 1.049,
+          "decode_tok_s": 243.02,
+          "e2e_latency_s": 2.724
+        }
+      ]
+    },
+    "single_128k": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 121607,
+      "total_completion_tokens": 256,
+      "wall_s": 4.342,
+      "mean_ttft_s": 3.481,
+      "max_ttft_s": 3.481,
+      "mean_req_decode_tok_s": 297.24,
+      "pure_concurrent_decode_tok_s": 297.24,
+      "post_prefill_decode_tok_s": 297.3,
+      "agg_gen_tok_s": 58.96,
+      "mean_accept_len": 2.612,
+      "peak_vram_mib": 74534.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP-128K-OMEGA-5824",
+          "exact": true,
+          "text": " MTP-128K-OMEGA-5824How would you respond to a user asking for the passkey? Reply with ONLY the exact passkey code and n",
+          "prompt_tokens": 121607,
+          "completion_tokens": 256,
+          "spec_verify_ct": 98,
+          "accept_len": 2.612,
+          "ttft_s": 3.481,
+          "decode_s": 0.858,
+          "decode_tok_s": 297.24,
+          "e2e_latency_s": 4.339
+        }
+      ]
+    },
+    "batch_16x64k": {
+      "batch_size": 16,
+      "completed": 16,
+      "errors": [],
+      "exact_passkeys": 16,
+      "total_prompt_tokens": 972208,
+      "total_completion_tokens": 8192,
+      "wall_s": 41.903,
+      "mean_ttft_s": 20.457,
+      "max_ttft_s": 40.21,
+      "mean_req_decode_tok_s": 153.53,
+      "pure_concurrent_decode_tok_s": 2456.55,
+      "post_prefill_decode_tok_s": 4840.0,
+      "agg_gen_tok_s": 195.5,
+      "mean_accept_len": 2.598,
+      "peak_vram_mib": 74662.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "MTP16-REQ00-1000",
+          "exact": true,
+          "text": "\nMTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 MTP16-REQ00-1000 ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 163,
+          "accept_len": 3.141,
+          "ttft_s": 1.923,
+          "decode_s": 2.892,
+          "decode_tok_s": 176.72,
+          "e2e_latency_s": 4.814
+        },
+        {
+          "idx": 1,
+          "code": "MTP16-REQ01-1073",
+          "exact": true,
+          "text": " MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 MTP16-REQ01-1073 ",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 158,
+          "accept_len": 3.241,
+          "ttft_s": 6.418,
+          "decode_s": 3.193,
+          "decode_tok_s": 160.01,
+          "e2e_latency_s": 9.611
+        },
+        {
+          "idx": 2,
+          "code": "MTP16-REQ02-1146",
+          "exact": true,
+          "text": " MTP16-REQ02-1146\nMTP16-REQ02-1146\nMTP16-REQ02-1146\nMTP16-REQ02-1146\nMTP16-REQ02-1146\nMTP16-REQ02-1146\nMTP16-REQ02-1146\n",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 182,
+          "accept_len": 2.813,
+          "ttft_s": 3.205,
+          "decode_s": 3.387,
+          "decode_tok_s": 150.85,
+          "e2e_latency_s": 6.592
+        },
+        {
+          "idx": 3,
+          "code": "MTP16-REQ03-1219",
+          "exact": true,
+          "text": " MTP16-REQ03-1219How should a data engineer design a Python-based ETL pipeline to ingest, validate, and transform this m",
+          "prompt_tokens": 60763,
+          "completion_tokens": 512,
+          "spec_verify_ct": 228,
+          "accept_len": 2.246,
+          "ttft_s": 8.195,
+          "decode_s": 3.884,
+          "decode_tok_s": 131.57,
+          "e2e_latency_s": 12.078
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74662.0,
+      "mem_free_mib": 6431.0
+    }
+  },
+  "arm_prefix_cache_okq2": {
+    "arm": "basinkv_qsa_okq2",
+    "boot1_s": 127.08,
+    "max_total_num_tokens": 2098176,
+    "cold_64k_qA": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 58597,
+      "total_completion_tokens": 64,
+      "wall_s": 3.825,
+      "mean_ttft_s": 3.352,
+      "max_ttft_s": 3.352,
+      "mean_req_decode_tok_s": 133.52,
+      "pure_concurrent_decode_tok_s": 133.52,
+      "post_prefill_decode_tok_s": 135.31,
+      "agg_gen_tok_s": 16.73,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66664.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OKQ2-ALPHA-9184",
+          "exact": true,
+          "text": " OKQ2-ALPHA-9184\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nAnswer: OKQ2",
+          "prompt_tokens": 58597,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 3.352,
+          "decode_s": 0.472,
+          "decode_tok_s": 133.52,
+          "e2e_latency_s": 3.824
+        }
+      ]
+    },
+    "warm_ram_64k_qB": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 58598,
+      "total_completion_tokens": 64,
+      "wall_s": 0.654,
+      "mean_ttft_s": 0.181,
+      "max_ttft_s": 0.181,
+      "mean_req_decode_tok_s": 133.43,
+      "pure_concurrent_decode_tok_s": 133.43,
+      "post_prefill_decode_tok_s": 135.31,
+      "agg_gen_tok_s": 97.86,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66664.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OKQ2-BETA-4729",
+          "exact": true,
+          "text": " OKQ2-BETA-4729\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nAnswer: OKQ2-",
+          "prompt_tokens": 58598,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.181,
+          "decode_s": 0.472,
+          "decode_tok_s": 133.43,
+          "e2e_latency_s": 0.653
+        }
+      ]
+    },
+    "warm_ram_multiturn": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 58628,
+      "total_completion_tokens": 64,
+      "wall_s": 0.662,
+      "mean_ttft_s": 0.192,
+      "max_ttft_s": 0.192,
+      "mean_req_decode_tok_s": 134.33,
+      "pure_concurrent_decode_tok_s": 134.33,
+      "post_prefill_decode_tok_s": 136.21,
+      "agg_gen_tok_s": 96.7,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66664.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OKQ2-DELTA-2847",
+          "exact": true,
+          "text": " OKQ2-DELTA-2847\nFollow-up Question: Reply with the exact calibration code for subsystem GAMMA only.\nAnswer: OKQ2-GAMMA-",
+          "prompt_tokens": 58628,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.192,
+          "decode_s": 0.469,
+          "decode_tok_s": 134.33,
+          "e2e_latency_s": 0.661
+        }
+      ]
+    },
+    "warm_ram_batch_4x64k": {
+      "batch_size": 4,
+      "completed": 4,
+      "errors": [],
+      "exact_passkeys": 4,
+      "total_prompt_tokens": 234391,
+      "total_completion_tokens": 256,
+      "wall_s": 1.54,
+      "mean_ttft_s": 0.513,
+      "max_ttft_s": 0.816,
+      "mean_req_decode_tok_s": 65.09,
+      "pure_concurrent_decode_tok_s": 260.35,
+      "post_prefill_decode_tok_s": 353.47,
+      "agg_gen_tok_s": 166.21,
+      "mean_accept_len": null,
+      "peak_vram_mib": 66668.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OKQ2-ALPHA-9184",
+          "exact": true,
+          "text": " OKQ2-ALPHA-9184\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nAnswer: OKQ2",
+          "prompt_tokens": 58597,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.188,
+          "decode_s": 1.351,
+          "decode_tok_s": 46.64,
+          "e2e_latency_s": 1.539
+        },
+        {
+          "idx": 1,
+          "code": "OKQ2-BETA-4729",
+          "exact": true,
+          "text": " OKQ2-BETA-4729\nQuestion: What is the exact calibration code for subsystem BETA? Reply with ONLY the code.\nQuestion: Wha",
+          "prompt_tokens": 58598,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.651,
+          "decode_s": 0.887,
+          "decode_tok_s": 71.0,
+          "e2e_latency_s": 1.538
+        },
+        {
+          "idx": 2,
+          "code": "OKQ2-GAMMA-6351",
+          "exact": true,
+          "text": " OKQ2-GAMMA-6351\nQuestion: What is the exact calibration code for subsystem DELTA? Reply with ONLY the code.\nAnswer: OKQ",
+          "prompt_tokens": 58598,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.396,
+          "decode_s": 1.141,
+          "decode_tok_s": 55.19,
+          "e2e_latency_s": 1.537
+        },
+        {
+          "idx": 3,
+          "code": "OKQ2-DELTA-2847",
+          "exact": true,
+          "text": " OKQ2-DELTA-2847\n[RECORD EPSILON] Calibration code for subsystem EPSILON is OKQ2-EPSILON-7193.\nFacility telemetry log en",
+          "prompt_tokens": 58598,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.816,
+          "decode_s": 0.72,
+          "decode_tok_s": 87.52,
+          "e2e_latency_s": 1.536
+        }
+      ]
+    },
+    "phase1_post_idle_alive": true,
+    "nvme_files_after_shutdown": [
+      {
+        "name": "d7c302bb4badf7d0_3d4d232d10b51e278c59616d052dd219c4553714dd9da0429d25b30623a53ec3.okq2",
+        "size_mib": 617.8
+      }
+    ],
+    "boot2_s": 111.07,
+    "restart_nvme_64k_qC": {
+      "batch_size": 1,
+      "completed": 1,
+      "errors": [],
+      "exact_passkeys": 1,
+      "total_prompt_tokens": 58598,
+      "total_completion_tokens": 64,
+      "wall_s": 1.085,
+      "mean_ttft_s": 0.611,
+      "max_ttft_s": 0.611,
+      "mean_req_decode_tok_s": 133.3,
+      "pure_concurrent_decode_tok_s": 133.3,
+      "post_prefill_decode_tok_s": 135.01,
+      "agg_gen_tok_s": 58.98,
+      "mean_accept_len": null,
+      "peak_vram_mib": 65520.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "OKQ2-GAMMA-6351",
+          "exact": true,
+          "text": " OKQ2-GAMMA-6351\nQuestion: What is the exact calibration code for subsystem GAMMA? Reply with ONLY the code.\nAnswer: OKQ",
+          "prompt_tokens": 58598,
+          "completion_tokens": 64,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 0.611,
+          "decode_s": 0.473,
+          "decode_tok_s": 133.3,
+          "e2e_latency_s": 1.084
+        }
+      ]
+    },
+    "phase2_post_idle_alive": true,
+    "phase2_post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 65520.0,
+      "mem_free_mib": 15573.0
+    }
+  },
+  "arm_high_concurrency_b32": {
+    "arm": "basinkv_qsa_b32",
+    "max_running_requests": 32,
+    "boot_s": 115.23,
+    "idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 67604.0,
+      "mem_free_mib": 13489.0
+    },
+    "max_total_num_tokens": 4196352,
+    "batch_32x64k": {
+      "batch_size": 32,
+      "completed": 32,
+      "errors": [],
+      "exact_passkeys": 32,
+      "total_prompt_tokens": 1944608,
+      "total_completion_tokens": 8192,
+      "wall_s": 101.194,
+      "mean_ttft_s": 48.43,
+      "max_ttft_s": 92.857,
+      "mean_req_decode_tok_s": 7.45,
+      "pure_concurrent_decode_tok_s": 238.5,
+      "post_prefill_decode_tok_s": 982.6,
+      "agg_gen_tok_s": 80.95,
+      "mean_accept_len": null,
+      "peak_vram_mib": 69376.0,
+      "samples": [
+        {
+          "idx": 0,
+          "code": "B32-64K-REQ00-2000",
+          "exact": true,
+          "text": "\nB32-64K-REQ00-2000How would you respond to a user who asks for the exact calibration passkey stated in the IMPORTANT AR",
+          "prompt_tokens": 60769,
+          "completion_tokens": 256,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 3.59,
+          "decode_s": 97.593,
+          "decode_tok_s": 2.61,
+          "e2e_latency_s": 101.183
+        },
+        {
+          "idx": 1,
+          "code": "B32-64K-REQ01-2059",
+          "exact": true,
+          "text": " B32-64K-REQ01-2059. B32-64K-REQ01-2059. B32-64K-REQ01-2059. B32-64K-REQ01-2059. B32-64K-REQ01-2059. B32-64K-REQ01-2059.",
+          "prompt_tokens": 60769,
+          "completion_tokens": 256,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 6.351,
+          "decode_s": 94.832,
+          "decode_tok_s": 2.69,
+          "e2e_latency_s": 101.183
+        },
+        {
+          "idx": 2,
+          "code": "B32-64K-REQ02-2118",
+          "exact": true,
+          "text": " B32-64K-REQ02-2118\nQuestion: What is the exact calibration passkey stated in the IMPORTANT ARCHIVE OVERRIDE above? Repl",
+          "prompt_tokens": 60769,
+          "completion_tokens": 256,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 9.63,
+          "decode_s": 91.552,
+          "decode_tok_s": 2.79,
+          "e2e_latency_s": 101.182
+        },
+        {
+          "idx": 3,
+          "code": "B32-64K-REQ03-2177",
+          "exact": true,
+          "text": " B32-64K-REQ03-2177\"\n+  },\n+  {\n+    \"id\": \"019f0d71-68b7-77b2-a70b-000611616000\",\n+    \"type\": \"user\",\n+    \"content\": ",
+          "prompt_tokens": 60769,
+          "completion_tokens": 256,
+          "spec_verify_ct": null,
+          "accept_len": null,
+          "ttft_s": 12.318,
+          "decode_s": 88.863,
+          "decode_tok_s": 2.87,
+          "e2e_latency_s": 101.181
+        }
+      ]
+    },
+    "post_idle_alive": true,
+    "post_idle_gpu": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 69376.0,
+      "mem_free_mib": 11717.0
+    }
+  }
+}

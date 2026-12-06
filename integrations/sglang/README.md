@@ -90,10 +90,12 @@ The same config works for `google/gemma-4-E4B-it` (Shared-KV tail layers are ded
 
 ### Native QSA-Guided Offload (`Qwen4-35B-A3B` / `Qwen4-35B-A3B-FP8`)
 
-For Qwen4 models with a native compressed QSA indexer (`QSATokenToKVPool`), BasinKV attaches automatically when you pass `--enable-oasiskv --disable-radix-cache` without changing `--attention-backend` (keep SGLang's default `fa3` / `QwenSparseAttnBackend` and `--page-size 64`). BasinKV preserves the model's exact learned QSA indexer on GPU (`--qsa-indexer-dtype fp8_e4m3`, 320 B/tok) while offloading full KV to pinned host INT8 (`pcie_quant: "int8"`, 10.4 KB/tok) or lossless BF16/FP16 (`pcie_quant: "none"`) behind a bounded GPU CLOCK working set (`resident_tokens: 4096` = 80 MiB/req across 10 QSA layers). `wht_int4` is rejected on QSA due to Qwen4's unnormalized V outliers; `cache_mode`, MTP/speculative decoding, PD disaggregation, hierarchical cache, and CP/DCP are rejected cleanly at startup on QSA today.
+For Qwen4 models with a native compressed QSA indexer (`QSATokenToKVPool`), BasinKV attaches automatically when you pass `--enable-oasiskv --disable-radix-cache` without changing `--attention-backend` (keep SGLang's default `fa3` / `QwenSparseAttnBackend` and `--page-size 64`). BasinKV preserves the model's exact learned QSA indexer on GPU (`--qsa-indexer-dtype fp8_e4m3`, 320 B/tok) while offloading full KV to pinned host INT8 (`pcie_quant: "int8"`, 10.4 KB/tok) or lossless BF16/FP16 (`pcie_quant: "none"`) behind a bounded GPU CLOCK working set (`resident_tokens: 4096` = 80 MiB/req across 10 QSA layers).
+
+Phase 2 adds **native `NEXTN` / `EAGLE` MTP speculative decoding** (both 10-layer target and 1-layer draft QSA pools share `OasisQSAPagedAllocator` in lockstep; pass `--mamba-ssm-dtype float32`, required by FlashInfer's `gated_delta_rule_mtp` kernel, and `--speculative-eagle-topk 1`), **tiered RAM/NVMe prefix caching (`OKQ2`)** (`cache_mode` in `{"off", "ram", "nvme", "mixed"}`, atomically snapshotting page-aligned host KV + GPU compressed QSA K + full `MambaPool`/PLE sibling state with header+payload CRC32 and async background NVMe writes), and **high concurrency (`--max-running-requests 32`)**. Combining QSA MTP + QSA prefix cache simultaneously, multi-rank (`tp > 1` / `pp > 1`) QSA prefix caching, `wht_int4`, `DFLASH`, PD disaggregation, hierarchical cache, and CP/DCP are rejected cleanly at startup.
 
 ```bash
-# Inside `lmsysorg/sglang:qwen4` (or SGLang branch `qwen4` / PR #55182) after `apply_wiring.py`:
+# Base high-concurrency serving on `lmsysorg/sglang:qwen4` (use --max-running-requests 32 for 4.20M KV tokens):
 python3 -m sglang.launch_server \
   --model-path Qwen/Qwen4-35B-A3B-FP8 --context-length 131072 --max-running-requests 16 \
   --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding \
@@ -101,9 +103,32 @@ python3 -m sglang.launch_server \
   --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 \
   --mem-fraction-static 0.85 --trust-remote-code \
   --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8"}'
+
+# With NEXTN MTP (3/1/4; requires --mamba-ssm-dtype float32 for FlashInfer GDN MTP):
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen4-35B-A3B-FP8 --context-length 131072 --max-running-requests 16 \
+  --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding \
+  --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer \
+  --linear-attn-decode-backend flashinfer --mamba-ssm-dtype float32 \
+  --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 --mem-fraction-static 0.85 --trust-remote-code \
+  --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8"}'
+
+# With tiered RAM + NVMe OKQ2 prefix caching (persists across server restarts):
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen4-35B-A3B-FP8 --context-length 131072 --max-running-requests 16 \
+  --chunked-prefill-size 8192 --disable-radix-cache --no-ple-offload-embedding \
+  --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer \
+  --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 \
+  --mem-fraction-static 0.85 --trust-remote-code \
+  --enable-oasiskv --oasiskv-config '{"resident_tokens":4096,"pcie_quant":"int8","cache_mode":"mixed","prefix_cache_dir":"/nvme/basinkv_qsa","prefix_cache_ram_gb":8.0,"prefix_cache_nvme_gb":64.0}'
 ```
 
-On 1x H100-80GB, this expands KV capacity 3.91x (2,098,176 vs 537,216 tokens) while using 8.05 GiB less VRAM (65.19 GiB vs 73.24 GiB peak), delivers 1.48x higher pure concurrent decode throughput at `B = 12 x 128K` (759.9 vs 515.1 tok/s across 1.46M active tokens in 1 wave vs 3 stock waves) and 1.08x at `B = 16 x 64K` (908.3 vs 842.5 tok/s), and passes 30/30 exact passkeys.
+On 1x H100-80GB (`Qwen/Qwen4-35B-A3B-FP8`, `lmsysorg/sglang:qwen4`):
+- **Base (`--max-running-requests 16`):** 3.91x KV capacity (2,098,176 vs 537,216 tokens), 8.05 GiB less VRAM (65.19 vs 73.24 GiB peak), 1.48x pure concurrent decode at `B = 12 x 128K` (759.9 vs 515.1 tok/s in 1 wave vs 3 stock waves), 1.08x at `B = 16 x 64K` (908.3 vs 842.5 tok/s), 30/30 exact passkeys.
+- **High concurrency (`--max-running-requests 32`):** 7.81x KV capacity (4,196,352 tokens), single-wave `B = 32 x 64K` (1,944,608 active prompt tokens + 8,192 gen tokens), 982.6 tok/s post-prefill concurrent decode, 32/32 exact passkeys at 67.75 GiB peak VRAM (11.44 GiB still free).
+- **`NEXTN` MTP (`3/1/4`):** **14.04x** KV capacity (2,099,200 vs 149,504 stock tokens, -0.35 GiB peak VRAM), 198.3 tok/s single-64K decode (2.844 accept length; 171.3 tok/s at 128K), single-wave `B = 16 x 64K` (750.7 tok/s post-prefill, 2.732 mean accept length), 18/18 exact passkeys.
+- **`OKQ2` RAM/NVMe prefix cache (58.6K doc):** **18.5x** faster TTFT on warm RAM shared-doc queries (0.181 s vs 3.352 s cold), **17.5x** on multi-turn follow-ups (0.192 s), 0.513 s mean TTFT on batched `B = 4 x 64K` (4/4 exact), and **5.49x** faster TTFT on fresh-process NVMe restart reload (0.611 s, CRC32-verified, 1/1 exact).
 
 ---
 
