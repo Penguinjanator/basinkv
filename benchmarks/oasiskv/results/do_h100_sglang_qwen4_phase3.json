@@ -1,0 +1,85 @@
+{
+  "gpu": {
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "mem_total_mib": 81559.0,
+    "mem_used_mib": 0.0,
+    "mem_free_mib": 81079.0
+  },
+  "pytest_qsa": {
+    "returncode": 0,
+    "elapsed_s": 35.56,
+    "summary": [
+      "======================= 28 passed, 20 warnings in 32.29s ======================="
+    ]
+  },
+  "server1_max_total_num_tokens": 2098432,
+  "vision_under_mtp_okq2": {
+    "single": {
+      "output": "Color=Red, Shape=Circle, Code=KSA-4821",
+      "elapsed_s": 1.031,
+      "prompt_tokens": 185,
+      "completion_tokens": 18,
+      "exact": true
+    },
+    "multi_20k": {
+      "output": "Based on the images and text provided, here are the requested details:\n\n**1) Image 1**\n*   **Color:** Red\n*   **Shape:** Circle\n*   **Code:** KSA-4821\n\n**2) Image 2**\n*   **Color:** Blue\n*   **Shape:** Square\n*   **Code:** KSA-7394\n\n**3) Image 3**\n*   **Color:** Green\n*   **Shape:** Triangle\n*   **Code:** KSA-6158\n\n**4) Primary calibration batch identifier from",
+      "elapsed_s": 2.154,
+      "prompt_tokens": 20562,
+      "completion_tokens": 128,
+      "checks": {
+        "img0": true,
+        "img1": true,
+        "img2": true,
+        "passkey": false
+      },
+      "all_exact": false
+    },
+    "okq2_files_after_vision": 0
+  },
+  "mtp_okq2_server1": {
+    "cold_58k": {
+      "output": "The Primary calibration batch identifier from CALIBRATION RECORD #0042 is:\n\n**SOLSTICE-8842-KRYPTON**",
+      "elapsed_s": 8.642,
+      "prompt_tokens": 55953,
+      "completion_tokens": 33,
+      "exact": true
+    },
+    "warm_ram_58k": {
+      "output": "The Primary calibration batch identifier from CALIBRATION RECORD #0042 is **SOLSTICE-8842-KRYPTON**.",
+      "elapsed_s": 0.459,
+      "prompt_tokens": 55955,
+      "completion_tokens": 31,
+      "exact": true
+    },
+    "multiturn_58k": {
+      "output": "SOLSTICE-8842-KRYPTON",
+      "elapsed_s": 0.374,
+      "prompt_tokens": 56015,
+      "completion_tokens": 13,
+      "exact": true
+    },
+    "okq2_files": [
+      {
+        "name": "df8d2f12bb8b5f5f_dcea31f768f51fa4da6b079517b0d29e2740fa739c5ff608c78d1cd80c8ba96d.okq2",
+        "size_mib": 614.3
+      }
+    ],
+    "post_idle_alive": true,
+    "peak_gpu_snapshot": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "mem_total_mib": 81559.0,
+      "mem_used_mib": 74268.0,
+      "mem_free_mib": 6812.0
+    }
+  },
+  "mtp_okq2_restart_nvme": {
+    "nvme_reload_58k": {
+      "output": "The exact Primary calibration batch identifier from CALIBRATION RECORD #0042 is:\n\n**SOLSTICE-8842-KRYPTON**",
+      "elapsed_s": 1.243,
+      "prompt_tokens": 55953,
+      "completion_tokens": 34,
+      "exact": true
+    },
+    "post_idle_alive": true
+  }
+}

@@ -6661,7 +6661,7 @@ index 80742ed..4b0b197 100644
          }
  
          auto sinfos = prepare(ubatches);
-@@ -783,7 +1760,61 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
+@@ -783,7 +1760,73 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
  }
  
  llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
@@ -6674,8 +6674,10 @@ index 80742ed..4b0b197 100644
 +            }
 +        }
 +        const int32_t max_pos = std::min<int32_t>(max_seq_len - 1, INT32_MAX - 256);
++        const bool mrope_pos  = (hparams.n_pos_per_embd() > 1);
 +        std::vector<llama_pos> seq_next_pos(n_seq_max, -1);
 +        std::vector<uint8_t>   seq_seen(n_seq_max, 0);
++        std::vector<uint8_t>   seq_prev_embd(n_seq_max, 0);
 +        for (const auto & ubatch : ubatches) {
 +            if (ubatch.n_seqs_unq > 0 && ubatch.seq_id_unq) {
 +                for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -6695,6 +6697,7 @@ index 80742ed..4b0b197 100644
 +                    LLAMA_LOG_ERROR("%s: OasisKV ubatch missing token positions\n", __func__);
 +                    return {};
 +                }
++                const bool pure_text = (ubatch.embd == nullptr && ubatch.token != nullptr);
 +                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
 +                    const llama_seq_id sid = (ubatch.seq_id && ubatch.seq_id[i] && ubatch.n_seq_id && ubatch.n_seq_id[i] > 0)
 +                            ? ubatch.seq_id[i][0] : 0;
@@ -6708,13 +6711,22 @@ index 80742ed..4b0b197 100644
 +                                __func__, i, pos, max_pos);
 +                        return {};
 +                    }
-+                    if (seq_seen[(uint32_t) sid] && pos != seq_next_pos[(uint32_t) sid]) {
-+                        LLAMA_LOG_ERROR("%s: OasisKV requires strictly contiguous (+1) positions within a sequence batch (seq %d expected pos %d, got %d)\n",
-+                                __func__, sid, seq_next_pos[(uint32_t) sid], pos);
-+                        return {};
++                    if (seq_seen[(uint32_t) sid]) {
++                        if (!mrope_pos || (pure_text && !seq_prev_embd[(uint32_t) sid])) {
++                            if (pos != seq_next_pos[(uint32_t) sid]) {
++                                LLAMA_LOG_ERROR("%s: OasisKV requires strictly contiguous (+1) positions within a sequence batch (seq %d expected pos %d, got %d)\n",
++                                        __func__, sid, seq_next_pos[(uint32_t) sid], pos);
++                                return {};
++                            }
++                        } else if (pure_text ? (pos < seq_next_pos[(uint32_t) sid]) : (pos < seq_next_pos[(uint32_t) sid] - 1)) {
++                            LLAMA_LOG_ERROR("%s: OasisKV M-RoPE ubatch requires monotonic temporal positions (seq %d prev=%d, got %d)\n",
++                                    __func__, sid, seq_next_pos[(uint32_t) sid] - 1, pos);
++                            return {};
++                        }
 +                    }
-+                    seq_seen[(uint32_t) sid]     = 1;
-+                    seq_next_pos[(uint32_t) sid] = pos + 1;
++                    seq_seen[(uint32_t) sid]      = 1;
++                    seq_next_pos[(uint32_t) sid]  = pos + 1;
++                    seq_prev_embd[(uint32_t) sid] = pure_text ? 0 : 1;
 +                }
 +            }
 +        }

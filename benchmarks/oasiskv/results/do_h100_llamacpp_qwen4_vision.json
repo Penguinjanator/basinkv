@@ -1,0 +1,245 @@
+{
+  "gpu": {
+    "vendor": "nvidia",
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "vram_total_mib": 81559.0,
+    "driver": "580.196.07"
+  },
+  "standalone_20_tests": {
+    "returncode": 0,
+    "elapsed_s": 62.39,
+    "stdout_tail": [
+      "[BENCH Quest INT8] Qwen3.6-35B-A3B (L_full=10, H_q=16, H_kv=2, D=256, rope=64, ctx=256K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 5.00 GiB | OasisKV Total = 204.2 MiB (Hot=40.0 MiB, Quest INT8 Idx=162.5 MiB, Meta=1.7 MiB) -> 25.1x reduction",
+      "  Host: Pinned INT8 KV = 2.54 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.233 ms/layer (2.33 ms across 10 full layers, admitted=880 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 9.0 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3.6-35B-A3B (L_full=10, H_q=16, H_kv=2, D=256, rope=64, ctx=256K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 5.00 GiB | OasisKV Total = 84.1 MiB (Hot=40.0 MiB, Sphere INT4 Idx=42.5 MiB, Meta=1.6 MiB) -> 60.9x reduction",
+      "  Host: Pinned INT8 KV = 2.54 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.218 ms/layer (2.18 ms across 10 full layers, admitted=880 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 8.7 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3-8B (L_full=36, H_q=32, H_kv=8, D=128, rope=128, ctx=128K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 18.00 GiB | OasisKV Total = 460.7 MiB (Hot=288.0 MiB, Sphere INT4 Idx=162.0 MiB, Meta=10.7 MiB) -> 40.0x reduction",
+      "  Host: Pinned INT8 KV = 9.28 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.134 ms/layer (4.82 ms across 36 full layers, admitted=3520 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 9.0 us/layer/tok",
+      "",
+      "[BENCH SphereIndex] Qwen3.8-27B (L_full=16, H_q=24, H_kv=4, D=256, rope=64, ctx=128K, W=128, C=4)",
+      "  VRAM: Unmodified FP16 KV = 8.00 GiB | OasisKV Total = 198.7 MiB (Hot=128.0 MiB, Sphere INT4 Idx=68.0 MiB, Meta=2.7 MiB) -> 41.2x reduction",
+      "  Host: Pinned INT8 KV = 4.06 GiB",
+      "  Lookahead F32 (Score+TopK+SMEM-LRS+UVA Gather+GQA Mask, bg_stream): 0.136 ms/layer (2.18 ms across 16 full layers, admitted=1760 blocks)",
+      "  Decode Append + Boundary Flush/Seal avg: 8.8 us/layer/tok",
+      "",
+      "ALL TESTS PASSED."
+    ]
+  },
+  "stock_qsa": {
+    "arm": "stock_qsa",
+    "extra_args": [
+      "-c",
+      "65536",
+      "-b",
+      "2048",
+      "-ub",
+      "2048"
+    ],
+    "single_images": [
+      {
+        "index": 0,
+        "expected": {
+          "color": "red",
+          "shape": "circle",
+          "code": "KSA-4821"
+        },
+        "png_sha256_12": "642f783ce422",
+        "output": "Color=red, Shape=circle, Code=KSA-4821",
+        "exact": true,
+        "wall_ms": 539.3,
+        "prompt_n": 196,
+        "prompt_ms": 410.2,
+        "predicted_per_second": 136.9
+      },
+      {
+        "index": 1,
+        "expected": {
+          "color": "blue",
+          "shape": "square",
+          "code": "KSA-7394"
+        },
+        "png_sha256_12": "1a5ed9ae1f10",
+        "output": "Color=Blue, Shape=Square, Code=KSA-7394",
+        "exact": true,
+        "wall_ms": 283.8,
+        "prompt_n": 183,
+        "prompt_ms": 146.0,
+        "predicted_per_second": 154.01
+      },
+      {
+        "index": 2,
+        "expected": {
+          "color": "green",
+          "shape": "triangle",
+          "code": "KSA-6158"
+        },
+        "png_sha256_12": "bc938453a998",
+        "output": "Color=green, Shape=triangle, Code=KSA-6158",
+        "exact": true,
+        "wall_ms": 278.4,
+        "prompt_n": 183,
+        "prompt_ms": 140.5,
+        "predicted_per_second": 154.13
+      }
+    ],
+    "single_images_passed": 3,
+    "multi_image_long_text": {
+      "output": "1) Image 1: Red circle, code KSA-4821\n2) Image 2: Blue square, code KSA-7394\n3) Image 3: Green triangle, code KSA-6158\n4) Primary calibration batch identifier: ORION-7749-QUARTZ",
+      "checks": {
+        "img0": true,
+        "img1": true,
+        "img2": true,
+        "passkey": true
+      },
+      "all_exact": true,
+      "wall_ms": 3549.4,
+      "prompt_n": 24622,
+      "prompt_ms": 3017.3,
+      "prompt_per_second": 8160.21,
+      "predicted_per_second": 145.85
+    },
+    "text_64k": {
+      "output": "**Primary Calibration Batch Identifier:** COBALT-9182-APEX\n\n**Summary:** The archive contains 800 telemetry log entries (LOG 000000\u20130000799) from Rack-B4's thermal sensor system. Every single reading is identical and reports NOMINAL status: inlet temperature 21.4\u00b0C, exhaust 34.8\u00b0C, coolant flow 4.12",
+      "exact": true,
+      "wall_ms": 7996.7,
+      "prompt_n": 59971,
+      "prompt_per_second": 8452.31,
+      "predicted_per_second": 140.58
+    },
+    "server_log_tail": "| task 152 | prompt processing, n_tokens =  53248, progress = 0.89, t =   6.08 s / 8763.29 tokens per second\n0.15.859.145 I slot print_timing: id  0 | task 152 | prompt processing, n_tokens =  55296, progress = 0.92, t =   6.32 s / 8749.52 tokens per second\n0.16.103.571 I slot print_timing: id  0 | task 152 | prompt processing, n_tokens =  57344, progress = 0.96, t =   6.56 s / 8735.72 tokens per second\n0.16.261.444 I slot print_timing: id  0 | task 152 | prompt processing, n_tokens =  57923, progress = 0.97, t =   6.72 s / 8616.67 tokens per second\n0.16.507.000 I slot print_timing: id  0 | task 152 | prompt processing, n_tokens =  59967, progress = 1.00, t =   6.97 s / 8606.37 tokens per second\n0.17.310.213 I slot print_timing: id  0 | task 152 | prompt eval time =    7095.22 ms / 59971 tokens (    0.12 ms per token,  8452.31 tokens per second)\n0.17.310.218 I slot print_timing: id  0 | task 152 |        eval time =     675.77 ms /    96 tokens (    7.11 ms per token,   140.58 tokens per second)\n0.17.310.219 I slot print_timing: id  0 | task 152 |       total time =    7770.99 ms / 60067 tokens\n0.17.310.220 I slot print_timing: id  0 | task 152 |    graphs reused =        214\n0.17.310.220 I slot print_timing: id  0 | task 152 |   graph reallocs =          0    /     0        (same size) / (changed size)\n0.17.311.281 I slot      release: id  0 | task 152 | stop processing: n_tokens = 60079, truncated = 0\n0.17.312.156 I srv    operator(): operator(): cleaning up before exit...\n",
+    "peak_vram_mib": 25589.0
+  },
+  "basinkv_qsa_int8": {
+    "arm": "basinkv_qsa_int8",
+    "extra_args": [
+      "-c",
+      "65536",
+      "-b",
+      "2048",
+      "-ub",
+      "2048",
+      "--oasiskv",
+      "--oasiskv-kv-quant",
+      "int8"
+    ],
+    "single_images": [
+      {
+        "index": 0,
+        "expected": {
+          "color": "red",
+          "shape": "circle",
+          "code": "KSA-4821"
+        },
+        "png_sha256_12": "642f783ce422",
+        "output": "Color=red, Shape=circle, Code=KSA-4821",
+        "exact": true,
+        "wall_ms": 552.4,
+        "prompt_n": 196,
+        "prompt_ms": 404.3,
+        "predicted_per_second": 118.92
+      },
+      {
+        "index": 1,
+        "expected": {
+          "color": "blue",
+          "shape": "square",
+          "code": "KSA-7394"
+        },
+        "png_sha256_12": "1a5ed9ae1f10",
+        "output": "Color=Blue, Shape=Square, Code=KSA-7394",
+        "exact": true,
+        "wall_ms": 303.6,
+        "prompt_n": 183,
+        "prompt_ms": 149.0,
+        "predicted_per_second": 137.44
+      },
+      {
+        "index": 2,
+        "expected": {
+          "color": "green",
+          "shape": "triangle",
+          "code": "KSA-6158"
+        },
+        "png_sha256_12": "bc938453a998",
+        "output": "Color=green, Shape=triangle, Code=KSA-6158",
+        "exact": true,
+        "wall_ms": 298.9,
+        "prompt_n": 183,
+        "prompt_ms": 145.5,
+        "predicted_per_second": 137.35
+      }
+    ],
+    "single_images_passed": 3,
+    "multi_image_long_text": {
+      "output": "1) Image 1: Red circle, code KSA-4821.\n2) Image 2: Blue square, code KSA-7394.\n3) Image 3: Green triangle, code KSA-6158.\n4) Primary calibration batch identifier: ORION-7749-QUARTZ.",
+      "checks": {
+        "img0": true,
+        "img1": true,
+        "img2": true,
+        "passkey": true
+      },
+      "all_exact": true,
+      "wall_ms": 3786.2,
+      "prompt_n": 24622,
+      "prompt_ms": 3184.7,
+      "prompt_per_second": 7731.31,
+      "predicted_per_second": 135.37
+    },
+    "text_64k": {
+      "output": "## Primary Calibration Batch Identifier\n\n**COBALT-9182-APEX**\n\n---\n\n## Summary\n\nThe archive contains **800 telemetry log entries** (LOG 000000\u2013000799) from **Rack-B4**, all reporting identical, stable readings:\n\n| Parameter | Value |\n|---|---|\n| Inlet temperature | 21.4 \u00b0C |\n| Exhaust",
+      "exact": true,
+      "wall_ms": 8880.2,
+      "prompt_n": 59971,
+      "prompt_per_second": 7930.09,
+      "predicted_per_second": 132.03
+    },
+    "server_log_tail": "| task 156 | prompt processing, n_tokens =  53248, progress = 0.89, t =   6.52 s / 8164.20 tokens per second\n0.17.778.628 I slot print_timing: id  0 | task 156 | prompt processing, n_tokens =  55296, progress = 0.92, t =   6.79 s / 8145.92 tokens per second\n0.18.044.710 I slot print_timing: id  0 | task 156 | prompt processing, n_tokens =  57344, progress = 0.96, t =   7.05 s / 8128.98 tokens per second\n0.18.183.679 I slot print_timing: id  0 | task 156 | prompt processing, n_tokens =  57923, progress = 0.97, t =   7.19 s / 8052.41 tokens per second\n0.18.457.614 I slot print_timing: id  0 | task 156 | prompt processing, n_tokens =  59967, progress = 1.00, t =   7.47 s / 8030.75 tokens per second\n0.19.272.430 I slot print_timing: id  0 | task 156 | prompt eval time =    7562.46 ms / 59971 tokens (    0.13 ms per token,  7930.09 tokens per second)\n0.19.272.436 I slot print_timing: id  0 | task 156 |        eval time =     719.56 ms /    96 tokens (    7.57 ms per token,   132.03 tokens per second)\n0.19.272.438 I slot print_timing: id  0 | task 156 |       total time =    8282.02 ms / 60067 tokens\n0.19.272.439 I slot print_timing: id  0 | task 156 |    graphs reused =        217\n0.19.272.440 I slot print_timing: id  0 | task 156 |   graph reallocs =          5    /     8        (same size) / (changed size)\n0.19.274.051 I slot      release: id  0 | task 156 | stop processing: n_tokens = 60079, truncated = 0\n0.19.274.798 I srv    operator(): operator(): cleaning up before exit...\n",
+    "peak_vram_mib": 24251.0
+  },
+  "single_image_byte_identical_vs_stock": [
+    true,
+    true,
+    true
+  ],
+  "okq1_plus_vision": {
+    "cache_dir": "/tmp/okq1_vision_cache_1796534061",
+    "cold_16k": {
+      "exact": true,
+      "wall_ms": 2242.5,
+      "prompt_ms": 2117.9,
+      "prompt_n": 16053,
+      "cache_n": 0
+    },
+    "warm_ram_16k": {
+      "exact": true,
+      "wall_ms": 568.4,
+      "prompt_ms": 346.4,
+      "prompt_n": 2050,
+      "cache_n": 14005
+    },
+    "interleaved_vision": {
+      "output": "Color=red, Shape=Circle, Code=KSA-4821",
+      "exact": true,
+      "wall_ms": 743.2
+    },
+    "okq1_files_on_disk": [],
+    "restart_nvme_16k": {
+      "exact": true,
+      "wall_ms": 2436.9,
+      "prompt_ms": 2116.2,
+      "prompt_n": 16053,
+      "cache_n": 0
+    }
+  }
+}

@@ -1325,3 +1325,24 @@ Both phase-1 and phase-2 servers reported `post_idle_alive = true` with zero slo
 - Completed 2 rounds of independent multi-vendor reviews (Gemini 4 Neon, Claude Opus 5.5, Step 5; Codex unauthenticated, Grok disabled), fixing all P0/P1/P2 findings: per-request `req_max_slen` atomicMax across duplicate speculative rows, 512-thread order-preserving `compacted_topk` stream compaction with retired-buffer retention for CUDA-graph safety, marginal target+draft `host_ram_gb` growth math, `TP > 1` deterministic `available_size()` + `conserve_available_size()` for `invariant_checker.py`, retracted-request Mamba save guards, mandatory Mamba schema/index checks, pre-allocation shape/headroom validation, `_pending_nvme_bytes` staging cap, `_known_lengths` spill fix, `get()` vs eviction race guard, slot0/slot1 reverse-order VRAM cap, and `edit_any` AST anchor verification.
 - Verified clean `apply_wiring.py` + `compileall` on BOTH SGLang `v1.0.0` and `Qwen4` PR `#55182` (`b69214f`), plus **28/28 PASS (0 skipped, 40.41 s)** on live 1x H100 80GB Modal (`tests/test_sglang_qsa.py`).
 - **Upstream Scout (`2026-12-05`):** `llama.cpp` Qwen4 vision (`mmproj`/`mtmd`, PR `#33626`) is already included in our pinned commit `15dd330d55` (ready for immediate live testing); `vLLM` `v0.34.0` predates Qwen4 while `vllm/main` merged both `Qwen4 MoE` (`#71659`) and `HiSparse for QSA` (`#59209`), so Track 3 waits for the `v0.35.0` release.
+
+---
+
+### 8.32 DigitalOcean Live GPU Verification: `llama.cpp` Qwen4 Vision (`mmproj`) on H100 CUDA + MI300X ROCm/HIP & Unified SGLang QSA Phase 3 (`2026-12-05`)
+
+Executed live end-to-end verification across two bare-metal DigitalOcean GPU droplets (1x NVIDIA H100 80GB HBM3 in `nyc2` and 1x AMD Instinct MI300X 192GB in `atl1`, both auto-destroyed immediately after fetching results).
+
+- **Real M-RoPE Vision Bug Caught & Fixed (`integrations/llamacpp/llamacpp_wiring.patch`):** Live Qwen4-VL (`mmproj-Qwen4-35B-A3B-f16.gguf`) testing exposed a missing M-RoPE guard inside `llama_kv_cache::prepare()`: all 144 image tokens of a 12x12 vision grid share the same plane-0 temporal position (`n_pos_per_embd = 4`), so `prepare()` rejected multimodal embedding ubatches with `"OasisKV requires strictly contiguous (+1) positions"`, even though `validate_oasis_batch()` and `get_oasis_ubatch_start_pos()` already handled M-RoPE logical cell counts. Patched `llama_kv_cache::prepare()` to mirror the M-RoPE monotonic-position + post-embedding jump rules.
+
+#### A. `llama.cpp` `15dd330d55` Qwen4-35B-A3B Vision (`mmproj`) + `OKQ1` + 20/20 Standalone Kernel Suite (`bartowski/Qwen4-35B-A3B-GGUF` `Q4_K_M` + `mmproj-f16`, `-c 65536 -b 2048 -ub 2048`)
+
+| Hardware & Backend | 20/20 Kernel Suite | Single-Image Vision (3x) | 3-Image + 24.6K Archive + Passkey | 64K Text (`59,971` tok) | `OKQ1` 16K RAM + Interleaved Vision | Peak VRAM (64K) |
+|---|---|---|---|---|---|---|
+| **DO H100 80GB (CUDA `sm_90`, driver 580.196)** (`benchmarks/oasiskv/results/do_h100_llamacpp_qwen4_vision.json`) | **20/20 PASS** (62.4 s) | **3/3 exact**, **3/3 byte-identical** vs Stock | **4/4 exact**; 7,731.3 t/s pp (94.7% Stock), 135.37 t/s tg | **exact**; 7,930.1 t/s pp, 132.03 t/s tg | Cold 2,117.9 ms -> **Warm RAM 346.4 ms (6.11x)** (`cache_n=14,005`), Vision exact | **24,251 MiB** vs 25,589 MiB Stock (**-1.31 GiB**) |
+| **DO MI300X 192GB (ROCm 7.14 `gfx942`)** (`benchmarks/oasiskv/results/do_mi300x_llamacpp_qwen4_vision.json`) | **20/20 PASS** (70.0 s) | **3/3 exact**, **3/3 byte-identical** vs Stock | **4/4 exact**; **105.69 vs 96.21 t/s tg (+9.9% vs Stock!)** | **exact**; **102.59 vs 86.12 t/s tg (+19.1% vs Stock!)** | Cold 3,060.1 ms -> **Warm RAM 369.6 ms (8.28x)** (`cache_n=14,005`), Vision exact | **25,631 MiB** vs 26,770 MiB Stock (**-1.11 GiB**) |
+
+#### B. Unified SGLang QSA Phase 3 on DO H100 80GB (`lmsysorg/sglang:qwen4`, `Qwen/Qwen4-35B-A3B-FP8`, `benchmarks/oasiskv/results/do_h100_sglang_qwen4_phase3.json`)
+- **Full H100 CUDA Pytest (`tests/test_sglang_qsa.py`):** **28/28 PASS** in 32.29 s (0 skipped).
+- **Unified Server (`NEXTN` MTP `3/1/4` + `OKQ2` `mixed` + Async Prefill Prefetch + Vision, `max_total_num_tokens = 2,098,432`):**
+  - **Vision under MTP + `OKQ2`:** Single-image exact (`Color=Red, Shape=Circle, Code=KSA-4821`), 3-image + 20.6K text got all 3/3 images exact (`img0/1/2 = true`; stopped at `max_tokens=128` right before printing item 4; bumped script cap to 256), and **0 `OKQ2` cache files** leaked for multimodal prompts.
+  - **Combined MTP + `OKQ2` 56K (`55,953` tok):** Cold save 8.642 s (exact, writes 614.3 MiB `.okq2`), **warm RAM hit 0.459 s** (exact), **multi-turn follow-up 0.374 s** (exact), **fresh-process NVMe restart reload 1.243 s** (exact), and **`post_idle_alive = true`** on both servers (74,268 MiB peak VRAM).
